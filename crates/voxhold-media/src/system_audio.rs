@@ -88,6 +88,17 @@ pub enum AudioScope {
 }
 
 impl AudioScope {
+    /// The only scope the ordinary picker captures for one source kind. A
+    /// legacy saved `Device` value is read compatibly but normalized to this
+    /// rule before a request is built, saved or compared, so UI and media
+    /// cannot disagree about whether a scope change needs a restart.
+    pub fn for_source_kind(kind: SourceKind) -> Self {
+        match kind {
+            SourceKind::Window => Self::WindowApplication,
+            SourceKind::Monitor => Self::EverythingExceptSelf,
+        }
+    }
+
     /// Resolve the user's choice against the source of the same attempt. A
     /// window scope without a window source is an explicit error instead of a
     /// whole-device capture.

@@ -145,12 +145,12 @@ impl VoiceHandle {
             .collect()
     }
 
-    /// Drain the queued screen actions with the codec of the request they
-    /// carry. Only publish/restart/bitrate commands have a concrete codec; the
-    /// other actions describe no payload.
+    /// Drain the queued screen actions with the full request of every publish,
+    /// restart or live-bitrate command. The other actions describe no payload.
+    /// This is the request the UI really built, not a reconstructed test seam.
     pub fn take_screen_requests_for_tests(
         &self,
-    ) -> Vec<(&'static str, u64, Option<crate::publisher::Codec>)> {
+    ) -> Vec<(&'static str, u64, Option<crate::publisher::PublishRequest>)> {
         let Ok(mut queue) = self.requests.screen.lock() else {
             return Vec::new();
         };
@@ -160,11 +160,9 @@ impl VoiceHandle {
                 ScreenCommand::OpenPicker { picker } => ("open", picker, None),
                 ScreenCommand::Publish {
                     picker, request, ..
-                } => ("publish", picker, Some(request.codec)),
-                ScreenCommand::Restart { op, request, .. } => ("restart", op, Some(request.codec)),
-                ScreenCommand::LiveQuality { op, request, .. } => {
-                    ("bitrate", op, Some(request.codec))
-                }
+                } => ("publish", picker, Some(request)),
+                ScreenCommand::Restart { op, request, .. } => ("restart", op, Some(request)),
+                ScreenCommand::LiveQuality { op, request, .. } => ("bitrate", op, Some(request)),
                 ScreenCommand::CancelRestart { op } => ("cancel-restart", op, None),
                 ScreenCommand::CancelPicker { picker } => ("cancel", picker, None),
                 ScreenCommand::ContinueOnCpu => ("continue-cpu", 0, None),

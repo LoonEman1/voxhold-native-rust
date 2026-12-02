@@ -326,14 +326,24 @@ impl PublishRequest {
             .capture_size(self.source.width, self.source.height)
     }
 
+    /// The scope this request really captures, derived from its source kind.
+    /// The stored `audio_scope` is kept so an older file or confirmed request
+    /// stays readable; it is never the authority on its own.
+    pub fn effective_audio_scope(&self) -> crate::system_audio::AudioScope {
+        crate::system_audio::AudioScope::for_source_kind(self.source.kind)
+    }
+
     /// Classify the difference against the live request. The source identity,
     /// not its display title, decides whether the same capture can continue.
+    /// Both scopes are compared as the source kind really captures them, so a
+    /// legacy confirmed `Device` value does not turn a bitrate-only edit into a
+    /// restart.
     pub fn change_to(&self, next: &Self) -> QualityChange {
         if self.source.source_id() != next.source.source_id()
             || self.codec != next.codec
             || !self.encoder.same_pair(&next.encoder)
             || self.audio != next.audio
-            || self.audio_scope != next.audio_scope
+            || self.effective_audio_scope() != next.effective_audio_scope()
             || self.quality.resolution != next.quality.resolution
             || self.quality.fps != next.quality.fps
         {

@@ -371,18 +371,15 @@ impl ScreenShareUi {
 
     /// Classify the exact request the dialog would commit. Start resolves the
     /// codec once; comparing that value (not a second resolution) keeps the
-    /// queued command and its hint in agreement.
+    /// queued command and its hint in agreement. `change_to` itself compares
+    /// both scopes as their source kind really captures them, so a legacy
+    /// confirmed `Device` value is not a real change.
     pub(super) fn restart_change_to(&self, request: &PublishRequest) -> Option<QualityChange> {
         if !self.restart {
             return None;
         }
-        let mut live = self.sharing.confirmed.as_ref()?.request();
-        // A legacy confirmed `Device` scope is not a real change: both sides
-        // are compared in the scope the selected source kind captures now.
-        live.audio_scope = self.effective_audio_scope(live.source.kind);
-        let mut next = request.clone();
-        next.audio_scope = self.effective_audio_scope(next.source.kind);
-        Some(live.change_to(&next))
+        let live = self.sharing.confirmed.as_ref()?.request();
+        Some(live.change_to(request))
     }
 
     fn loading(&self) -> bool {

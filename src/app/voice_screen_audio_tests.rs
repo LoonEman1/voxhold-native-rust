@@ -1,11 +1,14 @@
-//! Audio-scope regressions of the screen picker: a fresh share is silent, a
-//! whole-screen share excludes Voxhold, a window share carries its own process,
-//! and the explicit whole-device choice stays distinct.
+//! Audio-scope regressions of the screen picker: a fresh share is silent, the
+//! scope follows the selected source kind, a monitor excludes Voxhold, a window
+//! captures its own process tree, and the ordinary picker never offers a
+//! whole-device choice.
 
-use super::voice_screen_tests::{draw, open_picker, open_picker_with, window};
+use super::voice_screen_tests::{draw, monitor, open_picker, open_picker_with, wait_for, window};
 use gpui::TestAppContext;
+use std::sync::Arc;
+use voxhold_media::publisher::Resolution;
 use voxhold_media::screen_capture::SourceKind;
-use voxhold_media::system_audio::AudioScope;
+use voxhold_media::system_audio::{AudioDeviceInfo, AudioScope};
 
 #[gpui::test]
 async fn the_painted_on_air_card_names_the_audio_scope_with_stats(cx: &mut TestAppContext) {
@@ -166,4 +169,137 @@ async fn the_picker_does_not_offer_a_whole_device_scope(cx: &mut TestAppContext)
             .is_none(),
         "the ordinary picker must not offer a scope that includes the room"
     );
+}
+
+type QueuedScreenRequest = (
+    &'static str,
+    u64,
+    Option<voxhold_media::publisher::PublishRequest>,
+);
+
+fn legacy_layout() -> (std::path::PathBuf, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("voxhold-audio-scope-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let layout = dir.join("layout.json");
+    std::fs::write(
+        dir.join("layout.json.stream.json"),
+        br#"{"audio_enabled":true,"audio_scope":"Device"}"#,
+    )
+    .unwrap();
+    (dir, layout)
+}
+
+fn default_device() -> AudioDeviceInfo {
+    AudioDeviceInfo {
+        id: "test".into(),
+        label: "Устройство вывода по умолчанию".into(),
+        format: "48000 Гц · 2 канала · 16 бит PCM".into(),
+    }
+}
+
+fn published_request(
+    requests: &[QueuedScreenRequest],
+) -> &voxhold_media::publisher::PublishRequest {
+    let mut publishes = requests.iter().filter(|(kind, _, _)| *kind == "publish");
+    let (_, _, request) = publishes
+        .next()
+        .expect("a normal Start queues exactly one publish");
+    assert!(
+        publishes.next().is_none(),
+        "one Start must not queue a second publish"
+    );
+    request.as_ref().expect("the publish carries a request")
+}
+
+fn cleanup_legacy_layout(dir: std::path::PathBuf) {
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A legacy file that still says `Device` must be normalized before the real
+/// Start path builds its publish request; a monitor captures the endpoint
+/// except this client.
+#[gpui::test]
+async fn a_legacy_device_preference_starts_a_monitor_with_the_kind_scope(cx: &mut TestAppContext) {
+    use crate::voice_panel::StreamPrefsStore;
+
+    let (mut visual, _view, voice) = super::voice_tests::fixture(cx);
+    draw(&mut visual);
+    let (dir, layout) = legacy_layout();
+    let source = monitor(3, "Экран", 1920, 1080);
+    visual.update(|window, app| {
+        voice.update(app, |panel, cx| {
+            panel.test_attach_detached_handle();
+            panel.set_stream_preferences(StreamPrefsStore::with_layout(Some(&layout)));
+            panel.test_set_share_gate(Ok(()));
+            panel.test_set_audio_probe(Arc::new(|| Ok(default_device())));
+            panel.test_open_screen_share(window, cx);
+            panel.test_select_screen_source(source.clone(), cx);
+        });
+    });
+    wait_for(&mut visual, &voice, |panel| !panel.test_audio_pending());
+    visual.update(|window, app| {
+        voice.update(app, |panel, cx| {
+            assert!(panel.test_can_start());
+            panel.test_start_screen_share(window, cx);
+            let requests = panel.test_take_screen_requests();
+            let request = published_request(&requests);
+            assert_eq!(request.source, source, "the selected monitor is sent");
+            assert_eq!(
+                request.audio_scope,
+                AudioScope::EverythingExceptSelf,
+                "a monitor never widens the legacy Device value"
+            );
+            assert!(request.audio, "the legacy file enabled system audio");
+            assert_eq!(request.quality.resolution, Resolution::P1080);
+            assert_eq!(request.quality.fps, 30);
+            assert_eq!(request.quality.bitrate_kbps, 6000);
+            assert_eq!(request.quality.audio_bitrate_kbps, 128);
+        });
+    });
+    cleanup_legacy_layout(dir);
+}
+
+/// The same legacy file opened on the window tab must start the window process
+/// tree, not the endpoint scope the old file named.
+#[gpui::test]
+async fn a_legacy_device_preference_starts_a_window_with_the_kind_scope(cx: &mut TestAppContext) {
+    use crate::voice_panel::StreamPrefsStore;
+
+    let (mut visual, _view, voice) = super::voice_tests::fixture(cx);
+    draw(&mut visual);
+    let (dir, layout) = legacy_layout();
+    let source = window(9, "Браузер");
+    visual.update(|window, app| {
+        voice.update(app, |panel, cx| {
+            panel.test_attach_detached_handle();
+            panel.set_stream_preferences(StreamPrefsStore::with_layout(Some(&layout)));
+            panel.test_set_share_gate(Ok(()));
+            panel.test_set_audio_probe(Arc::new(|| Ok(default_device())));
+            panel.test_open_screen_share(window, cx);
+            panel.test_switch_share_kind(SourceKind::Window, window, cx);
+            panel.test_select_screen_source(source.clone(), cx);
+        });
+    });
+    wait_for(&mut visual, &voice, |panel| !panel.test_audio_pending());
+    visual.update(|window, app| {
+        voice.update(app, |panel, cx| {
+            assert!(panel.test_can_start());
+            panel.test_start_screen_share(window, cx);
+            let requests = panel.test_take_screen_requests();
+            let request = published_request(&requests);
+            assert_eq!(request.source, source, "the selected window is sent");
+            assert_eq!(
+                request.audio_scope,
+                AudioScope::WindowApplication,
+                "a window captures its own process tree"
+            );
+            assert!(request.audio, "the legacy file enabled system audio");
+            // The default 1080p preference is clamped to this 720p window.
+            assert_eq!(request.quality.resolution, Resolution::P720);
+            assert_eq!(request.quality.fps, 30);
+            assert_eq!(request.quality.bitrate_kbps, 6000);
+            assert_eq!(request.quality.audio_bitrate_kbps, 128);
+        });
+    });
+    cleanup_legacy_layout(dir);
 }

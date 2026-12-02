@@ -310,7 +310,7 @@ pub(super) fn live(publisher: &mut Publisher, now: Instant) {
 }
 
 #[test]
-fn resolution_frame_rate_or_audio_scope_change_keeps_the_restart_path() {
+fn resolution_frame_rate_audio_flag_or_source_change_keeps_the_restart_path() {
     let now = Instant::now();
     let live_request = request();
     let variants = [
@@ -333,10 +333,6 @@ fn resolution_frame_rate_or_audio_scope_change_keeps_the_restart_path() {
             ..live_request.clone()
         },
         PublishRequest {
-            audio_scope: crate::system_audio::AudioScope::EverythingExceptSelf,
-            ..live_request.clone()
-        },
-        PublishRequest {
             source: ScreenSource { id: 9, ..source() },
             ..live_request.clone()
         },
@@ -356,6 +352,17 @@ fn resolution_frame_rate_or_audio_scope_change_keeps_the_restart_path() {
         assert_eq!(publisher.phase(), Phase::Live);
         assert_eq!(publisher.request(), Some(&live_request));
     }
+    // The scope is derived from the source kind now: a legacy raw value on its
+    // own is normalized, not a change that needs a new capture.
+    let legacy_scope_only = PublishRequest {
+        audio_scope: crate::system_audio::AudioScope::EverythingExceptSelf,
+        ..live_request.clone()
+    };
+    assert_eq!(
+        live_request.change_to(&legacy_scope_only),
+        QualityChange::Unchanged,
+        "the legacy Device value must not reopen the restart path"
+    );
     assert_eq!(
         live_request.change_to(&live_request),
         QualityChange::Unchanged

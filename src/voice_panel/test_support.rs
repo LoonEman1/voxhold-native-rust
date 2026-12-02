@@ -786,11 +786,16 @@ impl VoicePanel {
             .unwrap_or_default()
     }
 
-    /// Queued screen actions with the concrete codec of every publish, restart
-    /// or live-bitrate request.
+    /// Queued screen actions with the full request of every publish, restart or
+    /// live-bitrate command. The request is the one the UI really built, so a
+    /// test can assert its source, scope, audio flag and quality directly.
     pub fn test_take_screen_requests(
         &mut self,
-    ) -> Vec<(&'static str, u64, Option<voxhold_media::publisher::Codec>)> {
+    ) -> Vec<(
+        &'static str,
+        u64,
+        Option<voxhold_media::publisher::PublishRequest>,
+    )> {
         self.handle
             .as_ref()
             .map(|handle| handle.take_screen_requests_for_tests())

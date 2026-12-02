@@ -81,6 +81,13 @@ impl StreamPreferences {
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
         prefs.quality = prefs.quality.clamped();
+        // A legacy whole-device value has no source kind recorded in the file.
+        // The ordinary picker opens on a monitor, so migrate it to that kind's
+        // default at load. `Drop` then writes this value even when the app
+        // exits without starting or changing a share.
+        if prefs.audio_scope == AudioScope::Device {
+            prefs.audio_scope = AudioScope::for_source_kind(SourceKind::Monitor);
+        }
         prefs
     }
 
@@ -142,7 +149,11 @@ struct PreferenceWrites {
 impl PreferenceWrites {
     fn save(&self, generation: u64, path: &Path, prefs: StreamPreferences) {
         let mut saved = self.saved.lock().unwrap_or_else(|error| error.into_inner());
-        if generation <= *saved || generation != self.requested.load(Ordering::Acquire) {
+        // A strictly older generation must not overwrite a newer value. Equal
+        // generations are allowed: `Drop` flushes the final preferences with
+        // the current generation, including generation 0 when the app closes
+        // before any share was started or changed.
+        if generation < *saved || generation != self.requested.load(Ordering::Acquire) {
             return;
         }
         let result = serde_json::to_vec_pretty(&prefs)
@@ -257,6 +268,8 @@ impl VoicePanel {
                 .confirmed
                 .as_ref()
                 .is_some_and(|confirmed| {
+                    // `change_to` compares the scope each side really captures,
+                    // so a legacy confirmed `Device` does not block the save.
                     request.source.identity() == confirmed.source.identity()
                         && request.change_to(&confirmed.request()) == QualityChange::Unchanged
                 })
@@ -384,6 +397,38 @@ mod tests {
             StreamPreferences::read_picker(&picker).audio_scope,
             AudioScope::WindowApplication
         );
+    }
+
+    #[test]
+    fn a_legacy_device_file_is_normalized_on_disk_without_starting_a_share() {
+        let dir = tempfile_for_test();
+        let layout = dir.join("layout.json");
+        let path = dir.join("layout.json.stream.json");
+        std::fs::write(&path, br#"{"audio_enabled":true,"audio_scope":"Device"}"#).unwrap();
+
+        {
+            let store = StreamPrefsStore::with_layout(Some(&layout));
+            assert_eq!(
+                store.0.prefs.get().audio_scope,
+                AudioScope::EverythingExceptSelf,
+                "load migrates the legacy value before the picker reads it"
+            );
+            // The store is dropped without opening or starting a share.
+        }
+
+        assert_eq!(
+            StreamPreferences::load(Some(&path)).audio_scope,
+            AudioScope::EverythingExceptSelf,
+            "the default kind scope survives a close without a share"
+        );
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !raw.contains("Device"),
+            "the legacy value is never written again: {raw}"
+        );
+
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_dir(dir);
     }
 
     fn tempfile_for_test() -> PathBuf {

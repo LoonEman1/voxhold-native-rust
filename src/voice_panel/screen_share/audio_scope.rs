@@ -21,10 +21,7 @@ pub(super) const EXCLUDE_SENTENCE: &str =
 /// The only scope of one source kind. A legacy saved `Device` value is read
 /// compatibly and recalculated to this value before a request is built.
 pub(super) fn default_audio_scope(kind: SourceKind) -> AudioScope {
-    match kind {
-        SourceKind::Window => AudioScope::WindowApplication,
-        SourceKind::Monitor => AudioScope::EverythingExceptSelf,
-    }
+    AudioScope::for_source_kind(kind)
 }
 
 /// The label under the audio toggle. The scope is not a second choice.
@@ -47,12 +44,13 @@ impl ScreenShareUi {
         default_audio_scope(kind)
     }
 
-    /// The sentence under the scope label: what is really captured.
+    /// The sentence under the scope label: what is really captured. It follows
+    /// the source kind directly; `Device` cannot reach this match because the
+    /// ordinary picker has no whole-device choice.
     pub(in crate::voice_panel) fn audio_scope_sentence(&self) -> &'static str {
-        match self.effective_audio_scope(self.kind) {
-            AudioScope::WindowApplication => WINDOW_SENTENCE,
-            AudioScope::EverythingExceptSelf => EXCLUDE_SENTENCE,
-            AudioScope::Device => EXCLUDE_SENTENCE,
+        match self.kind {
+            SourceKind::Window => WINDOW_SENTENCE,
+            SourceKind::Monitor => EXCLUDE_SENTENCE,
         }
     }
 }

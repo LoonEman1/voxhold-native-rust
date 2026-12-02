@@ -10,11 +10,15 @@
 //! - [`Timeline`] advances the master output by exactly [`BLOCK_FRAMES`] per
 //!   engine tick, so tests drive time explicitly and never sleep;
 //! - [`TimedBlock`] is one captured 10 ms stereo block tagged with its
-//!   position on the same grid.
+//!   position on the same grid;
+//! - [`StampPolicy`] assigns the next read to the current tick and only spaces
+//!   extra reads inside one pump, so a source cannot drift into permanent
+//!   silence after a late wake.
 //!
-//! The real capture adapter creates one [`BlockClock`] for the whole mixer and
-//! stamps every block it reads with it. Fakes in tests build [`TimedBlock`]s
-//! with explicit positions instead.
+//! The real capture adapter starts at one [`BlockClock`] for the whole mixer;
+//! individual source reads are stamped from the master tick, not from a fresh
+//! QPC read, so the bounded queue cannot run ahead of the timeline. Fakes in
+//! tests build [`TimedBlock`]s with explicit positions instead.
 
 use crate::system_audio::{BLOCK_FRAMES, BLOCK_SAMPLES, SAMPLE_RATE};
 
@@ -47,16 +51,6 @@ pub fn align_block(frame: u64) -> u64 {
     frame / BLOCK_FRAMES as u64 * BLOCK_FRAMES as u64
 }
 
-/// Convert a frame count at `sample_rate` to 48 kHz frames. The mixer only
-/// accepts 48 kHz blocks; this is for adapters that read a device packet in
-/// another rate before converting it.
-pub fn frames_at_48k(frames: u64, sample_rate: u32) -> u64 {
-    if sample_rate == 0 {
-        return 0;
-    }
-    frames.saturating_mul(SAMPLE_RATE as u64) / u64::from(sample_rate)
-}
-
 /// Map a monotonic timestamp to the common 48 kHz grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlockClock {
@@ -72,14 +66,6 @@ impl BlockClock {
             origin,
             ticks_per_second: ticks_per_second.max(1),
         }
-    }
-
-    pub fn origin(&self) -> u64 {
-        self.origin
-    }
-
-    pub fn ticks_per_second(&self) -> u64 {
-        self.ticks_per_second
     }
 
     /// 48 kHz frame since the clock origin. A timestamp before the origin
@@ -124,6 +110,37 @@ impl Timeline {
         let current = self.next_frame;
         self.next_frame = self.next_frame.saturating_add(BLOCK_FRAMES as u64);
         current
+    }
+}
+
+/// Assign a start frame to every block a source returns.
+///
+/// The first read of a pump uses the master tick (`now_frame`) instead of a
+/// fresh clock read. If one pump drains several blocks, the next ones are
+/// placed sequentially after it. When the master moved past that sequence (a
+/// late wake or a stalled source), the next read jumps to the current tick
+/// instead of staying behind forever.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StampPolicy {
+    next_frame: Option<u64>,
+}
+
+impl StampPolicy {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Position for one block read at `now_frame` (the current master tick).
+    pub fn stamp(&mut self, now_frame: u64) -> u64 {
+        let now = align_block(now_frame);
+        let start = self.next_frame.map_or(now, |next| next.max(now));
+        self.next_frame = Some(start.saturating_add(BLOCK_FRAMES as u64));
+        start
+    }
+
+    /// Forget the sequence, e.g. after a source restart.
+    pub fn reset(&mut self) {
+        self.next_frame = None;
     }
 }
 
@@ -215,14 +232,6 @@ mod tests {
     }
 
     #[test]
-    fn frames_from_another_sample_rate_are_scaled_to_48k() {
-        assert_eq!(frames_at_48k(44_100, 44_100), 48_000);
-        assert_eq!(frames_at_48k(1_000, 48_000), 1_000);
-        assert_eq!(frames_at_48k(500, 24_000), 1_000);
-        assert_eq!(frames_at_48k(10, 0), 0);
-    }
-
-    #[test]
     fn the_timeline_advances_exactly_one_10ms_block_per_tick() {
         let mut timeline = Timeline::new(123);
         assert_eq!(
@@ -246,5 +255,41 @@ mod tests {
 
         let short = TimedBlock::new(0, vec![0; 10]);
         assert!(!short.is_full_block());
+    }
+
+    #[test]
+    fn the_stamp_policy_starts_at_the_current_tick_and_advances_within_one_pump() {
+        let mut policy = StampPolicy::new();
+        assert_eq!(policy.stamp(0), 0);
+        assert_eq!(policy.stamp(0), 480);
+        assert_eq!(policy.stamp(0), 960);
+    }
+
+    #[test]
+    fn the_first_pull_after_a_late_start_uses_the_current_tick() {
+        let mut policy = StampPolicy::new();
+        assert_eq!(policy.stamp(7 * 480), 7 * 480);
+        assert_eq!(policy.stamp(7 * 480), 8 * 480);
+        assert_eq!(policy.stamp(7 * 480), 9 * 480);
+    }
+
+    #[test]
+    fn a_late_pump_jumps_to_the_current_tick_instead_of_drifting_into_silence() {
+        let mut policy = StampPolicy::new();
+        assert_eq!(policy.stamp(0), 0);
+        assert_eq!(policy.stamp(0), 480);
+        // The engine woke seven blocks later. A sequence that kept counting
+        // from 960 would stay behind forever; the next real block must use the
+        // current master tick.
+        assert_eq!(policy.stamp(7 * 480), 7 * 480);
+        assert_eq!(policy.stamp(7 * 480), 8 * 480);
+    }
+
+    #[test]
+    fn resetting_the_stamp_policy_restarts_at_the_next_master_tick() {
+        let mut policy = StampPolicy::new();
+        assert_eq!(policy.stamp(480), 480);
+        policy.reset();
+        assert_eq!(policy.stamp(960), 960);
     }
 }

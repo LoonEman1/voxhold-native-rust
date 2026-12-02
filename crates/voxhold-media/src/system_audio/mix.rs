@@ -21,27 +21,40 @@
 //!   the producer still returns silence blocks.
 //! - An open failure is a typed error (`MixError`). The initial plan is strict:
 //!   if any planned root cannot open, `start` fails instead of silently
-//!   publishing a different route. A runtime `add_root` failure is reported and
-//!   the existing roots keep playing.
+//!   publishing a different route. A runtime `add_root` failure is queued and
+//!   the existing roots keep playing; when every owned root has failed,
+//!   [`AudioProducer::failure`](super::AudioProducer::failure) becomes terminal
+//!   so the engine stops a silent publication.
+//! - The mixer does not deduplicate. It mixes exactly the blocks its sources
+//!   return. Near-simultaneous copies are summed; removing a duplicate is the
+//!   job of the capture plan and its verified session roles, not of this mixer.
 //!
 //! The source adapter owns the real capture. Tests inject fakes through
 //! [`CaptureSourceFactory`], so no COM, WASAPI or device is needed.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fmt,
+    sync::mpsc,
+    thread,
 };
 
 use super::{
     AudioProducer, BLOCK_FRAMES, BLOCK_SAMPLES, CHANNELS, MAX_QUEUE_BLOCKS, SAMPLE_RATE,
-    plan::CapturePlan,
-    process_tree::{ProcessIdentity, ProcessTree},
-    timeline::{BlockClock, TimedBlock, Timeline, align_block, monotonic_clock, monotonic_now},
+    plan::{AudioSessionSnapshot, CapturePlan},
+    process_tree::ProcessTree,
+    timeline::{
+        BlockClock, StampPolicy, TimedBlock, Timeline, align_block, monotonic_clock, monotonic_now,
+    },
 };
 
 /// A short 2.5 ms ramp. It is applied per source, not across the whole mix, so
 /// a start or stop cannot hide a duplicate from another source.
 const RAMP_FRAMES: usize = SAMPLE_RATE as usize / 400;
+
+/// Bounded per-root error queue. Opening or reading a root is a rare event, so
+/// this only needs to keep enough history for the engine to report it.
+const MAX_PENDING_ERRORS: usize = 16;
 
 /// Why a source could not be opened.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,8 +109,9 @@ impl std::error::Error for SourceOpenError {}
 /// or personal data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MixErrorKind {
-    /// A required source did not open.
-    SourceOpen,
+    /// A required source did not open. The nested reason lets the UI tell a
+    /// missing process-loopback route from a reused PID.
+    SourceOpen(OpenFailure),
     /// An open source stopped reading.
     SourceRead,
 }
@@ -113,7 +127,7 @@ pub struct MixError {
 impl fmt::Display for MixError {
     fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.kind {
-            MixErrorKind::SourceOpen => write!(
+            MixErrorKind::SourceOpen(_) => write!(
                 output,
                 "Не удалось открыть источник PID {}: {}",
                 self.root, self.detail
@@ -140,14 +154,19 @@ pub enum RootState {
 /// Readiness and counters of one root. `dropped` covers whole mixer blocks
 /// evicted from this root's queue plus any blocks the source itself reports as
 /// dropped; `late` is the subset discarded because their 10 ms slot had already
-/// passed. Neither value contains audio or personal data.
+/// passed. Both are cumulative across a remove/re-add of the same root, and
+/// neither value contains audio or personal data.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RootStatus {
     pub root: u32,
     pub state: RootState,
+    /// How many times this root has been opened, including re-adds.
+    pub opens: u64,
     pub dropped: u64,
     pub late: u64,
     pub failure: Option<String>,
+    /// Typed reason of the current failure, if any.
+    pub failure_kind: Option<MixErrorKind>,
 }
 
 /// One open process-loopback capture.
@@ -186,23 +205,29 @@ pub trait CaptureSourceFactory: Send {
 }
 
 struct Track {
-    source: Box<dyn CaptureSource>,
+    source: Option<Box<dyn CaptureSource>>,
     queue: VecDeque<TimedBlock>,
     /// Last sample delivered by this source, used for a per-source fade.
     last: [i16; CHANNELS as usize],
     playing: bool,
+    /// Cumulative counters of this root before this open. They keep a
+    /// remove/re-add from resetting the public statistics.
+    base_dropped: u64,
+    base_late: u64,
     queue_dropped: u64,
     late: u64,
     source_dropped: u64,
 }
 
 impl Track {
-    fn new(source: Box<dyn CaptureSource>) -> Self {
+    fn new(source: Box<dyn CaptureSource>, base_dropped: u64, base_late: u64) -> Self {
         Self {
-            source,
+            source: Some(source),
             queue: VecDeque::with_capacity(MAX_QUEUE_BLOCKS),
             last: [0; CHANNELS as usize],
             playing: false,
+            base_dropped,
+            base_late,
             queue_dropped: 0,
             late: 0,
             source_dropped: 0,
@@ -210,14 +235,28 @@ impl Track {
     }
 
     fn total_dropped(&self) -> u64 {
-        self.queue_dropped.saturating_add(self.source_dropped)
+        self.base_dropped
+            .saturating_add(self.queue_dropped)
+            .saturating_add(self.source_dropped)
+    }
+
+    fn total_late(&self) -> u64 {
+        self.base_late.saturating_add(self.late)
+    }
+
+    fn refresh_source_dropped(&mut self) {
+        self.source_dropped = self.source.as_ref().map_or(0, |source| source.dropped());
     }
 
     /// Move everything currently available into the bounded queue. The loop is
     /// capped, so a misbehaving source cannot hold the engine tick.
     fn pump(&mut self, now_frame: u64) {
         for _ in 0..MAX_QUEUE_BLOCKS {
-            let Some(mut block) = self.source.poll(now_frame) else {
+            let next = match self.source.as_mut() {
+                Some(source) => source.poll(now_frame),
+                None => break,
+            };
+            let Some(mut block) = next else {
                 break;
             };
             if !block.is_full_block() {
@@ -231,7 +270,7 @@ impl Track {
             }
             self.queue.push_back(block);
         }
-        self.source_dropped = self.source.dropped();
+        self.refresh_source_dropped();
     }
 
     /// Add this source's contribution for `position` into `out`. A block that
@@ -268,7 +307,7 @@ impl Track {
             }
             None => {}
         }
-        self.source_dropped = self.source.dropped();
+        self.refresh_source_dropped();
     }
 
     fn add_with_fade_in(&self, input: &[i16], out: &mut [i32; BLOCK_SAMPLES]) {
@@ -299,14 +338,62 @@ impl Track {
         }
     }
 
-    fn close(&mut self) {
-        // Read the source counter before `stop` drops the capture adapter.
-        let source_dropped = self.source.dropped();
-        self.source.stop();
+    /// Hand the source to the stopper thread and return the cumulative
+    /// counters. `stop`/join must never run on the audio tick: a broken device
+    /// may hold the join for its full timeout.
+    fn take_for_retire(&mut self) -> (Option<Box<dyn CaptureSource>>, u64, u64) {
+        self.refresh_source_dropped();
         let cleared = self.queue.len() as u64;
         self.queue.clear();
         self.queue_dropped = self.queue_dropped.saturating_add(cleared);
-        self.source_dropped = source_dropped;
+        let dropped = self.total_dropped();
+        let late = self.total_late();
+        (self.source.take(), dropped, late)
+    }
+}
+
+/// Stops retired sources on a dedicated thread. Sending is non-blocking, so
+/// `next_block` and `remove_root` never wait for a WASAPI join.
+struct Retirer {
+    sender: Option<mpsc::Sender<Box<dyn CaptureSource>>>,
+    fallback: Vec<Box<dyn CaptureSource>>,
+}
+
+impl Retirer {
+    fn new() -> Self {
+        let (sender, receiver) = mpsc::channel::<Box<dyn CaptureSource>>();
+        let spawned = thread::Builder::new()
+            .name("voxhold-mixer-retire".into())
+            .spawn(move || {
+                while let Ok(mut source) = receiver.recv() {
+                    source.stop();
+                }
+            });
+        // If the OS refuses a thread, keep the source in the fallback list and
+        // release it when the producer itself is dropped, never on the tick.
+        Self {
+            sender: spawned.ok().map(|_| sender),
+            fallback: Vec::new(),
+        }
+    }
+
+    fn retire(&mut self, mut source: Box<dyn CaptureSource>) {
+        if let Some(sender) = &self.sender {
+            match sender.send(source) {
+                Ok(()) => return,
+                Err(error) => source = error.0,
+            }
+        }
+        self.fallback.push(source);
+    }
+}
+
+impl Drop for Retirer {
+    fn drop(&mut self) {
+        // Dropping the sender closes the queue; the stopper thread drains it
+        // and exits. Sources only reach `fallback` if the thread could not be
+        // created, in which case this drop is still off the audio tick.
+        self.fallback.clear();
     }
 }
 
@@ -317,13 +404,21 @@ pub struct MultiSourceProducer {
     timeline: Timeline,
     tracks: BTreeMap<u32, Track>,
     statuses: BTreeMap<u32, RootStatus>,
-    pending_error: Option<MixError>,
+    /// Roots requested by the plan or `add_root` that were not removed on
+    /// purpose. Unlike `tracks`, this keeps failed roots so `failure()` can tell
+    /// "all owned roots failed" from "the user removed every root".
+    owned: BTreeSet<u32>,
+    retirer: Retirer,
+    pending_errors: VecDeque<MixError>,
 }
 
 impl MultiSourceProducer {
     /// Open every root of an approved plan on the real clock. This is strict:
     /// one failed root fails the whole start, so the engine never publishes a
     /// silently different route.
+    ///
+    /// Roots are opened sequentially, and a process-loopback open can wait for
+    /// its bounded readiness timeout. Call this off the UI and audio threads.
     pub fn start(
         plan: &CapturePlan,
         factory: Box<dyn CaptureSourceFactory>,
@@ -351,7 +446,9 @@ impl MultiSourceProducer {
             timeline: Timeline::new(start_frame),
             tracks: BTreeMap::new(),
             statuses: BTreeMap::new(),
-            pending_error: None,
+            owned: BTreeSet::new(),
+            retirer: Retirer::new(),
+            pending_errors: VecDeque::new(),
         };
         for root in &plan.roots {
             if let Err(error) = producer.add_root_inner(*root) {
@@ -370,17 +467,20 @@ impl MultiSourceProducer {
     }
 
     /// Stop one root, drop its queue and continue with the rest. Returns false
-    /// when the root was not active.
+    /// when the root had no active capture. A previously failed root is removed
+    /// from the owned set even then, so the terminal/all-failed state can clear.
     pub fn remove_root(&mut self, root: u32) -> bool {
-        let Some(mut track) = self.tracks.remove(&root) else {
+        self.owned.remove(&root);
+        let Some(track) = self.tracks.remove(&root) else {
             return false;
         };
-        track.close();
+        let (dropped, late) = self.retire_track(track);
         if let Some(status) = self.statuses.get_mut(&root) {
             status.state = RootState::Closed;
-            status.dropped = track.total_dropped();
-            status.late = track.late;
+            status.dropped = dropped;
+            status.late = late;
             status.failure = None;
+            status.failure_kind = None;
         }
         true
     }
@@ -397,6 +497,12 @@ impl MultiSourceProducer {
         self.tracks.keys().copied()
     }
 
+    /// Cumulative block drops across every root status. The trait-level
+    /// [`AudioProducer::dropped`] deliberately does not use this value.
+    pub fn root_dropped(&self) -> u64 {
+        self.statuses.values().map(|status| status.dropped).sum()
+    }
+
     /// Current master block position. Advanced by one 10 ms block per
     /// [`AudioProducer::next_block`] call.
     pub fn position(&self) -> u64 {
@@ -407,20 +513,60 @@ impl MultiSourceProducer {
         self.clock
     }
 
-    /// The last typed failure (open or read). Runtime failures do not stop the
-    /// producer; the engine can report this and keep the remaining roots.
+    /// Pop the oldest typed failure (open or read). Runtime failures do not stop
+    /// the producer; the engine can report them and keep the remaining roots.
     pub fn take_error(&mut self) -> Option<MixError> {
-        self.pending_error.take()
+        self.pending_errors.pop_front()
     }
 
     pub fn last_error(&self) -> Option<&MixError> {
-        self.pending_error.as_ref()
+        self.pending_errors.back()
+    }
+
+    fn push_error(&mut self, error: MixError) {
+        if self.pending_errors.len() == MAX_PENDING_ERRORS {
+            self.pending_errors.pop_front();
+        }
+        self.pending_errors.push_back(error);
+    }
+
+    /// `Some` only when every owned root has failed. Removing roots on purpose
+    /// clears the owned set, so an intentionally empty mix stays alive.
+    fn terminal_failure(&self) -> Option<MixError> {
+        if self.owned.is_empty() {
+            return None;
+        }
+        let mut first = None;
+        for root in &self.owned {
+            let Some(status) = self.statuses.get(root) else {
+                return None;
+            };
+            if status.state != RootState::Failed {
+                return None;
+            }
+            if first.is_none() {
+                first = Some(MixError {
+                    kind: status.failure_kind.unwrap_or(MixErrorKind::SourceRead),
+                    root: *root,
+                    detail: status
+                        .failure
+                        .clone()
+                        .unwrap_or_else(|| "источник остановился".into()),
+                });
+            }
+        }
+        first
     }
 
     fn add_root_inner(&mut self, root: u32) -> Result<(), MixError> {
         if self.tracks.contains_key(&root) {
             return Ok(());
         }
+        let (opens, base_dropped, base_late) = match self.statuses.get(&root) {
+            Some(status) => (status.opens.saturating_add(1), status.dropped, status.late),
+            None => (1, 0, 0),
+        };
+        self.owned.insert(root);
         match self.factory.open(root, self.clock) {
             Ok(source) => {
                 self.statuses.insert(
@@ -428,59 +574,69 @@ impl MultiSourceProducer {
                     RootStatus {
                         root,
                         state: RootState::Ready,
-                        dropped: 0,
-                        late: 0,
+                        opens,
+                        dropped: base_dropped,
+                        late: base_late,
                         failure: None,
+                        failure_kind: None,
                     },
                 );
-                self.tracks.insert(root, Track::new(source));
+                self.tracks
+                    .insert(root, Track::new(source, base_dropped, base_late));
                 Ok(())
             }
             Err(error) => {
+                let kind = MixErrorKind::SourceOpen(error.kind);
                 let detail = error.detail;
                 self.statuses.insert(
                     root,
                     RootStatus {
                         root,
                         state: RootState::Failed,
-                        dropped: 0,
-                        late: 0,
+                        opens,
+                        dropped: base_dropped,
+                        late: base_late,
                         failure: Some(detail.clone()),
+                        failure_kind: Some(kind),
                     },
                 );
-                let failure = MixError {
-                    kind: MixErrorKind::SourceOpen,
-                    root,
-                    detail,
-                };
-                self.pending_error = Some(failure.clone());
+                let failure = MixError { kind, root, detail };
+                self.push_error(failure.clone());
                 Err(failure)
             }
         }
     }
 
     fn fail_root(&mut self, root: u32, detail: String) {
-        if let Some(mut track) = self.tracks.remove(&root) {
-            track.close();
+        if let Some(track) = self.tracks.remove(&root) {
+            let (dropped, late) = self.retire_track(track);
             if let Some(status) = self.statuses.get_mut(&root) {
                 status.state = RootState::Failed;
-                status.dropped = track.total_dropped();
-                status.late = track.late;
+                status.dropped = dropped;
+                status.late = late;
                 status.failure = Some(detail.clone());
+                status.failure_kind = Some(MixErrorKind::SourceRead);
             }
         }
-        self.pending_error = Some(MixError {
+        self.push_error(MixError {
             kind: MixErrorKind::SourceRead,
             root,
             detail,
         });
     }
 
-    fn stop_all(&mut self) {
-        for track in self.tracks.values_mut() {
-            track.close();
+    fn retire_track(&mut self, mut track: Track) -> (u64, u64) {
+        let (source, dropped, late) = track.take_for_retire();
+        if let Some(source) = source {
+            self.retirer.retire(source);
         }
-        self.tracks.clear();
+        (dropped, late)
+    }
+
+    fn stop_all(&mut self) {
+        for (_, track) in std::mem::take(&mut self.tracks) {
+            self.retire_track(track);
+        }
     }
 }
 
@@ -496,14 +652,15 @@ impl AudioProducer for MultiSourceProducer {
             tracks, statuses, ..
         } = self;
         for (&root, track) in tracks.iter_mut() {
-            if let Some(detail) = track.source.failure() {
+            let failure = track.source.as_ref().and_then(|source| source.failure());
+            if let Some(detail) = failure {
                 failed.push((root, detail));
                 continue;
             }
             track.render(position, &mut mixed);
             if let Some(status) = statuses.get_mut(&root) {
                 status.dropped = track.total_dropped();
-                status.late = track.late;
+                status.late = track.total_late();
             }
         }
         for (root, detail) in failed {
@@ -518,14 +675,20 @@ impl AudioProducer for MultiSourceProducer {
         )
     }
 
-    /// A per-root failure must not turn the whole monitor track into silence;
-    /// it is reported through [`Self::take_error`] and the root status instead.
+    /// Per-root failures are queued and reported in [`RootStatus`]. Only when
+    /// every owned root has failed does this return `Some`, so the engine stops
+    /// a silent publication instead of hiding a total capture failure. An
+    /// intentionally empty mix (all roots removed) stays alive with silence.
     fn failure(&self) -> Option<String> {
-        None
+        self.terminal_failure().map(|error| error.to_string())
     }
 
+    /// Whole-mix drops only. Per-root queue drops and stale blocks are exposed
+    /// through [`RootStatus`] and [`Self::root_dropped`] instead, so
+    /// `ProgramAudio` does not apply a whole-mix ramp for one source's gap.
+    /// The mixer itself always returns a complete block with per-source fades.
     fn dropped(&self) -> u64 {
-        self.statuses.values().map(|status| status.dropped).sum()
+        0
     }
 }
 
@@ -537,11 +700,12 @@ impl Drop for MultiSourceProducer {
 
 /// Production adapter: one Windows process-loopback capture per root.
 ///
-/// The factory never asks for a whole-device scope. `expect` lets the next
-/// slice carry the planned `pid + creation_time` identity from the session
-/// snapshot; `open` rejects a reused PID before starting the capture.
+/// The factory never asks for a whole-device scope. It is fail-closed: an
+/// expected session and a process snapshot are required for every root, because
+/// a bare PID can belong to another process after Windows reuses it. The next
+/// slice must call [`Self::expect`] for every planned root before opening.
 pub struct ProcessLoopbackFactory {
-    expected: BTreeMap<u32, ProcessIdentity>,
+    expected: BTreeMap<u32, AudioSessionSnapshot>,
     tree: Option<ProcessTree>,
 }
 
@@ -560,16 +724,16 @@ impl ProcessLoopbackFactory {
     }
 
     /// Provide the process snapshot the capture opens against. Without it an
-    /// expected identity cannot be proven and `open` rejects the root.
+    /// expected identity cannot be proven and `open` rejects every root.
     pub fn with_process_tree(mut self, tree: ProcessTree) -> Self {
         self.tree = Some(tree);
         self
     }
 
-    /// Require the planned process identity. A bare PID is not enough because
-    /// Windows reuses PIDs after the process exits.
-    pub fn expect(&mut self, identity: ProcessIdentity) {
-        self.expected.insert(identity.pid, identity);
+    /// Require the planned session identity. [`super::enumerator::same_process`]
+    /// checks the PID and creation time before the capture opens.
+    pub fn expect(&mut self, session: AudioSessionSnapshot) {
+        self.expected.insert(session.pid, session);
     }
 }
 
@@ -577,46 +741,37 @@ impl CaptureSourceFactory for ProcessLoopbackFactory {
     fn open(
         &mut self,
         root: u32,
-        clock: BlockClock,
+        _clock: BlockClock,
     ) -> Result<Box<dyn CaptureSource>, SourceOpenError> {
-        if let Some(expected) = self.expected.get(&root) {
-            let same = expected.creation_time.is_some()
-                && self
-                    .tree
-                    .as_ref()
-                    .and_then(|tree| tree.node(root))
-                    .is_some_and(|node| node.creation_time == expected.creation_time);
-            if !same {
-                return Err(SourceOpenError::identity_changed());
-            }
+        let Some(session) = self.expected.get(&root) else {
+            return Err(SourceOpenError::identity_changed());
+        };
+        let Some(tree) = self.tree.as_ref() else {
+            return Err(SourceOpenError::identity_changed());
+        };
+        if !super::enumerator::same_process(session, tree) {
+            return Err(SourceOpenError::identity_changed());
         }
         let capture = super::SystemAudio::start(super::CaptureScope::Process { pid: root })
             .map_err(SourceOpenError::capture)?;
         Ok(Box::new(ProcessLoopbackSource {
             capture: Some(capture),
-            clock,
-            next_frame: None,
+            stamp: StampPolicy::new(),
         }))
     }
 }
 
 struct ProcessLoopbackSource {
     capture: Option<super::SystemAudio>,
-    clock: BlockClock,
-    next_frame: Option<u64>,
+    stamp: StampPolicy,
 }
 
 impl CaptureSource for ProcessLoopbackSource {
-    fn poll(&mut self, _now_frame: u64) -> Option<TimedBlock> {
+    fn poll(&mut self, now_frame: u64) -> Option<TimedBlock> {
         let block = self.capture.as_mut()?.next_block()?;
-        let now = self.clock.block_at(monotonic_now());
-        // Keep one reading per tick even when the capture queue delivers two
-        // blocks in one wake; a late block would be stale anyway.
-        let start = match self.next_frame {
-            Some(next) => now.max(next),
-            None => now,
-        };
-        self.next_frame = Some(start.saturating_add(BLOCK_FRAMES as u64));
+        // Stamp from the master tick, never from a fresh QPC read: a slow pump
+        // would otherwise run ahead of the timeline and stay silent forever.
+        let start = self.stamp.stamp(now_frame);
         Some(TimedBlock {
             start_frame: start,
             samples: block,

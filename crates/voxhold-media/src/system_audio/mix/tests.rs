@@ -3,17 +3,17 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc, mpsc::Sender},
+    thread::{self, ThreadId},
+    time::Duration,
 };
 
 use super::*;
-use crate::{
-    publisher::engine::audio_tests::audio_marker::{Burst, MarkerProducer, count_bursts},
-    system_audio::{
-        BLOCK_FRAMES, BLOCK_SAMPLES, SAMPLE_RATE,
-        process_tree::{ProcessIdentity, ProcessNode, ProcessTree},
-        timeline::{BlockClock, TimedBlock},
-    },
+use crate::system_audio::{
+    BLOCK_FRAMES, BLOCK_SAMPLES, SAMPLE_RATE,
+    plan::{AudioSessionSnapshot, SessionRole, SessionState},
+    process_tree::{ProcessNode, ProcessTree},
+    timeline::{BlockClock, TimedBlock},
 };
 
 type SharedConfig = Arc<Mutex<FakeConfig>>;
@@ -33,11 +33,18 @@ struct ReadFailure {
     detail: String,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct StopEvent {
+    root: u32,
+    thread: ThreadId,
+}
+
 #[derive(Default)]
 struct FakeConfig {
     scripts: BTreeMap<u32, Vec<Packet>>,
     failures: BTreeMap<u32, String>,
     read_failures: BTreeMap<u32, ReadFailure>,
+    stop_events: Option<Sender<StopEvent>>,
 }
 
 struct FakeSource {
@@ -47,6 +54,7 @@ struct FakeSource {
     stopped: bool,
     root: u32,
     stop_log: Log,
+    stop_events: Option<Sender<StopEvent>>,
 }
 
 impl CaptureSource for FakeSource {
@@ -78,6 +86,12 @@ impl CaptureSource for FakeSource {
         if !self.stopped {
             self.stopped = true;
             self.stop_log.lock().expect("stop log").push(self.root);
+            if let Some(sender) = &self.stop_events {
+                let _ = sender.send(StopEvent {
+                    root: self.root,
+                    thread: thread::current().id(),
+                });
+            }
         }
     }
 }
@@ -101,6 +115,7 @@ impl CaptureSourceFactory for FakeFactory {
         }
         let packets = config.scripts.remove(&root).unwrap_or_default();
         let read_failure = config.read_failures.get(&root).cloned();
+        let stop_events = config.stop_events.clone();
         Ok(Box::new(FakeSource {
             packets: packets.into(),
             polls: 0,
@@ -108,6 +123,7 @@ impl CaptureSourceFactory for FakeFactory {
             stopped: false,
             root,
             stop_log: self.stopped.clone(),
+            stop_events,
         }))
     }
 }
@@ -116,6 +132,19 @@ fn plan(roots: &[u32]) -> CapturePlan {
     CapturePlan {
         roots: roots.to_vec(),
         ..CapturePlan::default()
+    }
+}
+
+fn session(pid: u32, creation_time: u64) -> AudioSessionSnapshot {
+    AudioSessionSnapshot {
+        endpoint_id: "endpoint".into(),
+        instance_id: 1,
+        pid,
+        creation_time: Some(creation_time),
+        state: SessionState::Active,
+        is_system_sounds: false,
+        image_name: Some("game.exe".into()),
+        role: SessionRole::Original,
     }
 }
 
@@ -131,6 +160,18 @@ fn start(
         stopped: stopped.clone(),
     });
     MultiSourceProducer::start_with(&plan(roots), factory, BlockClock::new(0, 48_000), 0)
+}
+
+fn wait_for_stop(receiver: &mpsc::Receiver<StopEvent>, root: u32) -> ThreadId {
+    for _ in 0..8 {
+        let event = receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the retire thread must stop the source");
+        if event.root == root {
+            return event.thread;
+        }
+    }
+    panic!("root {root} was not stopped");
 }
 
 fn constant_block(left: i16, right: i16) -> Vec<i16> {
@@ -181,21 +222,6 @@ fn tone_packets(
         .collect()
 }
 
-fn marker_packets(bursts: Vec<Burst>, max_ms: u32, start_frame: u64) -> Vec<Packet> {
-    let mut source = MarkerProducer::new(bursts, max_ms);
-    let blocks = (max_ms / 10) as u64;
-    (0..blocks)
-        .map(|index| {
-            let start = start_frame + index * BLOCK_FRAMES as u64;
-            Packet {
-                available_at: start,
-                start_frame: start,
-                samples: source.next_block().expect("marker block"),
-            }
-        })
-        .collect()
-}
-
 fn render_left(producer: &mut MultiSourceProducer, blocks: usize) -> Vec<i16> {
     let mut mono = Vec::with_capacity(blocks * BLOCK_FRAMES as usize);
     for _ in 0..blocks {
@@ -236,6 +262,98 @@ fn two_fake_tones_mix_without_crossing_channels() {
     }
     assert_eq!(producer.roots().collect::<Vec<_>>(), vec![1, 2]);
     assert_eq!(producer.status(1).expect("root 1").state, RootState::Ready);
+}
+
+#[test]
+fn two_sources_on_the_same_channel_are_added_sample_wise() {
+    let config = SharedConfig::default();
+    let opened = Log::default();
+    let stopped = Log::default();
+    {
+        let mut config = config.lock().expect("config");
+        config
+            .scripts
+            .insert(1, constant_packets(0, 3, 1_000, -1_000));
+        config.scripts.insert(2, constant_packets(0, 3, 500, -500));
+    }
+    let mut producer = start(&[1, 2], &config, &opened, &stopped).expect("start");
+    let mixed = producer.next_block().expect("block");
+    assert_eq!(mixed[(RAMP_FRAMES + 1) * 2], 1_500);
+    assert_eq!(mixed[(RAMP_FRAMES + 1) * 2 + 1], -1_500);
+}
+
+#[test]
+fn an_early_block_waits_for_its_tick_and_is_not_played_ahead() {
+    let config = SharedConfig::default();
+    let opened = Log::default();
+    let stopped = Log::default();
+    {
+        let mut config = config.lock().expect("config");
+        config.scripts.insert(1, constant_packets(0, 5, 0, 0));
+        config.scripts.insert(
+            2,
+            vec![
+                Packet {
+                    // Available immediately, but its slot is 20 ms later.
+                    available_at: 0,
+                    start_frame: 960,
+                    samples: constant_block(0, 500),
+                },
+                Packet {
+                    available_at: 1_440,
+                    start_frame: 1_440,
+                    samples: constant_block(0, 500),
+                },
+            ],
+        );
+    }
+    let mut producer = start(&[1, 2], &config, &opened, &stopped).expect("start");
+    let first = producer.next_block().expect("tick 0");
+    let second = producer.next_block().expect("tick 1");
+    assert!(first.iter().all(|sample| *sample == 0));
+    assert!(
+        second.iter().all(|sample| *sample == 0),
+        "the early block must stay queued, not play at tick 1"
+    );
+
+    let third = producer.next_block().expect("tick 2");
+    assert_eq!(third[(RAMP_FRAMES + 1) * 2 + 1], 500);
+    assert_eq!(producer.status(2).expect("root 2").late, 0);
+}
+
+#[test]
+fn a_short_block_is_dropped_and_counted_instead_of_panicking() {
+    let config = SharedConfig::default();
+    let opened = Log::default();
+    let stopped = Log::default();
+    {
+        let mut config = config.lock().expect("config");
+        config.scripts.insert(
+            1,
+            vec![
+                Packet {
+                    available_at: 0,
+                    start_frame: 0,
+                    samples: vec![7; 10],
+                },
+                Packet {
+                    available_at: 480,
+                    start_frame: 480,
+                    samples: constant_block(1_000, 1_000),
+                },
+            ],
+        );
+    }
+    let mut producer = start(&[1], &config, &opened, &stopped).expect("start");
+    let first = producer.next_block().expect("tick 0");
+    assert!(
+        first.iter().all(|sample| *sample == 0),
+        "a short block is not padded or mixed"
+    );
+    assert_eq!(producer.status(1).expect("root 1").dropped, 1);
+
+    let second = producer.next_block().expect("tick 1");
+    assert_eq!(second[(RAMP_FRAMES + 1) * 2], 1_000);
 }
 
 #[test]
@@ -299,7 +417,12 @@ fn a_stale_source_block_is_counted_and_never_replayed() {
     let status = producer.status(2).expect("root 2");
     assert_eq!(status.late, 1, "one stale block was discarded");
     assert!(status.dropped >= 1);
-    assert_eq!(producer.dropped(), status.dropped);
+    assert_eq!(
+        producer.dropped(),
+        0,
+        "per-root drops must not trigger a whole-mix ramp"
+    );
+    assert_eq!(producer.root_dropped(), status.dropped);
 
     let fourth = producer.next_block().expect("tick 3");
     assert!(fourth.iter().all(|sample| *sample == 0));
@@ -379,7 +502,39 @@ fn a_full_queue_drops_the_oldest_block_and_counts_it() {
         "the three blocks that did not fit were evicted"
     );
     assert_eq!(status.late, 0, "overflow is not a stale-slot discard");
-    assert_eq!(producer.dropped(), 3);
+    assert_eq!(
+        producer.dropped(),
+        0,
+        "per-root overflow is not a whole-mix gap"
+    );
+    assert_eq!(producer.root_dropped(), 3);
+}
+
+#[test]
+fn a_per_root_overflow_does_not_ramp_the_other_source() {
+    let config = SharedConfig::default();
+    let opened = Log::default();
+    let stopped = Log::default();
+    {
+        let mut config = config.lock().expect("config");
+        config
+            .scripts
+            .insert(1, constant_packets(0, 6, 1_000, -1_000));
+        let mut flooded = constant_packets(0, 10, 0, 500);
+        for packet in &mut flooded {
+            packet.available_at = 0;
+        }
+        config.scripts.insert(2, flooded);
+    }
+    let mut producer = start(&[1, 2], &config, &opened, &stopped).expect("start");
+    producer.next_block().expect("tick 0");
+    let second = producer.next_block().expect("tick 1");
+    // Root 2 overflowed and faded out. Root 1 must keep its exact level with no
+    // whole-mix ramp triggered by root 2's drop counter.
+    assert_eq!(second[(RAMP_FRAMES + 1) * 2], 1_000);
+    assert_eq!(second[(RAMP_FRAMES + 1) * 2 + 1], -1_000);
+    assert!(producer.root_dropped() > 0);
+    assert_eq!(producer.dropped(), 0);
 }
 
 #[test]
@@ -387,8 +542,10 @@ fn roots_can_be_added_and_removed_during_playback() {
     let config = SharedConfig::default();
     let opened = Log::default();
     let stopped = Log::default();
+    let (stop_tx, stop_rx) = mpsc::channel();
     {
         let mut config = config.lock().expect("config");
+        config.stop_events = Some(stop_tx);
         config
             .scripts
             .insert(1, constant_packets(0, 12, 1_000, -1_000));
@@ -416,15 +573,55 @@ fn roots_can_be_added_and_removed_during_playback() {
     assert_eq!(only_late[(RAMP_FRAMES + 1) * 2], 0);
     assert_eq!(only_late[(RAMP_FRAMES + 1) * 2 + 1], 500);
     assert_eq!(producer.status(1).expect("root 1").state, RootState::Closed);
-    assert!(stopped.lock().expect("stop log").contains(&1));
+    wait_for_stop(&stop_rx, 1);
 
     assert!(producer.remove_root(2));
+    wait_for_stop(&stop_rx, 2);
     assert_eq!(producer.roots().count(), 0);
     for _ in 0..3 {
         let silence = producer.next_block().expect("the producer stays alive");
         assert!(silence.iter().all(|sample| *sample == 0));
     }
     assert_eq!(producer.status(2).expect("root 2").state, RootState::Closed);
+}
+
+#[test]
+fn removing_and_readding_a_root_keeps_stats_and_does_not_replay_old_blocks() {
+    let config = SharedConfig::default();
+    let opened = Log::default();
+    let stopped = Log::default();
+    let (stop_tx, stop_rx) = mpsc::channel();
+    {
+        let mut config = config.lock().expect("config");
+        config.stop_events = Some(stop_tx);
+        config
+            .scripts
+            .insert(1, constant_packets(0, 12, 1_000, 1_000));
+    }
+    let mut producer = start(&[1], &config, &opened, &stopped).expect("start");
+    producer.next_block().expect("tick 0");
+    assert_eq!(producer.status(1).expect("root").opens, 1);
+    assert!(producer.remove_root(1));
+    wait_for_stop(&stop_rx, 1);
+    let dropped_before = producer.status(1).expect("root").dropped;
+
+    {
+        let mut config = config.lock().expect("config");
+        // The new source starts at the current tick, not at frame 0.
+        config
+            .scripts
+            .insert(1, constant_packets(producer.position(), 12, -1_000, -1_000));
+    }
+    producer.add_root(1).expect("re-add");
+    let block = producer.next_block().expect("tick 1");
+    assert_eq!(
+        block[(RAMP_FRAMES + 1) * 2],
+        -1_000,
+        "queued audio from the previous open must not replay"
+    );
+    let status = producer.status(1).expect("root");
+    assert_eq!(status.opens, 2);
+    assert_eq!(status.dropped, dropped_before);
 }
 
 #[test]
@@ -451,12 +648,113 @@ fn all_sources_gone_outputs_silence_and_keeps_the_producer_alive() {
 }
 
 #[test]
-fn an_open_failure_fails_start_and_stops_already_opened_sources() {
+fn a_read_failure_before_the_first_block_is_reported_and_other_roots_continue() {
     let config = SharedConfig::default();
     let opened = Log::default();
     let stopped = Log::default();
     {
         let mut config = config.lock().expect("config");
+        config
+            .scripts
+            .insert(1, constant_packets(0, 6, 1_000, -1_000));
+        config.scripts.insert(2, constant_packets(0, 6, 0, 500));
+        config.read_failures.insert(
+            2,
+            ReadFailure {
+                after_polls: 0,
+                detail: "источник не стартовал".into(),
+            },
+        );
+    }
+    let mut producer = start(&[1, 2], &config, &opened, &stopped).expect("start");
+    let first = producer.next_block().expect("tick 0");
+    assert_eq!(
+        first[(RAMP_FRAMES + 1) * 2],
+        1_000,
+        "the healthy root still plays"
+    );
+    assert_eq!(
+        first[(RAMP_FRAMES + 1) * 2 + 1],
+        -1_000,
+        "the failed root never contributed"
+    );
+    assert!(
+        producer.failure().is_none(),
+        "one failed root is not a terminal mixer failure"
+    );
+    let status = producer.status(2).expect("root 2");
+    assert_eq!(status.state, RootState::Failed);
+    assert_eq!(status.failure_kind, Some(MixErrorKind::SourceRead));
+    assert_eq!(producer.take_error().map(|error| error.root), Some(2));
+}
+
+#[test]
+fn all_owned_roots_failing_is_a_terminal_failure() {
+    let config = SharedConfig::default();
+    let opened = Log::default();
+    let stopped = Log::default();
+    {
+        let mut config = config.lock().expect("config");
+        config
+            .scripts
+            .insert(1, constant_packets(0, 2, 1_000, 1_000));
+        config.read_failures.insert(
+            1,
+            ReadFailure {
+                after_polls: 0,
+                detail: "захват закрыт".into(),
+            },
+        );
+    }
+    let mut producer = start(&[1], &config, &opened, &stopped).expect("start");
+    let block = producer.next_block().expect("still returns a block");
+    assert!(block.iter().all(|sample| *sample == 0));
+    let failure = producer
+        .failure()
+        .expect("the engine must see a terminal error");
+    assert!(failure.contains("захват закрыт"), "{failure}");
+    assert_eq!(producer.status(1).expect("root 1").state, RootState::Failed);
+}
+
+#[test]
+fn a_failed_runtime_add_is_terminal_when_no_other_root_is_owned() {
+    let config = SharedConfig::default();
+    let opened = Log::default();
+    let stopped = Log::default();
+    {
+        let mut config = config.lock().expect("config");
+        config.failures.insert(2, "процесс недоступен".into());
+    }
+    let mut producer = start(&[], &config, &opened, &stopped).expect("empty plan starts");
+    let error = producer.add_root(2).expect_err("the only root cannot open");
+    assert_eq!(error.kind, MixErrorKind::SourceOpen(OpenFailure::Capture));
+    assert!(
+        producer.failure().is_some(),
+        "a failed owned root with no healthy root must be terminal"
+    );
+    assert!(
+        producer
+            .next_block()
+            .expect("still a block")
+            .iter()
+            .all(|s| *s == 0)
+    );
+    assert!(producer.remove_root(2) == false);
+    assert!(
+        producer.failure().is_none(),
+        "removing the failed root intentionally clears the terminal state"
+    );
+}
+
+#[test]
+fn an_open_failure_fails_start_and_stops_already_opened_sources() {
+    let config = SharedConfig::default();
+    let opened = Log::default();
+    let stopped = Log::default();
+    let (stop_tx, stop_rx) = mpsc::channel();
+    {
+        let mut config = config.lock().expect("config");
+        config.stop_events = Some(stop_tx);
         config
             .scripts
             .insert(1, constant_packets(0, 2, 1_000, 1_000));
@@ -467,16 +765,12 @@ fn an_open_failure_fails_start_and_stops_already_opened_sources() {
         Ok(_) => panic!("start must fail when a planned root cannot open"),
         Err(error) => error,
     };
-    assert_eq!(error.kind, MixErrorKind::SourceOpen);
+    assert_eq!(error.kind, MixErrorKind::SourceOpen(OpenFailure::Capture));
     assert_eq!(error.root, 2);
     assert!(error.detail.contains("недоступен"));
     assert!(error.to_string().contains("PID 2"));
     assert_eq!(*opened.lock().expect("open log"), vec![1, 2]);
-    assert_eq!(
-        *stopped.lock().expect("stop log"),
-        vec![1],
-        "the already opened source is stopped, not reused"
-    );
+    wait_for_stop(&stop_rx, 1);
 }
 
 #[test]
@@ -495,7 +789,7 @@ fn a_runtime_open_failure_is_reported_without_replacing_the_running_root() {
     producer.next_block().expect("tick 0");
 
     let error = producer.add_root(2).expect_err("the late root must fail");
-    assert_eq!(error.kind, MixErrorKind::SourceOpen);
+    assert_eq!(error.kind, MixErrorKind::SourceOpen(OpenFailure::Capture));
     assert_eq!(error.root, 2);
     assert_eq!(
         producer.take_error().as_ref().map(|error| error.root),
@@ -517,65 +811,6 @@ fn a_runtime_open_failure_is_reported_without_replacing_the_running_root() {
 }
 
 #[test]
-fn independent_sources_each_keep_one_marker_copy() {
-    let config = SharedConfig::default();
-    let opened = Log::default();
-    let stopped = Log::default();
-    {
-        let mut config = config.lock().expect("config");
-        config.scripts.insert(
-            1,
-            marker_packets(vec![Burst::new(100, 40, 400.0, 0.08)], 1_000, 0),
-        );
-        config.scripts.insert(
-            2,
-            marker_packets(vec![Burst::new(600, 40, 400.0, 0.08)], 1_000, 0),
-        );
-    }
-    let mut producer = start(&[1, 2], &config, &opened, &stopped).expect("start");
-    let mono = render_left(&mut producer, 100);
-    let counted = count_bursts(&mono, 400.0);
-    assert_eq!(
-        counted.count, 2,
-        "one copy per source, not two: {counted:?}"
-    );
-    assert!(
-        counted.starts_ms[0].abs_diff(120) <= 25 && counted.starts_ms[1].abs_diff(620) <= 25,
-        "{counted:?}"
-    );
-}
-
-#[test]
-fn a_duplicated_source_at_another_time_is_two_copies() {
-    let config = SharedConfig::default();
-    let opened = Log::default();
-    let stopped = Log::default();
-    {
-        let mut config = config.lock().expect("config");
-        config.scripts.insert(
-            1,
-            marker_packets(vec![Burst::new(100, 40, 400.0, 0.08)], 1_000, 0),
-        );
-        // The same marker arrives again through a second root 500 ms later.
-        config.scripts.insert(
-            2,
-            marker_packets(vec![Burst::new(100, 40, 400.0, 0.08)], 1_000, 24_000),
-        );
-    }
-    let mut producer = start(&[1, 2], &config, &opened, &stopped).expect("start");
-    let mono = render_left(&mut producer, 120);
-    let counted = count_bursts(&mono, 400.0);
-    assert_eq!(
-        counted.count, 2,
-        "the duplicate is not collapsed: {counted:?}"
-    );
-    assert!(
-        counted.starts_ms[0].abs_diff(120) <= 25 && counted.starts_ms[1].abs_diff(620) <= 25,
-        "{counted:?}"
-    );
-}
-
-#[test]
 fn process_factory_rejects_a_reused_pid_before_opening_a_device() {
     let tree = ProcessTree::new([ProcessNode {
         pid: 7,
@@ -584,10 +819,7 @@ fn process_factory_rejects_a_reused_pid_before_opening_a_device() {
         creation_time: Some(100),
     }]);
     let mut factory = ProcessLoopbackFactory::new().with_process_tree(tree);
-    factory.expect(ProcessIdentity {
-        pid: 7,
-        creation_time: Some(99),
-    });
+    factory.expect(session(7, 99));
     let error = match factory.open(7, BlockClock::new(0, 48_000)) {
         Ok(_) => panic!("the factory must not open a reused PID"),
         Err(error) => error,
@@ -597,12 +829,41 @@ fn process_factory_rejects_a_reused_pid_before_opening_a_device() {
 }
 
 #[test]
+fn process_factory_fails_closed_without_an_expected_identity() {
+    let tree = ProcessTree::new([ProcessNode {
+        pid: 7,
+        parent: 0,
+        image_name: Some("game.exe".into()),
+        creation_time: Some(100),
+    }]);
+    let mut factory = ProcessLoopbackFactory::new().with_process_tree(tree);
+    let error = match factory.open(7, BlockClock::new(0, 48_000)) {
+        Ok(_) => panic!("a bare PID must never open a capture"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind, OpenFailure::IdentityChanged);
+}
+
+#[test]
+fn process_factory_fails_closed_without_a_process_tree() {
+    let mut factory = ProcessLoopbackFactory::new();
+    factory.expect(session(7, 100));
+    let error = match factory.open(7, BlockClock::new(0, 48_000)) {
+        Ok(_) => panic!("an unverified identity must never open a capture"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind, OpenFailure::IdentityChanged);
+}
+
+#[test]
 fn a_source_read_failure_drops_only_that_root_and_is_reported() {
     let config = SharedConfig::default();
     let opened = Log::default();
     let stopped = Log::default();
+    let (stop_tx, stop_rx) = mpsc::channel();
     {
         let mut config = config.lock().expect("config");
+        config.stop_events = Some(stop_tx);
         config
             .scripts
             .insert(1, constant_packets(0, 10, 1_000, -1_000));
@@ -634,8 +895,41 @@ fn a_source_read_failure_drops_only_that_root_and_is_reported() {
     let status = producer.status(2).expect("root 2");
     assert_eq!(status.state, RootState::Failed);
     assert_eq!(status.failure.as_deref(), Some("поток закрыт"));
+    assert_eq!(status.failure_kind, Some(MixErrorKind::SourceRead));
+    assert!(
+        producer.failure().is_none(),
+        "one failed root must not stop a healthy mix"
+    );
     let error = producer.take_error().expect("typed read error");
     assert_eq!(error.kind, MixErrorKind::SourceRead);
     assert_eq!(error.root, 2);
-    assert!(stopped.lock().expect("stop log").contains(&2));
+    wait_for_stop(&stop_rx, 2);
 }
+
+#[test]
+fn removing_a_root_stops_the_source_off_the_audio_thread() {
+    let config = SharedConfig::default();
+    let opened = Log::default();
+    let stopped = Log::default();
+    let (stop_tx, stop_rx) = mpsc::channel();
+    {
+        let mut config = config.lock().expect("config");
+        config.stop_events = Some(stop_tx);
+        config
+            .scripts
+            .insert(1, constant_packets(0, 6, 1_000, 1_000));
+    }
+    let mut producer = start(&[1], &config, &opened, &stopped).expect("start");
+    producer.next_block().expect("tick 0");
+    let caller = thread::current().id();
+    assert!(producer.remove_root(1));
+    let stopped_on = wait_for_stop(&stop_rx, 1);
+    assert_ne!(
+        stopped_on, caller,
+        "stop/join must run on the retire thread, not in the engine tick"
+    );
+    // The tick still has to be non-blocking after the source was retired.
+    producer.next_block().expect("next tick");
+}
+
+mod markers;

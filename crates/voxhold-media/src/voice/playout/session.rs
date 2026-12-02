@@ -70,6 +70,22 @@ impl Session {
         playout.set_state(MixState { bus, sources });
     }
 
+    /// Fill the counters that belong to the session rather than the mixer: the
+    /// receiver list and the live attachment tasks. They are read together with
+    /// the mixer's `blocks_written` so a second audible path for one track is
+    /// visible in the diagnostic line before it is audible.
+    pub(crate) fn path_report(&self, mut stats: PlayoutStats) -> PlayoutStats {
+        let receivers = self.peer.receivers().len();
+        let attachments = self
+            .playout_tracks
+            .lock()
+            .map(|tracks| tracks.len())
+            .unwrap_or(0);
+        stats.receivers = u16::try_from(receivers).unwrap_or(u16::MAX);
+        stats.attachments = u16::try_from(attachments).unwrap_or(u16::MAX);
+        stats
+    }
+
     /// Switch the software sink. The new device is opened before the old sink
     /// is replaced; a failure leaves the previous audible path in place. A
     /// successful switch is only an open: the new device starts its own
@@ -96,7 +112,7 @@ impl Session {
                     let mut stats = playout.stats();
                     stats.phase = PlayoutPhase::Unstable;
                     stats.reconnects = self.playout_reconnects;
-                    events.push(Event::Playout(stats));
+                    events.push(Event::Playout(self.path_report(stats)));
                 }
                 SwitchResult {
                     switched: true,
@@ -193,7 +209,7 @@ impl Session {
                             let mut stats = playout.stats();
                             stats.reconnects = self.playout_reconnects;
                             stats.phase = self.playout_attempts.phase();
-                            events.push(Event::Playout(stats));
+                            events.push(Event::Playout(self.path_report(stats)));
                         }
                         return;
                     }
@@ -203,7 +219,7 @@ impl Session {
                     stats.running = false;
                     stats.phase = PlayoutPhase::Opening;
                     stats.reconnects = self.playout_reconnects;
-                    events.push(Event::Playout(stats));
+                    events.push(Event::Playout(self.path_report(stats)));
                     // The sink opened but died before proving stability. This
                     // is one state transition: one failure, one message, no
                     // reattach and no immediate reopen.
@@ -309,7 +325,7 @@ impl Session {
                     let mut stats = playout.stats();
                     stats.reconnects = self.playout_reconnects;
                     stats.phase = PlayoutPhase::Unstable;
-                    events.push(Event::Playout(stats));
+                    events.push(Event::Playout(self.path_report(stats)));
                 }
                 events.push(Event::DeviceError {
                     message: match cause {
@@ -359,12 +375,12 @@ impl Session {
         self.report_audio(events);
         // The UI must drop the stale mixer snapshot: there is no live post-mix
         // meter or gain on the ADM path.
-        events.push(Event::Playout(PlayoutStats {
+        events.push(Event::Playout(self.path_report(PlayoutStats {
             running: false,
             phase: PlayoutPhase::AdmFallback,
             reconnects: self.playout_reconnects,
             ..PlayoutStats::default()
-        }));
+        })));
         events.push(Event::DeviceError {
             message: match (cause, started) {
                 (_, false) => {

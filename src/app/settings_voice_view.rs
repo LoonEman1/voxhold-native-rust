@@ -104,7 +104,7 @@ pub(super) fn mixer_status_line(
         return None;
     }
     Some(format!(
-        "Микшер после общего микса: {} · уровень {:.0} % · p95 {} мкс · underrun {} · drop {} · ограничено {} · release {} · переподключений {} · буфер {} мс",
+        "Микшер после общего микса: {} · уровень {:.0} % · p95 {} мкс · underrun {} · drop {} · ограничено {} · release {} · переподключений {} · буфер {} мс · записано {} · receiver {} · вложений {}",
         stats.phase.label(),
         f64::from(stats.level) * 100.0,
         stats.p95_micros,
@@ -113,7 +113,10 @@ pub(super) fn mixer_status_line(
         stats.limited_blocks,
         stats.limiter_releases,
         stats.reconnects,
-        stats.latency_ms
+        stats.latency_ms,
+        stats.blocks_written,
+        stats.receivers,
+        stats.attachments
     ))
 }
 

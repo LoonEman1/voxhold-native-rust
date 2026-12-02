@@ -148,8 +148,10 @@ where
     }
     let mut audio_scope = None;
     if request.audio {
+        // Resolve the same effective scope the live engine uses, so a legacy
+        // stored `Device` value cannot be preflighted as a whole-device capture.
         let scope = request
-            .audio_scope
+            .effective_audio_scope()
             .resolve(&request.source)
             .map_err(|error| format!("Системный звук недоступен: {error}"))?;
         // `SystemAudio::start` is itself bounded and waits for the endpoint to

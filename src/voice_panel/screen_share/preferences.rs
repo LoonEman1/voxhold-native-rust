@@ -75,7 +75,15 @@ impl Default for StreamPreferences {
 }
 
 impl StreamPreferences {
+    #[cfg(test)]
     fn load(path: Option<&Path>) -> Self {
+        Self::load_with_migration(path).0
+    }
+
+    /// Load the file and report whether a legacy whole-device value was
+    /// migrated. The flag is what lets `Drop` rewrite a generation-0 file only
+    /// for that migration, never for an ordinary exit.
+    fn load_with_migration(path: Option<&Path>) -> (Self, bool) {
         let mut prefs: Self = path
             .and_then(|path| std::fs::read(path).ok())
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -83,12 +91,12 @@ impl StreamPreferences {
         prefs.quality = prefs.quality.clamped();
         // A legacy whole-device value has no source kind recorded in the file.
         // The ordinary picker opens on a monitor, so migrate it to that kind's
-        // default at load. `Drop` then writes this value even when the app
-        // exits without starting or changing a share.
-        if prefs.audio_scope == AudioScope::Device {
+        // default at load.
+        let migrated = prefs.audio_scope == AudioScope::Device;
+        if migrated {
             prefs.audio_scope = AudioScope::for_source_kind(SourceKind::Monitor);
         }
-        prefs
+        (prefs, migrated)
     }
 
     fn read_picker(picker: &ScreenShareUi) -> Self {
@@ -138,6 +146,9 @@ struct StoredPreferences {
     path: Option<PathBuf>,
     prefs: Cell<StreamPreferences>,
     writes: Arc<PreferenceWrites>,
+    /// The load replaced a legacy whole-device value. Only this migration may
+    /// flush a generation-0 file on exit.
+    migrated_device_scope: bool,
 }
 
 #[derive(Default)]
@@ -149,11 +160,14 @@ struct PreferenceWrites {
 impl PreferenceWrites {
     fn save(&self, generation: u64, path: &Path, prefs: StreamPreferences) {
         let mut saved = self.saved.lock().unwrap_or_else(|error| error.into_inner());
-        // A strictly older generation must not overwrite a newer value. Equal
-        // generations are allowed: `Drop` flushes the final preferences with
-        // the current generation, including generation 0 when the app closes
-        // before any share was started or changed.
-        if generation < *saved || generation != self.requested.load(Ordering::Acquire) {
+        // A strictly older generation must not overwrite a newer value, and an
+        // already-saved generation must not be rewritten on an ordinary exit.
+        // Generation 0 is the one exception: it is the legacy-device migration
+        // that has never produced a write of its own.
+        if generation < *saved
+            || (generation == *saved && generation != 0)
+            || generation != self.requested.load(Ordering::Acquire)
+        {
             return;
         }
         let result = serde_json::to_vec_pretty(&prefs)
@@ -176,11 +190,13 @@ impl StreamPrefsStore {
             name.push(".stream.json");
             PathBuf::from(name)
         });
-        let prefs = Cell::new(StreamPreferences::load(path.as_deref()));
+        let (prefs, migrated_device_scope) =
+            StreamPreferences::load_with_migration(path.as_deref());
         Self(Rc::new(StoredPreferences {
             path,
-            prefs,
+            prefs: Cell::new(prefs),
             writes: Arc::default(),
+            migrated_device_scope,
         }))
     }
 
@@ -201,8 +217,14 @@ impl StreamPrefsStore {
 impl Drop for StoredPreferences {
     fn drop(&mut self) {
         if let Some(path) = &self.path {
-            // A queued write can still be pending when the window exits.
+            // A queued write can still be pending when the window exits. An
+            // ordinary generation-0 exit has already saved the file (or never
+            // touched it), so only the legacy-device migration forces that
+            // write; `save` itself refuses to rewrite an equal generation.
             let generation = self.writes.requested.load(Ordering::Acquire);
+            if generation == 0 && !self.migrated_device_scope {
+                return;
+            }
             self.writes.save(generation, path, self.prefs.get());
         }
     }
@@ -298,7 +320,7 @@ mod tests {
             },
             codec: CodecPreference::Explicit(Codec::Av1),
             audio_enabled: true,
-            audio_scope: AudioScope::Device,
+            audio_scope: AudioScope::WindowApplication,
         };
         let writes = PreferenceWrites::default();
         writes.requested.store(2, Ordering::Release);
@@ -425,6 +447,34 @@ mod tests {
         assert!(
             !raw.contains("Device"),
             "the legacy value is never written again: {raw}"
+        );
+
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_dir(dir);
+    }
+
+    #[test]
+    fn an_ordinary_exit_does_not_rewrite_an_already_saved_file() {
+        let dir = tempfile_for_test();
+        let layout = dir.join("layout.json");
+        let path = dir.join("layout.json.stream.json");
+        // `sentinel` is an unknown field: serde ignores it on load, but a
+        // rewrite of the file drops it, so its presence proves `Drop` was a
+        // no-op for this ordinary exit.
+        std::fs::write(
+            &path,
+            br#"{"audio_scope":"EverythingExceptSelf","sentinel":"keep"}"#,
+        )
+        .unwrap();
+
+        {
+            let _store = StreamPrefsStore::with_layout(Some(&layout));
+        }
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            raw.contains("sentinel"),
+            "an already-saved file must not be rewritten on exit: {raw}"
         );
 
         let _ = std::fs::remove_file(path);

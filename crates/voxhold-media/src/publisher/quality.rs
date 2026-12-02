@@ -247,8 +247,9 @@ impl Preset {
 /// `stream.start` while the client already publishes, so only the bitrates can
 /// reach the running sender. They are applied through the existing RTP
 /// `set_parameters`/`set_bitrate` path. A source, resolution, frame-rate, audio
-/// scope, audio flag or codec change needs a new capture and a new SDP payload,
-/// therefore a confirmed stop+start. The SDR profile travels with the codec
+/// flag, codec change, or an effective scope change caused by a source-kind
+/// change needs a new capture and a new SDP payload, therefore a confirmed
+/// stop+start. The SDR profile travels with the codec
 /// ([`PublishRequest::codec`]); it is resolved by the capability snapshot, so a
 /// profile change can never be mistaken for a live bitrate change. The encoder
 /// plan is compared by its checked pair (backend, adapter and driver, profile);
@@ -260,8 +261,8 @@ pub enum QualityChange {
     /// Only the video or the published-audio bitrate changed.
     LiveBitrate,
     /// A new capture and a new codec negotiation are required: source,
-    /// resolution, frame rate, audio scope, the audio flag or the codec
-    /// changed.
+    /// resolution, frame rate, audio flag, codec, or the effective scope of a
+    /// different source kind changed.
     Restart,
 }
 
@@ -327,8 +328,9 @@ impl PublishRequest {
     }
 
     /// The scope this request really captures, derived from its source kind.
-    /// The stored `audio_scope` is kept so an older file or confirmed request
-    /// stays readable; it is never the authority on its own.
+    /// Both change classification and the engine/preflight capture resolution
+    /// use this value; the stored `audio_scope` is kept only to read an older
+    /// file or confirmed request and is never the authority on its own.
     pub fn effective_audio_scope(&self) -> crate::system_audio::AudioScope {
         crate::system_audio::AudioScope::for_source_kind(self.source.kind)
     }

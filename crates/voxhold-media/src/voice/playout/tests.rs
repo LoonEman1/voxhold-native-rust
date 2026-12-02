@@ -857,8 +857,9 @@ fn switching_the_sink_restarts_the_stability_window() {
     assert!(playout.stable(Instant::now()));
 }
 
-/// One sink switch reports the live peer receivers and attachment tasks, and
-/// the reported block counter restarts for the device that was just installed.
+/// One sink switch reports the live peer receivers and attachment tasks. The
+/// immediate report already shows `blocks_written = 0` for the device that was
+/// just installed, and the worker reset keeps it per-sink afterwards.
 #[tokio::test]
 async fn a_switch_reports_live_path_counters_and_restarts_written_blocks() {
     let writes = Arc::new(Mutex::new(Vec::new()));
@@ -890,6 +891,10 @@ async fn a_switch_reports_live_path_counters_and_restarts_written_blocks() {
     assert_eq!(
         report.receivers, 2,
         "the video receiver must not be counted as an audio path"
+    );
+    assert_eq!(
+        report.blocks_written, 0,
+        "the immediate switch report must not carry the old sink's proof"
     );
 
     let playout = session.playout.as_ref().unwrap();

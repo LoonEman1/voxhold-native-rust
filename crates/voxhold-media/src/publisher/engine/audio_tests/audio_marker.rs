@@ -3,8 +3,15 @@
 //! A constant tone proves that a frequency is present, not how many times it
 //! is present. These markers are short impulse-like sine bursts with known
 //! positions; the counter finds the burst envelope at the marker frequency and
-//! returns one peak per audible copy. The module is test-only and keeps the
-//! fixtures short and synthetic: no device, no server and no recorded audio.
+//! returns one peak per *separated* copy. An in-phase copy has no valley and is
+//! measured by the energy comparison in the tests instead. The module is
+//! test-only and keeps the fixtures short and synthetic: no device, no server
+//! and no recorded audio.
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use crate::system_audio::{AudioProducer, BLOCK_FRAMES, BLOCK_SAMPLES, CHANNELS, SAMPLE_RATE};
 
@@ -55,24 +62,47 @@ impl Burst {
 
 /// A producer that plays a fixed burst script and then silence. Two bursts at
 /// the same frequency are two copies of one marker, at known offsets.
+///
+/// A gated producer stays silent, without advancing its timeline, until the
+/// decoder reader confirms that the `NativeAudioStream` exists. The script then
+/// starts at its prelude regardless of how slowly the answer/`on_track` path
+/// took, so the first burst cannot be lost to startup.
 pub(crate) struct MarkerProducer {
     bursts: Vec<Burst>,
     frame: u64,
     max_ms: u32,
+    gate: Option<Arc<AtomicBool>>,
 }
 
 impl MarkerProducer {
-    pub(crate) fn new(bursts: Vec<Burst>, max_ms: u32) -> Self {
-        Self {
-            bursts,
-            frame: 0,
-            max_ms,
-        }
+    /// Create a producer that starts only after the returned gate is set by
+    /// the decoder reader. The script stays silent and its timeline stays at
+    /// zero until then.
+    pub(crate) fn gated(bursts: Vec<Burst>, max_ms: u32) -> (Self, Arc<AtomicBool>) {
+        let gate = Arc::new(AtomicBool::new(false));
+        (
+            Self {
+                bursts,
+                frame: 0,
+                max_ms,
+                gate: Some(gate.clone()),
+            },
+            gate,
+        )
     }
 }
 
 impl AudioProducer for MarkerProducer {
     fn next_block(&mut self) -> Option<Vec<i16>> {
+        // Not started yet: keep the timeline at zero so the prelude is measured
+        // from the moment the decoder is actually listening.
+        if self
+            .gate
+            .as_ref()
+            .is_some_and(|gate| !gate.load(Ordering::Acquire))
+        {
+            return Some(vec![0_i16; BLOCK_SAMPLES]);
+        }
         let start = self.frame * u64::from(BLOCK_FRAMES as u32);
         let block_ms = start * 1000 / u64::from(SAMPLE_RATE);
         self.frame += 1;
@@ -251,6 +281,17 @@ pub(crate) fn energy(samples: &[i16]) -> f64 {
             value * value
         })
         .sum()
+}
+
+/// Strongest non-overlapping window RMS. A dropped Opus frame removes some
+/// samples but leaves several steady windows in a burst, so this ratio is more
+/// robust than total energy for an in-phase copy.
+pub(crate) fn peak_window_rms(samples: &[i16], window_ms: u32) -> f64 {
+    let window = (u64::from(SAMPLE_RATE) * u64::from(window_ms) / 1000) as usize;
+    if window == 0 {
+        return 0.0;
+    }
+    samples.chunks(window).map(rms).fold(0.0_f64, f64::max)
 }
 
 /// Render a script to mono PCM without any codec. Used to calibrate the

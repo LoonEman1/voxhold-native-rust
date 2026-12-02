@@ -119,6 +119,10 @@ impl Session {
                     let mut stats = playout.stats();
                     stats.phase = PlayoutPhase::Unstable;
                     stats.reconnects = self.playout_reconnects;
+                    // The worker installs and resets the new sink slightly
+                    // later; at this instant it has accepted nothing, so the
+                    // report must not carry the old device's proof.
+                    stats.blocks_written = 0;
                     events.push(Event::Playout(self.path_report(stats)));
                 }
                 SwitchResult {

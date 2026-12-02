@@ -9,7 +9,7 @@ use std::{ffi::c_void, mem::size_of};
 
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, FILETIME, HANDLE, S_OK},
+        Foundation::{CloseHandle, ERROR_NO_MORE_FILES, FILETIME, HANDLE, S_OK},
         Media::Audio::{
             AudioSessionState, AudioSessionStateActive, AudioSessionStateExpired,
             DEVICE_STATE_ACTIVE, IAudioSessionControl2, IAudioSessionEnumerator,
@@ -64,8 +64,8 @@ fn process_snapshot() -> Result<ProcessTree, String> {
         ..Default::default()
     };
     let mut nodes = Vec::new();
-    if unsafe { Process32FirstW(handle, &mut entry) }.is_ok() {
-        loop {
+    match unsafe { Process32FirstW(handle, &mut entry) } {
+        Ok(()) => loop {
             let pid = entry.th32ProcessID;
             if pid != 0 {
                 let name = wasapi::process_name(pid).or_else(|| entry_image_name(&entry));
@@ -76,10 +76,16 @@ fn process_snapshot() -> Result<ProcessTree, String> {
                     creation_time: process_creation_time(pid),
                 });
             }
-            if unsafe { Process32NextW(handle, &mut entry) }.is_err() {
-                break;
+            match unsafe { Process32NextW(handle, &mut entry) } {
+                Ok(()) => {}
+                Err(error) if error.code() == ERROR_NO_MORE_FILES.to_hresult() => break,
+                Err(error) => {
+                    return Err(format!("Не удалось прочитать снимок процессов: {error}"));
+                }
             }
-        }
+        },
+        Err(error) if error.code() == ERROR_NO_MORE_FILES.to_hresult() => {}
+        Err(error) => return Err(format!("Не удалось прочитать снимок процессов: {error}")),
     }
     Ok(ProcessTree::new(nodes))
 }
@@ -156,12 +162,14 @@ fn render_sessions() -> Result<Vec<RawSession>, String> {
             let Ok(instance) = (unsafe { control.GetSessionInstanceIdentifier() }) else {
                 continue;
             };
+            let session_image = wasapi::process_name(pid).map(|name| image_name(&name).to_owned());
             sessions.push(RawSession {
                 endpoint_id: endpoint_id.clone(),
                 instance_id: stable_instance_id(&take_pwstr(instance)),
                 pid,
                 state: map_state(state),
                 is_system_sounds,
+                image_name: session_image,
             });
         }
     }

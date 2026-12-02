@@ -10,17 +10,20 @@
 //!
 //! Exact guarantee of this slice: a root is planned only when its whole known
 //! subtree is free of Voxhold (local process, same image, or a Voxhold session)
-//! and the root's own ancestry is known. A subtree that contains Voxhold is
-//! excluded. A subtree whose relation to Voxhold or to another wanted process
-//! cannot be decided is excluded or reported as unconfirmed; it is never
-//! silently treated as a separate application. A session with an unverified
-//! origin is kept but the plan is not confirmed. A verified mixer re-output is
-//! never planned as an original.
+//! and of a verified mixer re-output, and the root's own ancestry is known. A
+//! subtree that contains either blocker is excluded. A subtree whose relation
+//! to a blocker or to another wanted process cannot be decided is excluded or
+//! reported as unconfirmed; it is never silently treated as a separate
+//! application. A session with an unverified origin is kept but the plan is not
+//! confirmed. A verified mixer re-output is never planned as an original.
 //!
 //! Rules:
 //! - only active, non-system-sounds sessions are planned;
 //! - every session on a PID that has any Voxhold-identified session is treated
 //!   as Voxhold, so an app and a Voxhold helper never share a captured tree;
+//! - any PID with a verified re-output session is excluded as a whole, even
+//!   when it also has an Original session, and a root that contains it is
+//!   excluded too;
 //! - a wanted process joins the highest wanted ancestor whose subtree is
 //!   Voxhold-free; if there is none, the process is a root only when its own
 //!   subtree is Voxhold-free, otherwise it is excluded with a notice;
@@ -99,7 +102,8 @@ pub enum PlanNotice {
     ExcludedReoutput { pid: u32 },
     /// The session origin is not verified; it is captured as unconfirmed.
     UnverifiedOrigin { pid: u32 },
-    /// The wanted subtree contains Voxhold and is excluded.
+    /// The wanted subtree contains Voxhold or a verified mixer re-output and
+    /// is excluded.
     UnsafeSubtree { pid: u32 },
     /// A missing parent, cycle or depth bound left a process relation unknown.
     UnknownAncestry { pid: u32 },
@@ -111,6 +115,9 @@ pub enum PlanNotice {
     /// A session has no redacted image name, so its Voxhold membership is
     /// unverified.
     MissingImageName { pid: u32 },
+    /// A planned session has no process creation time, so PID reuse cannot be
+    /// detected at capture open.
+    MissingCreationTime { pid: u32 },
 }
 
 /// The planned monitor capture. `notices` is not necessarily fatal: it names a
@@ -170,6 +177,12 @@ impl CapturePlan {
             .any(|notice| matches!(notice, PlanNotice::UnverifiedOrigin { .. }))
     }
 
+    pub fn has_missing_creation_time(&self) -> bool {
+        self.notices
+            .iter()
+            .any(|notice| matches!(notice, PlanNotice::MissingCreationTime { .. }))
+    }
+
     pub fn excluded_reoutput(&self) -> impl Iterator<Item = u32> + '_ {
         self.notices.iter().filter_map(|notice| match notice {
             PlanNotice::ExcludedReoutput { pid } => Some(*pid),
@@ -207,25 +220,30 @@ pub fn plan_monitor_capture(
 
     let voxhold = Voxhold::build(sessions, tree, local_pid, local_image);
 
+    // A verified re-output marks the whole PID. An original session on the same
+    // PID cannot be captured without also reading the re-output copy, so the
+    // PID is removed from `wanted` before roots are computed.
+    let reoutput_pids: BTreeSet<u32> = sessions
+        .iter()
+        .filter(|session| session.role == SessionRole::Reoutput && session.pid != 0)
+        .map(|session| session.pid)
+        .collect();
+
     // Wanted sessions grouped by process; ignored sessions are kept to explain
-    // an ambiguity inside a captured subtree, and to reject re-output roots.
+    // an ambiguity inside a captured subtree.
     let mut wanted: BTreeMap<u32, Vec<&AudioSessionSnapshot>> = BTreeMap::new();
     let mut ignored: BTreeMap<u32, Vec<&AudioSessionSnapshot>> = BTreeMap::new();
-    let mut reoutput_pids: BTreeSet<u32> = BTreeSet::new();
     let mut active_seen = false;
 
     for session in sessions {
+        if session.state == SessionState::Active {
+            active_seen = true;
+        }
+        if session.pid == 0 || reoutput_pids.contains(&session.pid) {
+            ignored.entry(session.pid).or_default().push(session);
+            continue;
+        }
         if session.state != SessionState::Active {
-            ignored.entry(session.pid).or_default().push(session);
-            continue;
-        }
-        active_seen = true;
-        if session.pid == 0 {
-            ignored.entry(session.pid).or_default().push(session);
-            continue;
-        }
-        if session.role == SessionRole::Reoutput {
-            reoutput_pids.insert(session.pid);
             ignored.entry(session.pid).or_default().push(session);
             continue;
         }
@@ -240,24 +258,22 @@ pub fn plan_monitor_capture(
         if session.image_name.is_none() && tree.image_name(session.pid).is_none() {
             notices.insert(PlanNotice::MissingImageName { pid: session.pid });
         }
+        if session.creation_time.is_none() {
+            notices.insert(PlanNotice::MissingCreationTime { pid: session.pid });
+        }
         if session.role == SessionRole::Unknown {
             notices.insert(PlanNotice::UnverifiedOrigin { pid: session.pid });
         }
         wanted.entry(session.pid).or_default().push(session);
     }
 
-    // A verified re-output that has no original session is rejected as a root.
     for pid in &reoutput_pids {
         notices.insert(PlanNotice::ExcludedReoutput { pid: *pid });
     }
 
     let wanted_pids: BTreeSet<u32> = wanted.keys().copied().collect();
     let mut roots = BTreeSet::new();
-    let mut excluded_roots: BTreeSet<u32> = reoutput_pids
-        .iter()
-        .filter(|pid| !wanted_pids.contains(pid))
-        .copied()
-        .collect();
+    let mut excluded_roots: BTreeSet<u32> = reoutput_pids.clone();
 
     for pid in &wanted_pids {
         let mut ancestors = Vec::new();
@@ -280,7 +296,7 @@ pub fn plan_monitor_capture(
 
         let mut merged = false;
         for ancestor in &ancestors {
-            if voxhold.subtree_safety(*ancestor, tree) == Safety::Safe {
+            if voxhold.subtree_safety(*ancestor, tree, &reoutput_pids) == Safety::Safe {
                 merged = true;
                 break;
             }
@@ -289,7 +305,7 @@ pub fn plan_monitor_capture(
             continue;
         }
 
-        match voxhold.subtree_safety(*pid, tree) {
+        match voxhold.subtree_safety(*pid, tree, &reoutput_pids) {
             Safety::Safe => {
                 roots.insert(*pid);
             }
@@ -427,11 +443,11 @@ impl Voxhold {
         }
     }
 
-    /// `Safe` means every known process in the subtree is outside Voxhold.
-    /// `Unsafe` means a Voxhold member is inside. `Unknown` means at least one
-    /// relation could not be decided.
-    fn subtree_safety(&self, root: u32, tree: &ProcessTree) -> Safety {
-        if self.members.contains(&root) {
+    /// `Safe` means every known process in the subtree is outside Voxhold and
+    /// outside a verified re-output PID. `Unsafe` means a blocker is inside.
+    /// `Unknown` means at least one relation could not be decided.
+    fn subtree_safety(&self, root: u32, tree: &ProcessTree, reoutput: &BTreeSet<u32>) -> Safety {
+        if self.members.contains(&root) || reoutput.contains(&root) {
             return Safety::Unsafe;
         }
         if self.unknown.contains(&root) {
@@ -452,6 +468,18 @@ impl Voxhold {
                         Safety::Unknown
                     };
                 }
+                Ancestry::Unknown => unsure = true,
+                Ancestry::Unrelated => {}
+            }
+        }
+        for target in reoutput {
+            // The re-output PID is already excluded from roots; a root that
+            // contains it would still capture the copy through its subtree.
+            if tree.node(*target).is_none() {
+                continue;
+            }
+            match tree.subtree_relation(root, *target) {
+                Ancestry::Descendant => return Safety::Unsafe,
                 Ancestry::Unknown => unsure = true,
                 Ancestry::Unrelated => {}
             }
@@ -599,6 +627,35 @@ mod tests {
     }
 
     #[test]
+    fn a_reoutput_and_original_on_the_same_pid_are_not_planned() {
+        let original = session(1, 200);
+        let mut reoutput = session(2, 200);
+        reoutput.role = SessionRole::Reoutput;
+        let result = plan(&[original, reoutput], &[(200, 0)]);
+        assert!(result.roots.is_empty(), "{result:?}");
+        assert_eq!(result.excluded_roots, vec![200]);
+        assert!(
+            result
+                .notices
+                .contains(&PlanNotice::ExcludedReoutput { pid: 200 })
+        );
+        assert_eq!(result.excluded_reoutput().collect::<Vec<_>>(), vec![200]);
+        assert!(result.has_missing_audio(), "{result:?}");
+        assert!(!result.has_shared_process(), "{result:?}");
+        assert!(!result.has_shared_excluded_audio(), "{result:?}");
+    }
+
+    #[test]
+    fn a_reoutput_descendant_excludes_its_captured_parent() {
+        let mut reoutput = session(2, 150);
+        reoutput.role = SessionRole::Reoutput;
+        let result = plan(&[session(1, 100), reoutput], &[(100, 0), (150, 100)]);
+        assert!(result.roots.is_empty(), "{result:?}");
+        assert_eq!(result.excluded_roots, vec![100, 150]);
+        assert!(result.has_unsafe_subtree(), "{result:?}");
+    }
+
+    #[test]
     fn an_unknown_session_origin_is_planned_but_unconfirmed() {
         let mut unknown = session(1, 100);
         unknown.role = SessionRole::Unknown;
@@ -639,6 +696,24 @@ mod tests {
     }
 
     #[test]
+    fn a_tree_image_voxhold_marks_the_whole_pid_and_descendants() {
+        let mut local = node(LOCAL, 0);
+        local.image_name = Some("voxhold-native-rust.exe".into());
+        let mut voxhold = node(300, 0);
+        voxhold.image_name = Some("voxhold-native-rust.exe".into());
+        let tree = ProcessTree::new([local, voxhold, node(150, 300)]);
+        let result = plan_monitor_capture(
+            &[session(1, 300), session(2, 150)],
+            &tree,
+            LOCAL,
+            Some(LOCAL_IMAGE),
+        );
+        assert!(result.roots.is_empty(), "{result:?}");
+        assert!(result.excluded_roots.is_empty(), "{result:?}");
+        assert!(result.has_missing_audio(), "{result:?}");
+    }
+
+    #[test]
     fn a_non_local_voxhold_image_root_is_rejected() {
         let mut voxhold = node(300, 0);
         voxhold.image_name = Some("VOXHOLD-NATIVE-RUST.EXE".into());
@@ -652,7 +727,10 @@ mod tests {
             Some(LOCAL_IMAGE),
         );
         assert_eq!(result.roots, vec![100]);
-        assert!(result.excluded_roots.is_empty(), "{result:?}");
+        // PID 300 is a Voxhold-only PID, not a rejected wanted root: it is
+        // ignored as Voxhold and appears in neither capture list.
+        assert!(!result.roots.contains(&300), "{result:?}");
+        assert!(!result.excluded_roots.contains(&300), "{result:?}");
         assert!(result.is_confirmed(), "{result:?}");
     }
 
@@ -747,6 +825,21 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_creation_time_is_unconfirmed() {
+        let mut session = session(1, 100);
+        session.creation_time = None;
+        let result = plan(&[session], &[(100, 0)]);
+        assert_eq!(result.roots, vec![100]);
+        assert!(
+            result
+                .notices
+                .contains(&PlanNotice::MissingCreationTime { pid: 100 })
+        );
+        assert!(result.has_missing_creation_time(), "{result:?}");
+        assert!(!result.is_confirmed(), "{result:?}");
+    }
+
+    #[test]
     fn multiple_notices_are_all_kept() {
         let mut unknown = session(1, 100);
         unknown.role = SessionRole::Unknown;
@@ -785,7 +878,13 @@ mod tests {
         assert!(result.roots.is_empty());
         assert_eq!(result.excluded_roots, vec![200]);
         assert!(result.has_missing_audio(), "{result:?}");
-        assert!(result.has_shared_process() == false);
+        assert!(!result.has_shared_process(), "{result:?}");
+        assert!(!result.has_shared_excluded_audio(), "{result:?}");
+        assert!(
+            result
+                .notices
+                .contains(&PlanNotice::ExcludedReoutput { pid: 200 })
+        );
     }
 
     #[test]

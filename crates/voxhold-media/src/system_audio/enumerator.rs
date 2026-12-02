@@ -17,7 +17,7 @@ use std::{
 
 use super::{
     plan::{AudioSessionSnapshot, SessionRole, SessionState},
-    process_tree::ProcessTree,
+    process_tree::{ProcessTree, image_name},
 };
 
 /// One render session as the COM adapter reads it, before the process identity
@@ -31,6 +31,9 @@ pub(crate) struct RawSession {
     pub pid: u32,
     pub state: SessionState,
     pub is_system_sounds: bool,
+    /// Redacted image basename read independently from the process snapshot
+    /// with `process_name(pid)`. `None` falls back to the tree image name.
+    pub image_name: Option<String>,
 }
 
 /// Verified origin mapping. It is empty until a later slice proves a concrete
@@ -76,7 +79,12 @@ pub(crate) fn snapshot(
         creation_time: node.and_then(|node| node.creation_time),
         state: raw.state,
         is_system_sounds: raw.is_system_sounds,
-        image_name: node.and_then(|node| node.image_name.clone()),
+        image_name: raw
+            .image_name
+            .as_deref()
+            .map(image_name)
+            .map(str::to_owned)
+            .or_else(|| node.and_then(|node| node.image_name.clone())),
         role: roles.role(raw.instance_id),
     }
 }
@@ -145,6 +153,7 @@ mod tests {
             pid,
             state: SessionState::Active,
             is_system_sounds: false,
+            image_name: None,
         }
     }
 
@@ -157,6 +166,20 @@ mod tests {
         assert_eq!(snapshot.creation_time, Some(42));
         assert_eq!(snapshot.image_name.as_deref(), Some("game.exe"));
         assert_eq!(snapshot.role, SessionRole::Unknown);
+    }
+
+    #[test]
+    fn an_independent_session_image_is_redacted_and_preferred_over_the_tree() {
+        let mut session = raw(100, 7);
+        session.image_name = Some("C:\\Users\\alice\\actual.exe".into());
+        let snapshot = snapshot(&session, &tree(), &RoleMap::default());
+        assert_eq!(snapshot.image_name.as_deref(), Some("actual.exe"));
+    }
+
+    #[test]
+    fn a_missing_session_image_falls_back_to_the_tree_image() {
+        let snapshot = snapshot(&raw(100, 7), &tree(), &RoleMap::default());
+        assert_eq!(snapshot.image_name.as_deref(), Some("game.exe"));
     }
 
     #[test]

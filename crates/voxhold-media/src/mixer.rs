@@ -332,7 +332,19 @@ pub struct PlayoutStats {
     /// Blocks the limiter reduced, and blocks where it released gain.
     pub limited_blocks: u64,
     pub limiter_releases: u64,
+    /// Blocks the mixer rendered.
     pub blocks: u64,
+    /// Whole blocks the sink accepted. This is the device-side proof, not the
+    /// number of source blocks that were mixed.
+    pub blocks_written: u64,
+    /// Audio receivers the session currently knows about. A duplicate path can
+    /// keep the same track count while mixing it twice, so this counter is read
+    /// together with `attachments`.
+    pub receivers: u16,
+    /// Live software attachments in the session. One receiver must own at most
+    /// one attachment; a larger value is the first observable sign that the
+    /// same track reached the mixer twice.
+    pub attachments: u16,
     /// Successful software-sink reopens in this session (resume/recovery).
     pub reconnects: u32,
     /// The software sink is open. `false` means the room is on the platform

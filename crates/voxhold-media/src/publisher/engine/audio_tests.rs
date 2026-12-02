@@ -38,6 +38,9 @@ use crate::publisher::{Codec, PublishRequest, Quality, Resolution};
 use crate::screen_capture::{ScreenSource, SourceKind};
 use crate::system_audio::{AudioProducer, BLOCK_FRAMES, BLOCK_SAMPLES, CHANNELS, SAMPLE_RATE};
 
+mod audio_marker;
+use audio_marker::{Burst, MarkerProducer, count_bursts};
+
 type Candidates = Arc<Mutex<Vec<(String, String, i32)>>>;
 
 fn candidates(peer: &PeerConnection) -> Candidates {
@@ -609,9 +612,12 @@ fn the_system_audio_and_a_microphone_are_different_tracks() {
         )
         .await
         .expect("system audio run");
-        let microphone = microphone_run(2000.0, Duration::from_millis(1200))
-            .await
-            .expect("microphone run");
+        let microphone = microphone_run(
+            Box::new(ToneProducer::new(&[2000.0])),
+            Duration::from_millis(1200),
+        )
+        .await
+        .expect("microphone run");
         let system_id = system.audio_track_id.clone().expect("system audio track");
         assert_ne!(
             system_id, microphone.track_id,
@@ -656,15 +662,95 @@ fn the_system_audio_and_a_microphone_are_different_tracks() {
     });
 }
 
+#[test]
+fn a_copy_inside_one_track_is_counted_at_the_decoder() {
+    block_on(async {
+        let script = |copy: bool| {
+            let mut bursts = vec![Burst::new(300, 60, 400.0, 0.08)];
+            if copy {
+                bursts.push(Burst::new(800, 60, 400.0, 0.08));
+            }
+            MarkerProducer::new(bursts, 1_400)
+        };
+        let one = run(
+            Some(Box::new(script(false))),
+            true,
+            Duration::from_millis(1_500),
+        )
+        .await
+        .expect("single marker run");
+        let two = run(
+            Some(Box::new(script(true))),
+            true,
+            Duration::from_millis(1_500),
+        )
+        .await
+        .expect("copied marker run");
+        let single = count_bursts(&one.decoded, 400.0);
+        let copied = count_bursts(&two.decoded, 400.0);
+        println!("copy counter: one {single:?}; copied {copied:?}");
+        assert_eq!(
+            single.count, 1,
+            "one marker in one RTP track is one audible copy: {single:?}"
+        );
+        assert_eq!(
+            copied.count, 2,
+            "a delayed copy inside the same track is the first observable duplicate: {copied:?}"
+        );
+    });
+}
+
+#[test]
+fn simultaneous_system_and_microphone_tracks_stay_separate() {
+    block_on(async {
+        // The markers are quiet and occupy different frequencies, so a copy in
+        // the other track is counted by frequency rather than by level.
+        let system = MarkerProducer::new(vec![Burst::new(300, 60, 400.0, 0.08)], 1_400);
+        let microphone = MarkerProducer::new(vec![Burst::new(300, 60, 2000.0, 0.08)], 1_400);
+        let (system, microphone) = tokio::join!(
+            run(Some(Box::new(system)), true, Duration::from_millis(1_500)),
+            microphone_run(Box::new(microphone), Duration::from_millis(1_500)),
+        );
+        let system = system.expect("system audio run");
+        let microphone = microphone.expect("microphone run");
+        let system_game = count_bursts(&system.decoded, 400.0);
+        let system_mic = count_bursts(&system.decoded, 2000.0);
+        let mic_voice = count_bursts(&microphone.decoded, 2000.0);
+        let mic_game = count_bursts(&microphone.decoded, 400.0);
+        println!(
+            "simultaneous marker counts: system game {system_game:?} mic {system_mic:?}; mic voice {mic_voice:?} game {mic_game:?}"
+        );
+        assert_eq!(
+            system_game.count, 1,
+            "the system track must carry exactly one game marker: {system_game:?}"
+        );
+        assert_eq!(
+            system_mic.count, 0,
+            "the microphone marker must not reach the system track: {system_mic:?}"
+        );
+        assert_eq!(
+            mic_voice.count, 1,
+            "the microphone track must carry exactly one voice marker: {mic_voice:?}"
+        );
+        assert_eq!(
+            mic_game.count, 0,
+            "the game marker must not reach the microphone track: {mic_game:?}"
+        );
+        assert_ne!(system.audio_track_id, Some(microphone.track_id));
+    });
+}
+
 struct MicrophoneRun {
     track_id: String,
     decoded: Vec<i16>,
     offer: String,
 }
-
 /// A plain sender/receiver pair like the voice peer: one microphone track,
 /// no screen engine. Proves the two paths cannot bleed into each other.
-async fn microphone_run(frequency: f64, duration: Duration) -> Result<MicrophoneRun, String> {
+async fn microphone_run(
+    producer: Box<dyn AudioProducer>,
+    duration: Duration,
+) -> Result<MicrophoneRun, String> {
     let factory = PeerConnectionFactory::default();
     let sender = factory
         .create_peer_connection(Default::default())
@@ -759,7 +845,7 @@ async fn microphone_run(frequency: f64, duration: Duration) -> Result<Microphone
         }
     });
 
-    let mut tone = ToneProducer::new(&[frequency]);
+    let mut tone = producer;
     let started = Instant::now();
     while started.elapsed() < duration {
         if let Some(block) = tone.next_block() {

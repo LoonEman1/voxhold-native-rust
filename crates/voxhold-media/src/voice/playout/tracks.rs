@@ -148,7 +148,8 @@ impl TrackSet {
         }
     }
 
-    #[cfg(test)]
+    /// Live attachment tasks. This is read by the diagnostics report, so it is
+    /// not test-only: one receiver must own at most one entry.
     pub(crate) fn len(&self) -> usize {
         self.tasks.len()
     }

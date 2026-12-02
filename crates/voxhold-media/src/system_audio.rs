@@ -375,6 +375,12 @@ mod format;
 pub mod plan;
 pub mod process_tree;
 
+// The first consumer (the multi-process mixer and preflight) is a later slice.
+// Keep the enumerator crate-private and allow the not-yet-called adapter
+// surface until that slice lands.
+#[allow(dead_code)]
+pub(crate) mod enumerator;
+
 #[cfg(windows)]
 mod wasapi;
 

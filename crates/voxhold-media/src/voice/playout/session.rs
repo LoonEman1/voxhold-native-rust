@@ -71,11 +71,18 @@ impl Session {
     }
 
     /// Fill the counters that belong to the session rather than the mixer: the
-    /// receiver list and the live attachment tasks. They are read together with
-    /// the mixer's `blocks_written` so a second audible path for one track is
-    /// visible in the diagnostic line before it is audible.
+    /// audio receiver inventory and the live attachment tasks. Only the room
+    /// software path is instrumented here; the viewer and publisher have their
+    /// own pipelines and do not feed these counters. `TrackSet` deduplicates by
+    /// track id, so a second *audible* copy of one track cannot be inferred from
+    /// these numbers alone.
     pub(crate) fn path_report(&self, mut stats: PlayoutStats) -> PlayoutStats {
-        let receivers = self.peer.receivers().len();
+        let receivers = self
+            .peer
+            .receivers()
+            .iter()
+            .filter(|receiver| matches!(receiver.track(), Some(MediaStreamTrack::Audio(_))))
+            .count();
         let attachments = self
             .playout_tracks
             .lock()
@@ -428,6 +435,13 @@ impl Session {
         if let Ok(mut tracks) = self.playout_tracks.lock() {
             tracks.offer(track_id.to_owned(), track);
         }
+    }
+
+    /// Drive the production reattach path from a test after injecting a remote
+    /// receiver inventory, so the diagnostic counters can be asserted.
+    #[cfg(test)]
+    pub(crate) fn test_attach_all_tracks(&mut self) {
+        self.attach_all_tracks();
     }
 
     /// Close the old mixer's attachment tasks and attach every active track to

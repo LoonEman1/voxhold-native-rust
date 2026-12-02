@@ -39,7 +39,15 @@ use crate::screen_capture::{ScreenSource, SourceKind};
 use crate::system_audio::{AudioProducer, BLOCK_FRAMES, BLOCK_SAMPLES, CHANNELS, SAMPLE_RATE};
 
 mod audio_marker;
+mod decoded_copies;
 use audio_marker::{Burst, MarkerProducer, count_bursts};
+
+/// The audio pump starts before the answer and the decoder reader attaches only
+/// after the answer plus `on_track`. A generous silent prelude keeps the first
+/// burst out of that startup window on a slow CI, and the run is long enough to
+/// capture the copy and a tail.
+const MARKER_PRELUDE_MS: u32 = 800;
+const MARKER_RUN_MS: u64 = 2_000;
 
 type Candidates = Arc<Mutex<Vec<(String, String, i32)>>>;
 
@@ -666,23 +674,23 @@ fn the_system_audio_and_a_microphone_are_different_tracks() {
 fn a_copy_inside_one_track_is_counted_at_the_decoder() {
     block_on(async {
         let script = |copy: bool| {
-            let mut bursts = vec![Burst::new(300, 60, 400.0, 0.08)];
+            let mut bursts = vec![Burst::new(MARKER_PRELUDE_MS, 60, 400.0, 0.08)];
             if copy {
-                bursts.push(Burst::new(800, 60, 400.0, 0.08));
+                bursts.push(Burst::new(MARKER_PRELUDE_MS + 500, 60, 400.0, 0.08));
             }
-            MarkerProducer::new(bursts, 1_400)
+            MarkerProducer::new(bursts, MARKER_PRELUDE_MS + 700)
         };
         let one = run(
             Some(Box::new(script(false))),
             true,
-            Duration::from_millis(1_500),
+            Duration::from_millis(MARKER_RUN_MS),
         )
         .await
         .expect("single marker run");
         let two = run(
             Some(Box::new(script(true))),
             true,
-            Duration::from_millis(1_500),
+            Duration::from_millis(MARKER_RUN_MS),
         )
         .await
         .expect("copied marker run");
@@ -705,11 +713,21 @@ fn simultaneous_system_and_microphone_tracks_stay_separate() {
     block_on(async {
         // The markers are quiet and occupy different frequencies, so a copy in
         // the other track is counted by frequency rather than by level.
-        let system = MarkerProducer::new(vec![Burst::new(300, 60, 400.0, 0.08)], 1_400);
-        let microphone = MarkerProducer::new(vec![Burst::new(300, 60, 2000.0, 0.08)], 1_400);
+        let system = MarkerProducer::new(
+            vec![Burst::new(MARKER_PRELUDE_MS, 60, 400.0, 0.08)],
+            MARKER_PRELUDE_MS + 700,
+        );
+        let microphone = MarkerProducer::new(
+            vec![Burst::new(MARKER_PRELUDE_MS, 60, 2000.0, 0.08)],
+            MARKER_PRELUDE_MS + 700,
+        );
         let (system, microphone) = tokio::join!(
-            run(Some(Box::new(system)), true, Duration::from_millis(1_500)),
-            microphone_run(Box::new(microphone), Duration::from_millis(1_500)),
+            run(
+                Some(Box::new(system)),
+                true,
+                Duration::from_millis(MARKER_RUN_MS)
+            ),
+            microphone_run(Box::new(microphone), Duration::from_millis(MARKER_RUN_MS)),
         );
         let system = system.expect("system audio run");
         let microphone = microphone.expect("microphone run");

@@ -199,6 +199,10 @@ struct Metrics {
     /// Whole blocks the sink accepted. Stability requires real writes, not just
     /// a successful `waveOutOpen`.
     blocks_written: AtomicU64,
+    /// Blocks accepted by the sink that is installed *now*. The worker resets
+    /// it when a `Msg::Sink` replaces the device, so the reported value never
+    /// carries the previous device's proof.
+    sink_blocks: AtomicU64,
     running: AtomicBool,
 }
 
@@ -235,7 +239,7 @@ impl Metrics {
             limited_blocks: self.limited_blocks.load(Ordering::Relaxed),
             limiter_releases: self.limiter_releases.load(Ordering::Relaxed),
             blocks: self.blocks.load(Ordering::Relaxed),
-            blocks_written: self.blocks_written.load(Ordering::Relaxed),
+            blocks_written: self.sink_blocks.load(Ordering::Relaxed),
             receivers: 0,
             attachments: 0,
             reconnects: 0,
@@ -641,7 +645,7 @@ impl Playout {
 
     #[cfg(test)]
     pub(crate) fn written_blocks(&self) -> u64 {
-        self.metrics.blocks_written.load(Ordering::Relaxed)
+        self.metrics.sink_blocks.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -702,6 +706,9 @@ fn run(
                 Ok(Msg::Sink(next)) => {
                     let mut old = std::mem::replace(&mut sink, next);
                     old.close();
+                    // The reported proof belongs to the sink that is installed
+                    // now; the previous device's blocks must not carry over.
+                    metrics.sink_blocks.store(0, Ordering::Relaxed);
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     stopped = true;
@@ -752,6 +759,7 @@ fn run(
                 break;
             }
             metrics.blocks_written.fetch_add(1, Ordering::Relaxed);
+            metrics.sink_blocks.fetch_add(1, Ordering::Relaxed);
             filled += 1;
             // Without attached sources, keep the device alive with silence but
             // do not spin through the buffers faster than real time.

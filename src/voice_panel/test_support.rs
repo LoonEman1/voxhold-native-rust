@@ -707,18 +707,9 @@ impl VoicePanel {
         self.screen.audio_scope_sentence()
     }
 
-    /// Whether the scope choices are active (audio really requested).
+    /// Whether the fixed scope label is shown (audio really requested).
     pub fn test_audio_scope_enabled(&self) -> bool {
         self.screen.audio_requested()
-    }
-
-    /// Choose one scope exactly like the picker button does.
-    pub fn test_select_audio_scope(
-        &mut self,
-        scope: voxhold_media::system_audio::AudioScope,
-        cx: &mut Context<Self>,
-    ) {
-        self.select_audio_scope(scope, cx);
     }
 
     /// Replace the gate answer without a capture stack.

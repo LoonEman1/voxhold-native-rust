@@ -94,8 +94,6 @@ pub(super) enum ShareKey {
     /// Windows primary suitable one.
     EncoderBackend(EncoderBackend),
     Audio,
-    /// One offered capture scope of the system-audio track.
-    AudioScope(AudioScope),
     AudioBitrateDown,
     AudioBitrateUp,
     Cancel,
@@ -378,8 +376,13 @@ impl ScreenShareUi {
         if !self.restart {
             return None;
         }
-        let live = self.sharing.confirmed.as_ref()?.request();
-        Some(live.change_to(request))
+        let mut live = self.sharing.confirmed.as_ref()?.request();
+        // A legacy confirmed `Device` scope is not a real change: both sides
+        // are compared in the scope the selected source kind captures now.
+        live.audio_scope = self.effective_audio_scope(live.source.kind);
+        let mut next = request.clone();
+        next.audio_scope = self.effective_audio_scope(next.source.kind);
+        Some(live.change_to(&next))
     }
 
     fn loading(&self) -> bool {
@@ -726,9 +729,9 @@ impl VoicePanel {
         // separate explicit choice.
         self.screen.codec = CodecIntent::Explicit(confirmed.codec);
         self.screen.audio_enabled = confirmed.audio;
-        // The dialog starts from the scope the live attempt accepted; opening
-        // it never widens a narrow scope.
-        self.screen.audio_scope = confirmed.audio_scope;
+        // The dialog recalculates the scope from the confirmed source kind; an
+        // older whole-device snapshot is narrowed here and never restored.
+        self.screen.reset_audio_scope(confirmed.source.kind);
         self.screen.encoder_backend = confirmed.encoder.backend;
         self.cancel_encoder_probe();
         self.begin_audio_probe(cx);
@@ -948,11 +951,9 @@ impl VoicePanel {
             self.screen.selected = None;
             self.screen.selected_identity = None;
         }
-        // The safe default follows the source kind; an explicit whole-device
-        // choice survives a tab switch.
-        if self.screen.audio_scope != AudioScope::Device {
-            self.screen.reset_audio_scope(kind);
-        }
+        // The scope always follows the visible source kind. A legacy saved
+        // whole-device value must not survive a tab switch.
+        self.screen.reset_audio_scope(kind);
         // Only the visible category is captured. A batch for the hidden one
         // stops at its next check; its pending ids are dropped so switching
         // back requests them again instead of treating them as in flight.
@@ -1064,7 +1065,7 @@ impl VoicePanel {
         }
         self.screen.audio_enabled = !self.screen.audio_enabled;
         if self.screen.audio_enabled {
-            // Enabling always starts from a scope the kind really offers.
+            // Enabling always starts from the scope of the visible source kind.
             let scope = self.screen.effective_audio_scope(self.screen.kind);
             self.screen.audio_scope = scope;
         }

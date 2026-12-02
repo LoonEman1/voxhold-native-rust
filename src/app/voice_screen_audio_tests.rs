@@ -65,7 +65,7 @@ async fn the_painted_on_air_card_names_the_audio_scope_with_stats(cx: &mut TestA
 }
 
 #[gpui::test]
-async fn system_audio_is_off_by_default_and_the_scope_is_explicit(cx: &mut TestAppContext) {
+async fn the_monitor_scope_is_fixed_and_audio_is_off_by_default(cx: &mut TestAppContext) {
     let (mut visual, _view, voice) = super::voice_tests::fixture(cx);
     draw(&mut visual);
     open_picker(&mut visual, &voice);
@@ -77,7 +77,7 @@ async fn system_audio_is_off_by_default_and_the_scope_is_explicit(cx: &mut TestA
         assert_eq!(panel.test_audio_toggle_label(), "Выключен");
         assert!(
             !panel.test_audio_scope_enabled(),
-            "the scope choices are inert while audio is off"
+            "the fixed scope label is inert while audio is off"
         );
         assert_eq!(panel.test_audio_scope(), AudioScope::EverythingExceptSelf);
         assert!(
@@ -88,7 +88,6 @@ async fn system_audio_is_off_by_default_and_the_scope_is_explicit(cx: &mut TestA
             panel.test_audio_scope_sentence()
         );
     });
-
     visual.update(|_window, app| {
         voice.update(app, |panel, cx| {
             panel.test_toggle_system_audio(cx);
@@ -98,48 +97,73 @@ async fn system_audio_is_off_by_default_and_the_scope_is_explicit(cx: &mut TestA
             assert_eq!(
                 request.audio_scope,
                 AudioScope::EverythingExceptSelf,
-                "a whole-screen share excludes Voxhold by default"
-            );
-            panel.test_select_audio_scope(AudioScope::Device, cx);
-            assert_eq!(
-                panel.test_screen_request().audio_scope,
-                AudioScope::Device,
-                "the explicit whole-device choice is a distinct scope"
-            );
-            assert_ne!(
-                panel.test_screen_request().audio_scope,
-                AudioScope::EverythingExceptSelf
+                "a whole-screen share excludes Voxhold and never widens to Device"
             );
         });
     });
+}
 
+#[gpui::test]
+async fn the_window_scope_is_fixed_and_a_kind_switch_recalculates_it(cx: &mut TestAppContext) {
+    let (mut visual, _view, voice) = super::voice_tests::fixture(cx);
+    draw(&mut visual);
     open_picker_with(
         &mut visual,
         &voice,
         SourceKind::Window,
         vec![window(9, "Браузер")],
     );
-    visual.update(|_window, app| {
+    visual.update(|win, app| {
         voice.update(app, |panel, cx| {
             panel.test_select_screen_source(window(9, "Браузер"), cx);
+            panel.test_toggle_system_audio(cx);
             assert_eq!(
                 panel.test_audio_scope(),
                 AudioScope::WindowApplication,
-                "a window offers its own process by default"
+                "a window captures its own process tree"
             );
-            panel.test_toggle_system_audio(cx);
-            let request = panel.test_screen_request();
-            assert!(request.audio);
             assert_eq!(
-                request.audio_scope,
+                panel.test_screen_request().audio_scope,
                 AudioScope::WindowApplication,
-                "the request carries the selected window scope"
+                "the request carries the window scope"
             );
             assert!(
                 panel.test_audio_scope_sentence().contains("окна"),
                 "{}",
                 panel.test_audio_scope_sentence()
             );
+
+            // Switching to a monitor keeps audio enabled but recalculates the
+            // scope instead of carrying the window choice across.
+            panel.test_switch_share_kind(SourceKind::Monitor, win, cx);
+            assert_eq!(
+                panel.test_audio_scope(),
+                AudioScope::EverythingExceptSelf,
+                "the monitor always uses the excluding endpoint scope"
+            );
+            assert_eq!(
+                panel.test_screen_request().audio_scope,
+                AudioScope::EverythingExceptSelf
+            );
         });
     });
+}
+
+#[gpui::test]
+async fn the_picker_does_not_offer_a_whole_device_scope(cx: &mut TestAppContext) {
+    let (mut visual, _view, voice) = super::voice_tests::fixture(cx);
+    draw(&mut visual);
+    open_picker(&mut visual, &voice);
+    visual.update(|_window, app| {
+        voice.update(app, |panel, cx| {
+            panel.test_toggle_system_audio(cx);
+        });
+    });
+    draw(&mut visual);
+    assert!(
+        visual
+            .debug_bounds("share-option-Всё устройство вывода")
+            .is_none(),
+        "the ordinary picker must not offer a scope that includes the room"
+    );
 }

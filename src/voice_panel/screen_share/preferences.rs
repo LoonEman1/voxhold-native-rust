@@ -89,7 +89,9 @@ impl StreamPreferences {
             quality: picker.quality().clamped(),
             codec: CodecPreference::from_intent(picker.codec),
             audio_enabled: picker.audio_enabled,
-            audio_scope: picker.audio_scope,
+            // A legacy `Device` value is never written again: the saved scope
+            // is the one the selected source kind really captures.
+            audio_scope: picker.effective_audio_scope(picker.kind),
         }
     }
 
@@ -348,6 +350,39 @@ mod tests {
             picker.error.contains(REASON.trim_end_matches('.')),
             "the reason must reach the dialog: {}",
             picker.error
+        );
+    }
+
+    #[test]
+    fn a_legacy_device_scope_is_recalculated_by_source_kind() {
+        let prefs = StreamPreferences {
+            audio_scope: AudioScope::Device,
+            ..Default::default()
+        };
+        let mut picker = ScreenShareUi::default();
+        picker.kind = SourceKind::Monitor;
+        prefs.apply(&mut picker);
+        assert_eq!(
+            picker.audio_scope,
+            AudioScope::EverythingExceptSelf,
+            "a legacy whole-device value becomes the monitor scope"
+        );
+        assert_eq!(
+            StreamPreferences::read_picker(&picker).audio_scope,
+            AudioScope::EverythingExceptSelf,
+            "the legacy value is never written again"
+        );
+
+        picker.kind = SourceKind::Window;
+        prefs.apply(&mut picker);
+        assert_eq!(
+            picker.audio_scope,
+            AudioScope::WindowApplication,
+            "the same old file becomes the window process scope"
+        );
+        assert_eq!(
+            StreamPreferences::read_picker(&picker).audio_scope,
+            AudioScope::WindowApplication
         );
     }
 

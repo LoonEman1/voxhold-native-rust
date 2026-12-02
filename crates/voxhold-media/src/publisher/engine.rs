@@ -1152,7 +1152,7 @@ mod loopback;
 mod bitrate_tests;
 
 #[cfg(test)]
-mod audio_tests;
+pub(crate) mod audio_tests;
 
 #[cfg(test)]
 mod capture_tests;

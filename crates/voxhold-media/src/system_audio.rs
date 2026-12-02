@@ -30,6 +30,9 @@
 //!   into interleaved 48 kHz i16 stereo without a new dependency.
 //! - `wasapi` owns COM, the endpoint or process-loopback client and the bounded
 //!   reopen on a device change or removal.
+//! - `mix` is the multi-process monitor mixer core: one bounded queue per planned
+//!   process root, one common 10 ms grid and one stereo output block. It is not
+//!   wired into the publisher engine yet.
 
 use std::{
     collections::VecDeque,
@@ -375,9 +378,14 @@ mod format;
 pub mod plan;
 pub mod process_tree;
 
-// The first consumer (the multi-process mixer and preflight) is a later slice.
-// Keep the enumerator crate-private and allow the not-yet-called adapter
-// surface until that slice lands.
+/// Multi-process monitor mixer core. It consumes a `CapturePlan` and is not
+/// wired into `publisher/engine.rs` yet.
+pub mod mix;
+/// Pure common clock shared by every mixer source.
+pub mod timeline;
+
+// Engine/preflight wiring is a later slice. Keep the enumerator crate-private
+// and allow the not-yet-called adapter surface until that slice lands.
 #[allow(dead_code)]
 pub(crate) mod enumerator;
 

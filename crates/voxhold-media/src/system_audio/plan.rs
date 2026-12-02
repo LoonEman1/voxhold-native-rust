@@ -642,7 +642,9 @@ mod tests {
     fn a_non_local_voxhold_image_root_is_rejected() {
         let mut voxhold = node(300, 0);
         voxhold.image_name = Some("VOXHOLD-NATIVE-RUST.EXE".into());
-        let tree = ProcessTree::new([node(100, 0), voxhold]);
+        let mut local = node(500, 0);
+        local.image_name = Some("voxhold-native-rust.exe".into());
+        let tree = ProcessTree::new([node(100, 0), voxhold, local]);
         let result = plan_monitor_capture(
             &[session(1, 100), session(2, 300)],
             &tree,
@@ -651,7 +653,7 @@ mod tests {
         );
         assert_eq!(result.roots, vec![100]);
         assert!(result.excluded_roots.is_empty(), "{result:?}");
-        assert!(!result.has_missing_audio(), "{result:?}");
+        assert!(result.is_confirmed(), "{result:?}");
     }
 
     #[test]

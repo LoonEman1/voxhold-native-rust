@@ -370,6 +370,11 @@ fn join_bounded(thread: JoinHandle<()>, timeout: Duration) {
 
 mod format;
 
+/// Pure planning model for the monitor capture. The Windows enumerator and the
+/// multi-process mixer are a separate slice; nothing here opens a device.
+pub mod plan;
+pub mod process_tree;
+
 #[cfg(windows)]
 mod wasapi;
 

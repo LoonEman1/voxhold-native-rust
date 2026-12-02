@@ -32,7 +32,9 @@ use tokio_stream::StreamExt;
 
 use super::*;
 use crate::mixer::{BLOCK_SAMPLES, Bus, Mixer, PlayoutPhase, PlayoutStats, Source, SourcePool};
-use winmm_out::{OpenSink, Sink, WAVE_MAPPER, resolve_output};
+use winmm_out::{
+    ChosenOutput, OpenSink, OutputDevice, Sink, WAVE_MAPPER, choose_output, output_devices,
+};
 
 /// 48 kHz mono, the same rate as the software capture and the tone.
 pub(crate) const PLAYOUT_RATE: u32 = 48_000;
@@ -425,7 +427,19 @@ pub(crate) struct Playout {
     /// counter at that moment. Replacing the sink restarts the window, so a
     /// new (possibly dead) device cannot inherit the old proof.
     stability: Arc<Mutex<Stability>>,
+    /// Stable id of the device that was actually opened; `None` is the Windows
+    /// default. This differs from the request when a legacy id was migrated or
+    /// a removed selection fell back to the default.
+    applied: Option<String>,
+    /// The saved non-empty id did not resolve, so the default was opened.
+    selected_missing: bool,
+    /// Enumerates output devices. Injectable so switching and resolution can
+    /// be driven with fake hardware in tests.
+    devices: Arc<DeviceList>,
 }
+
+/// Render-device enumeration seam shared by the initial open and later switches.
+pub(super) type DeviceList = dyn Fn() -> Vec<OutputDevice> + Send + Sync;
 
 #[derive(Clone, Copy, Debug)]
 struct Stability {
@@ -520,11 +534,34 @@ impl Playout {
     /// endpoint falls back to the Windows default so the room stays audible;
     /// the caller reports the applied choice through its normal output event.
     pub(crate) fn start_with(device: Option<&str>, open: Arc<OpenSink>) -> Result<Self, String> {
-        let index = device
-            .filter(|id| !id.is_empty())
-            .and_then(resolve_output)
-            .unwrap_or(WAVE_MAPPER);
-        let sink = open(index, PLAYOUT_RATE)?;
+        Self::start_with_list(device, Arc::new(output_devices), open)
+    }
+
+    /// Test-only constructor with a fake device list, so a removed selection or
+    /// a duplicate name is exercised without real hardware.
+    #[cfg(test)]
+    pub(crate) fn start_with_devices(
+        device: Option<&str>,
+        devices: Arc<DeviceList>,
+        open: Arc<OpenSink>,
+    ) -> Result<Self, String> {
+        Self::start_with_list(device, devices, open)
+    }
+
+    fn start_with_list(
+        device: Option<&str>,
+        devices: Arc<DeviceList>,
+        open: Arc<OpenSink>,
+    ) -> Result<Self, String> {
+        // A saved device that no longer resolves keeps the room audible on the
+        // Windows default; the actual applied id is exposed to the caller so
+        // the UI is not told the saved device is running.
+        let chosen = choose_output(device, &devices()).unwrap_or(ChosenOutput {
+            index: WAVE_MAPPER,
+            applied: None,
+        });
+        let selected_missing = device.is_some_and(|id| !id.is_empty()) && chosen.applied.is_none();
+        let sink = open(chosen.index, PLAYOUT_RATE)?;
         let (sender, receiver) = sync_channel(SOURCE_CHANNEL * 8);
         let metrics = Arc::new(Metrics::default());
         // A freshly opened sink is running until the thread proves otherwise;
@@ -568,20 +605,31 @@ impl Playout {
                 since: Instant::now(),
                 blocks: 0,
             })),
+            applied: chosen.applied,
+            selected_missing,
+            devices,
         })
+    }
+
+    /// Stable id of the device this sink opened, or `None` for the default.
+    pub(crate) fn applied(&self) -> Option<String> {
+        self.applied.clone()
+    }
+
+    /// True when the requested saved id did not resolve and the default was
+    /// opened instead.
+    pub(crate) fn selected_missing(&self) -> bool {
+        self.selected_missing
     }
 
     /// Switch the sink. The new device is opened on the media worker first, so
     /// a failure can be rolled back by the caller without touching the old
-    /// sink. Returns whether the request was queued.
-    pub(crate) fn switch_sink(&self, device: Option<&str>) -> Result<(), String> {
-        let index = match device.filter(|id| !id.is_empty()) {
-            Some(id) => {
-                resolve_output(id).ok_or("Выбранное устройство воспроизведения недоступно.")?
-            }
-            None => WAVE_MAPPER,
-        };
-        let sink = (self.open)(index, PLAYOUT_RATE)?;
+    /// sink. Returns the stable id that was actually opened (`None` for the
+    /// default); an unresolvable or ambiguous id is an error and leaves the old
+    /// sink untouched.
+    pub(crate) fn switch_sink(&self, device: Option<&str>) -> Result<Option<String>, String> {
+        let chosen = choose_output(device, &(self.devices)())?;
+        let sink = (self.open)(chosen.index, PLAYOUT_RATE)?;
         self.sender
             .try_send(Msg::Sink(sink))
             .map_err(|_| "Микшер воспроизведения недоступен.".to_owned())?;
@@ -593,7 +641,7 @@ impl Playout {
                 blocks: self.metrics.blocks_written.load(Ordering::Relaxed),
             };
         }
-        Ok(())
+        Ok(chosen.applied)
     }
 
     pub(crate) fn set_state(&self, mut state: MixState) {

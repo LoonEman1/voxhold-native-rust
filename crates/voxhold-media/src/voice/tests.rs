@@ -487,6 +487,28 @@ fn platform_device_names_are_matched_only_when_unique() {
 }
 
 #[test]
+fn a_legacy_output_name_uses_an_exact_match_before_a_prefix() {
+    let exact = platform::unique_output_name_match(
+        "Speakers",
+        [(0, "Speakers".into()), (1, "Speakers 2".into())].into_iter(),
+    );
+    assert_eq!(exact, Some(0), "the exact name is not a prefix ambiguity");
+    let prefix = platform::unique_output_name_match(
+        "USB Head",
+        [(0, "USB Headset".into()), (1, "Speakers".into())].into_iter(),
+    );
+    assert_eq!(prefix, Some(0), "one unique prefix migrates");
+    let duplicate = platform::unique_output_name_match(
+        "Speakers",
+        [(0, "Speakers".into()), (1, "Speakers".into())].into_iter(),
+    );
+    assert_eq!(
+        duplicate, None,
+        "duplicate render names must never pick the first one"
+    );
+}
+
+#[test]
 #[cfg(windows)]
 #[ignore = "opens the Windows audio device; run manually"]
 fn platform_adm_resolves_a_saved_endpoint_id() {

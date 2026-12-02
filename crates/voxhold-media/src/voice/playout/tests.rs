@@ -776,3 +776,183 @@ fn switching_the_sink_restarts_the_stability_window() {
     playout.test_rewind_start(STABLE_AFTER + Duration::from_millis(10));
     assert!(playout.stable(Instant::now()));
 }
+
+fn output_device(index: u32, name: &str, endpoint: Option<&str>) -> OutputDevice {
+    OutputDevice {
+        index,
+        name: name.to_owned(),
+        endpoint: endpoint.map(str::to_owned),
+    }
+}
+
+/// Records every index handed to the sink factory so a test can prove which
+/// device was opened without hardware.
+fn recording_factory(
+    writes: Arc<Mutex<Vec<Vec<i16>>>>,
+    fail_index: Option<u32>,
+) -> (Arc<OpenSink>, Arc<Mutex<Vec<u32>>>) {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let worker_calls = calls.clone();
+    let open: OpenSink = Box::new(move |index, _rate| {
+        worker_calls.lock().unwrap().push(index);
+        if fail_index == Some(index) {
+            Err("fake device open failed".into())
+        } else {
+            Ok(good_sink(writes.clone()))
+        }
+    });
+    (Arc::new(open), calls)
+}
+
+#[tokio::test]
+async fn a_failed_switch_keeps_the_working_output_and_reports_the_old_device() {
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let (open, calls) = recording_factory(writes, Some(1));
+    let devices: Arc<DeviceList> = Arc::new(|| {
+        vec![
+            output_device(0, "Old speakers", Some("endpoint-old")),
+            output_device(1, "New speakers", Some("endpoint-new")),
+        ]
+    });
+    let playout = Playout::start_with_devices(Some("endpoint-old"), devices, open.clone())
+        .expect("the old device opens");
+    assert_eq!(playout.applied().as_deref(), Some("endpoint-old"));
+    let mut session = Session::test_headless(open).adopt_initial_playout(Some(playout));
+    session.output = OutputState::new(Some("endpoint-old".into()));
+    let events = session.events.clone();
+
+    let result = session.switch_playout("endpoint-new", &events);
+
+    assert!(!result.switched, "the new device failed to open");
+    assert!(result.audible, "the old sink is still running");
+    assert_eq!(
+        result.applied.as_deref(),
+        Some("endpoint-old"),
+        "the event must report the device that is actually audible"
+    );
+    assert!(session.playout.as_ref().is_some_and(Playout::running));
+    assert_eq!(
+        &*calls.lock().unwrap(),
+        &[0, 1],
+        "the old sink is not closed and the new index is tried once"
+    );
+}
+
+#[test]
+fn a_removed_selection_opens_the_default_instead_of_a_guessed_index() {
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let (open, calls) = recording_factory(writes, None);
+    let devices: Arc<DeviceList> = Arc::new(|| Vec::new());
+    let playout = Playout::start_with_devices(Some("endpoint-gone"), devices, open)
+        .expect("the default opens");
+    assert_eq!(playout.applied(), None);
+    assert!(playout.selected_missing());
+    assert_eq!(
+        &*calls.lock().unwrap(),
+        &[WAVE_MAPPER],
+        "a missing selection falls back to WAVE_MAPPER, not index 0"
+    );
+}
+
+#[test]
+fn an_empty_selection_resolves_the_windows_default() {
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let (open, calls) = recording_factory(writes, None);
+    let devices: Arc<DeviceList> = Arc::new(|| vec![output_device(0, "Speakers", None)]);
+    let playout =
+        Playout::start_with_devices(Some(""), devices, open).expect("the Windows default opens");
+    assert_eq!(playout.applied(), None);
+    assert!(!playout.selected_missing());
+    assert_eq!(&*calls.lock().unwrap(), &[WAVE_MAPPER]);
+}
+
+#[tokio::test]
+async fn an_initial_removed_selection_is_reported_and_cleared() {
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let (open, _calls) = recording_factory(writes, None);
+    let devices: Arc<DeviceList> = Arc::new(|| Vec::new());
+    let playout = Playout::start_with_devices(Some("endpoint-gone"), devices, open.clone())
+        .expect("the default opens");
+    let session = Session::test_headless(open).adopt_initial_playout(Some(playout));
+    assert_eq!(
+        session.controls.output, None,
+        "the stale selection is cleared"
+    );
+    assert_eq!(session.output.selected, None);
+    assert_eq!(session.output.applied, None);
+    assert!(session.output.working, "the default path is audible");
+
+    let events = session.events.clone();
+    let (mut errors, mut outputs) = (0, Vec::new());
+    while let Some(event) = events.poll(Duration::ZERO) {
+        match event {
+            Event::DeviceError { .. } => errors += 1,
+            Event::Output {
+                applied,
+                audible,
+                working,
+                ..
+            } => outputs.push((applied, audible, working)),
+            _ => {}
+        }
+    }
+    assert_eq!(errors, 1, "one notice for the initial fallback");
+    assert_eq!(
+        outputs,
+        vec![(None, true, true)],
+        "the report names the applied default, not the saved device"
+    );
+}
+
+#[tokio::test]
+async fn resume_after_a_removed_selection_does_not_reopen_its_old_index() {
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let (open, calls) = recording_factory(writes, None);
+    let devices: Arc<DeviceList> =
+        Arc::new(|| vec![output_device(3, "Removed", Some("endpoint-removed"))]);
+    let playout = Playout::start_with_devices(Some("endpoint-removed"), devices, open.clone())
+        .expect("the saved device opens");
+    let mut session = Session::test_headless(open).adopt_initial_playout(Some(playout));
+    let events = session.events.clone();
+    session.output = OutputState::new(Some("endpoint-removed".into()));
+    session.controls.output = Some("endpoint-removed".into());
+    session.suspend_playout(&events);
+    // The device is gone now: the resume must resolve the default, not keep the
+    // old numeric index or claim the removed endpoint.
+    session.output.request(Some("endpoint-gone".into()));
+    session.controls.output = Some("endpoint-gone".into());
+
+    session.resume_playout(&events);
+
+    assert_eq!(
+        calls.lock().unwrap().last(),
+        Some(&WAVE_MAPPER),
+        "a removed selection is not reopened by its stale index"
+    );
+    assert_eq!(session.controls.output, None);
+    assert_eq!(session.output.selected, None);
+}
+
+#[tokio::test]
+async fn the_adm_fallback_and_a_resume_never_reopen_a_removed_selection() {
+    let (open, calls) = always_open_broken_sink();
+    let playout = Playout::start_with(None, open.clone()).expect("opens");
+    let mut session = Session::test_headless(open).adopt_initial_playout(Some(playout));
+    let events = session.events.clone();
+    session.output = OutputState::new(Some("endpoint-gone".into()));
+    let now = Instant::now();
+    for _ in 0..4 {
+        session.playout_attempts.record_failure(now);
+    }
+    session.playout.as_ref().unwrap().test_stop();
+    wait_until_dead(session.playout.as_ref().unwrap());
+    session.tick_playout(&events);
+    assert_eq!(session.playout_attempts.phase(), PlayoutPhase::AdmFallback);
+    let opened = calls.load(Ordering::SeqCst);
+    session.resume_playout(&events);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        opened,
+        "the ADM fallback and its resume do not reopen the removed device"
+    );
+}

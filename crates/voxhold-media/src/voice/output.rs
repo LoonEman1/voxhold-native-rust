@@ -68,19 +68,21 @@ pub(super) fn activate_saved_output(
         .resolve(&id, false)
         .filter(|index| audio.activate(*index, false))
     {
-        Some(index) => Some(index),
+        Some(index) => {
+            // Migrate an old `index:name` to the endpoint id the ADM actually
+            // opened, so a later enumeration cannot select another device.
+            controls.output = audio.device_id(index, false).or(Some(id));
+            Some(index)
+        }
         None => {
+            let message = "Выбранное устройство воспроизведения недоступно, используется системное; выберите устройство повторно.";
             controls.output = None;
-            events.push(Event::DeviceError {
-                message: "Выбранное устройство воспроизведения недоступно, используется системное.",
-            });
+            events.push(Event::DeviceError { message });
             events.push(Event::Output {
                 applied: None,
                 audible: true,
                 working: true,
-                error: Some(
-                    "Выбранное устройство воспроизведения недоступно, используется системное.",
-                ),
+                error: Some(message),
             });
             None
         }

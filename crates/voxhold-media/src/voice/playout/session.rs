@@ -39,11 +39,30 @@ impl Session {
     /// a manual field write in the test.
     pub(crate) fn adopt_initial_playout(mut self, playout: Option<Playout>) -> Self {
         if let Some(playout) = playout {
+            let selected_missing = playout.selected_missing();
+            let applied = playout.applied();
             self.playout = Some(playout);
             self.software_playout = true;
             self.playout_mode = PlayoutMode::Software;
             self.playout_attempts.opened();
             self.last_playout_report = std::time::Instant::now() - Duration::from_secs(1);
+            if selected_missing {
+                // The saved endpoint is gone or ambiguous: the default is
+                // audible, but the preference and the report must no longer
+                // claim the saved device.
+                self.output.request(applied.clone());
+                self.output.confirmed(applied.clone());
+                self.controls.output = applied.clone();
+                let message = "Выбранное устройство воспроизведения недоступно, используется системное; выберите устройство повторно.";
+                let events = self.events.clone();
+                events.push(Event::DeviceError { message });
+                events.push(Event::Output {
+                    applied,
+                    audible: true,
+                    working: true,
+                    error: Some(message),
+                });
+            }
             self.attach_all_tracks();
         }
         self.apply_audio_controls();
@@ -103,7 +122,7 @@ impl Session {
         let opened = self.output.applied.clone();
         let switched = playout.switch_sink(target.as_deref());
         match switched {
-            Ok(()) => {
+            Ok(applied) => {
                 // The old sink's age and written blocks must not carry over to
                 // the device that was just opened.
                 self.playout_attempts.opened();
@@ -117,7 +136,7 @@ impl Session {
                 SwitchResult {
                     switched: true,
                     audible: true,
-                    applied: target,
+                    applied,
                 }
             }
             Err(_) => SwitchResult {
@@ -315,9 +334,27 @@ impl Session {
             now,
         ) {
             Ok(playout) => {
+                let applied = playout.applied();
+                let selected_missing = playout.selected_missing();
                 self.playout = Some(playout);
                 self.playout_mode = PlayoutMode::Software;
                 self.playout_reconnects = self.playout_reconnects.saturating_add(1);
+                if selected_missing {
+                    // The saved endpoint is gone or ambiguous. Keep the default
+                    // audible, but stop claiming the old device: persist the
+                    // applied choice so the next resume does not retry it.
+                    self.output.request(applied.clone());
+                    self.output.confirmed(applied.clone());
+                    self.controls.output = applied.clone();
+                    events.push(Event::Output {
+                        applied,
+                        audible: true,
+                        working: true,
+                        error: Some(
+                            "Выбранное устройство воспроизведения недоступно, используется системное; выберите устройство повторно.",
+                        ),
+                    });
+                }
                 self.attach_all_tracks();
                 self.push_playout_state();
                 self.report_audio(events);

@@ -284,6 +284,14 @@ impl Session {
         if room_session {
             match Playout::start_with(controls.output.as_deref(), playout_open.clone()) {
                 Ok(started) => {
+                    // The saved id may be a legacy `index:name` migrated to the
+                    // current endpoint, or a removed device that fell back to
+                    // the Windows default. In both cases the stored preference
+                    // must describe the path that is actually open.
+                    // The missing/ambiguous report is emitted by
+                    // `adopt_initial_playout`, which every initial sink goes
+                    // through (including the headless tests).
+                    controls.output = started.applied();
                     audio.set_playout(false);
                     initial_playout = Some(started);
                     software_playout = true;
@@ -624,6 +632,10 @@ impl Session {
                     self.output.failed();
                     self.output_index = None;
                 }
+                if result.switched {
+                    // A legacy id was migrated to the endpoint actually opened.
+                    self.controls.output = result.applied.clone();
+                }
                 let error = if result.switched {
                     None
                 } else if result.audible {
@@ -722,6 +734,9 @@ impl Session {
                 self.output.failed();
                 self.output_index = None;
             }
+            if result.switched {
+                self.controls.output = result.applied.clone();
+            }
             if !result.switched {
                 events.push(Event::DeviceError {
                     message: if result.audible {
@@ -779,7 +794,15 @@ impl Session {
             };
         }
         if self.audio.apply(index, input, running) {
-            let applied = (!id.is_empty()).then(|| id.to_owned());
+            // Report the endpoint the ADM really opened, not an obsolete
+            // `index:name` that may point at another device later.
+            let applied = if input {
+                (!id.is_empty()).then(|| id.to_owned())
+            } else {
+                self.audio
+                    .device_id(index, false)
+                    .or_else(|| (!id.is_empty()).then(|| id.to_owned()))
+            };
             if input {
                 self.input_index = Some(index);
                 self.input_opened = applied.clone();

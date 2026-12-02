@@ -22,6 +22,35 @@ pub(super) fn unique_name_match(
     }
 }
 
+/// Legacy render ids (`index:name`) carry a WinMM label, which is usually the
+/// same as the ADM name. Prefer an exact name and only then a unique prefix.
+/// Two matches are ambiguous: never open the first one.
+pub(super) fn unique_output_name_match(
+    saved: &str,
+    names: impl Iterator<Item = (u16, String)>,
+) -> Option<u16> {
+    let names: Vec<(u16, String)> = names.collect();
+    let exact: Vec<u16> = names
+        .iter()
+        .filter(|(_, name)| name == saved)
+        .map(|(index, _)| *index)
+        .collect();
+    match exact.as_slice() {
+        [index] => return Some(*index),
+        [] => {}
+        _ => return None,
+    }
+    let prefix: Vec<u16> = names
+        .iter()
+        .filter(|(_, name)| name.starts_with(saved))
+        .map(|(index, _)| *index)
+        .collect();
+    match prefix.as_slice() {
+        [index] => Some(*index),
+        _ => None,
+    }
+}
+
 impl PlatformAudio {
     pub(super) fn new(recording: bool) -> Result<Self, &'static str> {
         let factory = PeerConnectionFactory::default();
@@ -89,13 +118,31 @@ impl PlatformAudio {
             .split_once(':')
             .filter(|(index, _)| index.parse::<u32>().is_ok())
         {
-            let mut matches =
-                (0..count.max(0) as u16).filter(|&index| name(index).starts_with(old_name));
-            let first = matches.next();
-            first.filter(|_| matches.next().is_none())
+            if input {
+                let mut matches =
+                    (0..count.max(0) as u16).filter(|&index| name(index).starts_with(old_name));
+                let first = matches.next();
+                first.filter(|_| matches.next().is_none())
+            } else {
+                unique_output_name_match(
+                    old_name,
+                    (0..count.max(0) as u16).map(|index| (index, name(index))),
+                )
+            }
         } else {
             None
         }
+    }
+
+    /// Core Audio endpoint id for one ADM index, used to report the device that
+    /// was actually applied instead of an obsolete `index:name`.
+    pub(super) fn device_id(&self, index: u16, input: bool) -> Option<String> {
+        let id = if input {
+            self.0.recording_device_guid(index)
+        } else {
+            self.0.playout_device_guid(index)
+        };
+        (!id.is_empty()).then_some(id)
     }
 
     pub(super) fn running(&self, input: bool) -> bool {

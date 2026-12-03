@@ -109,54 +109,11 @@ pub fn canonical_origin(raw: &str) -> Option<String> {
         .map(|client| client.origin())
 }
 
-/// Unique temporary file in the target directory, flushed and renamed over the
-/// destination. A failed rename removes the temporary file and leaves the
-/// previous document untouched.
+/// Unique temporary file in the target directory, flushed and replaced atomically
+/// over the destination. A failed replace removes the temporary file and leaves
+/// the previous document untouched.
 pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    let dir = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "instance.json".to_string());
-    let mut attempt = 0u32;
-    let temp = loop {
-        let candidate = dir.join(format!(".{name}.{}.{attempt}.tmp", std::process::id()));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
-        {
-            Ok(mut file) => {
-                use std::io::Write;
-                if let Err(error) = file.write_all(data).and_then(|_| file.sync_all()) {
-                    drop(file);
-                    let _ = std::fs::remove_file(&candidate);
-                    return Err(error);
-                }
-                break candidate;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                attempt += 1;
-                if attempt > 16 {
-                    return Err(error);
-                }
-            }
-            Err(error) => return Err(error),
-        }
-    };
-    let result = std::fs::rename(&temp, path);
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temp);
-    }
-    result
+    crate::file_io::write_atomic(path, data)
 }
 
 #[cfg(test)]

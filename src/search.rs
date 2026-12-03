@@ -149,6 +149,7 @@ impl SearchPanel {
         cx.notify();
     }
 
+    #[cfg(test)]
     pub fn set_allowed_channels(&mut self, allowed: HashSet<i64>, cx: &mut Context<Self>) {
         self.set_permissions(allowed, true, cx);
     }

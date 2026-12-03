@@ -6,7 +6,7 @@
 //! owner. Tombstones are final for the session, so a late list never
 //! resurrects a deleted row.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use voxhold_api::{
     Recording, RECORDING_DELETED, RECORDING_READY, RECORDING_STARTED, RECORDING_UPLOADING,
@@ -25,6 +25,46 @@ pub const DISMISS_WIDTH: f32 = 98.0;
 pub const DISMISS_HEIGHT: f32 = 38.0;
 pub(crate) const LIST_SHARE: f32 = 0.46;
 const RETRY_BUDGET: u8 = 3;
+const TOMBSTONE_LIMIT: usize = 1024;
+const TOUCHED_LIMIT: usize = 1024;
+
+/// Bounded FIFO set of deleted recording ids so long sessions cannot leak
+/// unboundedly while recent tombstones stay final.
+#[derive(Clone, Debug, Default)]
+pub struct BoundedTombstones {
+    ids: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl BoundedTombstones {
+    pub fn contains(&self, id: &str) -> bool {
+        self.ids.contains(id)
+    }
+
+    pub fn insert(&mut self, id: String) -> bool {
+        if !self.ids.insert(id.clone()) {
+            return false;
+        }
+        self.order.push_back(id);
+        while self.ids.len() > TOMBSTONE_LIMIT {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.ids.remove(&oldest);
+        }
+        true
+    }
+
+    pub fn clear(&mut self) {
+        self.ids.clear();
+        self.order.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.ids.len()
+    }
+}
 
 /// The inputs of one list request. The app starts a new request only after it
 /// has read the current server and access epoch.
@@ -65,7 +105,7 @@ pub struct RecordingsState {
     pub confirmed_epoch: Option<u64>,
     pub event_seq: u64,
     pub touched: HashMap<String, u64>,
-    pub tombstones: HashSet<String>,
+    pub tombstones: BoundedTombstones,
     request_seq: u64,
     pub active: Option<ListRequest>,
 }
@@ -132,19 +172,22 @@ impl RecordingsState {
         self.loading = false;
         // An access answer is authoritative even when a live event raced it.
         // Retrying would keep the old rows and live marker visible after 403/404.
-        if let Err(error) = result {
-            self.error = crate::draft::describe_error(&error);
-            if matches!(error.status(), Some(403 | 404)) {
-                // An access answer revokes the confirmation itself. A late
-                // `recording.updated` must not refill the visible snapshot
-                // without a successful GET in this generation. Tombstones
-                // stay until the whole server model is reset.
-                self.confirmed_epoch = None;
-                self.records.clear();
-                self.touched.clear();
+        let list = match result {
+            Ok(list) => list,
+            Err(error) => {
+                self.error = crate::draft::describe_error(&error);
+                if matches!(error.status(), Some(403 | 404)) {
+                    // An access answer revokes the confirmation itself. A late
+                    // `recording.updated` must not refill the visible snapshot
+                    // without a successful GET in this generation. Tombstones
+                    // stay until the whole server model is reset.
+                    self.confirmed_epoch = None;
+                    self.records.clear();
+                    self.touched.clear();
+                }
+                return ListOutcome::Applied;
             }
-            return ListOutcome::Applied;
-        }
+        };
         if request.event_seq != self.event_seq {
             if request.attempt < RETRY_BUDGET {
                 return ListOutcome::Retry;
@@ -152,7 +195,6 @@ impl RecordingsState {
             // The retry budget is spent: merge what the events already applied
             // instead of rolling the rows back to the older HTTP snapshot.
         }
-        let list = result.expect("the error branch returned above");
         self.error.clear();
         if list.quota_bytes > 0 {
             self.quota_bytes = list.quota_bytes;
@@ -216,6 +258,16 @@ impl RecordingsState {
         }
         self.event_seq = self.event_seq.wrapping_add(1);
         let seq = self.event_seq;
+        if !self.touched.contains_key(&record.id) && self.touched.len() >= TOUCHED_LIMIT {
+            if let Some(oldest) = self
+                .touched
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(id, _)| id.clone())
+            {
+                self.touched.remove(&oldest);
+            }
+        }
         self.touched.insert(record.id.clone(), seq);
         if record.status == RECORDING_DELETED {
             self.tombstones.insert(record.id.clone());
@@ -805,5 +857,24 @@ mod tests {
         let status = status_text(&record(&"a".repeat(32), RECORDING_READY, 1), 1_700_000_100);
         assert!(status.starts_with("На сервере до "));
         assert!(status.contains(".2027,"));
+    }
+
+    #[test]
+    fn tombstones_and_touched_stay_bounded() {
+        let mut state = RecordingsState {
+            server_id: 1,
+            ..RecordingsState::default()
+        };
+        for index in 0..(TOMBSTONE_LIMIT + 16) {
+            let mut deleted = record(&format!("{index:032x}"), RECORDING_DELETED, index as i64 + 1);
+            deleted.server_id = 1;
+            state.apply_event(deleted, 1_700_000_000);
+        }
+        assert_eq!(state.tombstones.len(), TOMBSTONE_LIMIT);
+        assert_eq!(state.touched.len(), TOUCHED_LIMIT);
+        assert!(!state.tombstones.contains(&format!("{:032x}", 0)));
+        assert!(state
+            .tombstones
+            .contains(&format!("{:032x}", TOMBSTONE_LIMIT + 15)));
     }
 }

@@ -41,6 +41,9 @@ pub const THUMB_CONCURRENCY: usize = 3;
 pub const THUMB_FAILURES: usize = 256;
 /// Go `previewEntries`.
 pub const PREVIEW_ENTRIES: usize = 128;
+/// Upper bound on link-preview failure retry gates so off-screen entries
+/// cannot accumulate across long sessions.
+pub const PREVIEW_FAILURES: usize = 1024;
 /// Attachment deletion markers kept until the access scope is invalidated.
 /// Past this limit the oldest ids roll over instead of clearing every marker.
 pub const PURGED_MARKERS: usize = 1024;
@@ -577,6 +580,7 @@ impl Media {
             if self.previews.len() >= PREVIEW_ENTRIES {
                 if let Some(oldest) = self.preview_order.pop_front() {
                     self.previews.remove(&oldest);
+                    self.preview_failures.remove(&oldest);
                     released = self.preview_images.remove(&oldest);
                 }
             }
@@ -584,6 +588,22 @@ impl Media {
         }
         match &entry.retry_at {
             Some(until) => {
+                if !self.preview_failures.contains_key(href)
+                    && self.preview_failures.len() >= PREVIEW_FAILURES
+                {
+                    let now = Instant::now();
+                    self.preview_failures.retain(|_, (gate, _)| *gate > now);
+                    if self.preview_failures.len() >= PREVIEW_FAILURES {
+                        if let Some(oldest) = self
+                            .preview_failures
+                            .iter()
+                            .min_by_key(|(_, (gate, _))| *gate)
+                            .map(|(k, _)| k.clone())
+                        {
+                            self.preview_failures.remove(&oldest);
+                        }
+                    }
+                }
                 self.preview_failures
                     .insert(href.to_string(), (*until, true));
             }
@@ -941,5 +961,27 @@ mod tests {
         assert_eq!(labels[1], "example.com");
         assert_eq!(labels[2], "Описание");
         assert_eq!(labels[3], "");
+    }
+
+    #[test]
+    fn preview_failures_are_evicted_with_previews() {
+        let mut media = Media::default();
+        let future = Instant::now() + Duration::from_secs(30);
+        for index in 0..(PREVIEW_ENTRIES + 16) {
+            let url = format!("https://example.com/{index}");
+            media.put_preview(
+                &url,
+                PreviewEntry {
+                    retry_at: Some(future),
+                    failed: true,
+                    ..Default::default()
+                },
+            );
+        }
+        assert!(media.preview_failures.len() <= PREVIEW_ENTRIES);
+        assert!(!media.preview_failures.contains_key("https://example.com/0"));
+        assert!(media
+            .preview_failures
+            .contains_key(&format!("https://example.com/{}", PREVIEW_ENTRIES + 15)));
     }
 }

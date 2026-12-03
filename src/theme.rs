@@ -64,12 +64,7 @@ pub fn load_mode(path: Option<&std::path::Path>) -> ThemeMode {
 
 pub fn save_mode(path: Option<&std::path::Path>, mode: ThemeMode) {
     let Some(path) = path else { return };
-    if let Some(parent) = path.parent() {
-        if std::fs::create_dir_all(parent).is_err() {
-            return;
-        }
-    }
-    let _ = std::fs::write(path, mode.as_str().as_bytes());
+    let _ = crate::file_io::write_atomic(path, mode.as_str().as_bytes());
 }
 
 /// Current Windows app appearance (`AppsUseLightTheme`). Read-only and cheap,

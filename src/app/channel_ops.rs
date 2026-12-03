@@ -2,6 +2,41 @@
 
 use super::*;
 use crate::settings::{self, RequestToken};
+
+#[derive(Clone, Copy)]
+enum ChannelErrorScope {
+    Slowmode,
+    Encryption,
+    Access,
+    News,
+    General,
+    Notifications,
+}
+
+fn format_channel_error(scope: ChannelErrorScope, error: &voxhold_api::Error) -> String {
+    match error.status() {
+        Some(403) => match scope {
+            ChannelErrorScope::Slowmode => "Недостаточно прав для настройки медленного режима.",
+            ChannelErrorScope::Encryption => "Недостаточно прав для настройки шифрования (E2EE).",
+            ChannelErrorScope::Access => "Недостаточно прав для настройки доступа к каналу.",
+            ChannelErrorScope::News => "Недостаточно прав для настройки публикаций канала.",
+            ChannelErrorScope::General => "Недостаточно прав для управления каналом.",
+            ChannelErrorScope::Notifications => {
+                "Недостаточно прав для настройки уведомлений канала."
+            }
+        }
+        .into(),
+        Some(404) => match scope {
+            ChannelErrorScope::General => "Канал не найден или уже удалён.",
+            _ => "Канал не найден или недоступен.",
+        }
+        .into(),
+        Some(429) => "Слишком много запросов. Подождите немного и повторите.".into(),
+        Some(400) => "Некорректные параметры канала.".into(),
+        _ => error.to_string(),
+    }
+}
+
 impl Voxhold {
     fn channel_token(&mut self) -> Option<RequestToken> {
         self.channel_settings
@@ -42,7 +77,7 @@ impl Voxhold {
                 let task = cx.background_spawn(async move {
                     runtime
                         .block_on(client.slowmode(server, channel))
-                        .map_err(|error| error.to_string())
+                        .map_err(|error| format_channel_error(ChannelErrorScope::Slowmode, &error))
                 });
                 cx.spawn_in(window, async move |this, window| {
                     let result = task.await;
@@ -53,6 +88,7 @@ impl Voxhold {
                         match result {
                             Ok(seconds) => {
                                 if let Some(panel) = &mut s.channel_settings {
+                                    panel.section_error.clear();
                                     panel.slow_input.update(cx, |input, cx| {
                                         input.set_value(seconds.to_string(), window, cx)
                                     });
@@ -69,7 +105,9 @@ impl Voxhold {
                 let task = cx.background_spawn(async move {
                     runtime
                         .block_on(client.voice_encryption(server, channel))
-                        .map_err(|error| error.to_string())
+                        .map_err(|error| {
+                            format_channel_error(ChannelErrorScope::Encryption, &error)
+                        })
                 });
                 cx.spawn(async move |this, cx| {
                     let result = task.await;
@@ -81,6 +119,7 @@ impl Voxhold {
                             match result {
                                 Ok(required) => {
                                     if let Some(panel) = &mut s.channel_settings {
+                                        panel.section_error.clear();
                                         panel.encryption = required;
                                     }
                                 }
@@ -99,7 +138,9 @@ impl Voxhold {
                         client
                             .channel_access(server, channel)
                             .await
-                            .map_err(|error| error.to_string())
+                            .map_err(|error| {
+                                format_channel_error(ChannelErrorScope::Access, &error)
+                            })
                     })
                 });
                 cx.spawn(async move |this, cx| {
@@ -112,6 +153,7 @@ impl Voxhold {
                             match result {
                                 Ok(access) => {
                                     if let Some(panel) = &mut s.channel_settings {
+                                        panel.section_error.clear();
                                         panel.access = Some(access);
                                         panel.apply_access();
                                     }
@@ -129,7 +171,7 @@ impl Voxhold {
                 let task = cx.background_spawn(async move {
                     runtime
                         .block_on(client.news_settings(server, channel))
-                        .map_err(|error| error.to_string())
+                        .map_err(|error| format_channel_error(ChannelErrorScope::News, &error))
                 });
                 cx.spawn(async move |this, cx| {
                     let result = task.await;
@@ -141,6 +183,7 @@ impl Voxhold {
                             match result {
                                 Ok(news) => {
                                     if let Some(panel) = &mut s.channel_settings {
+                                        panel.section_error.clear();
                                         panel.news = Some(news);
                                         panel.apply_news();
                                     }
@@ -253,7 +296,7 @@ impl Voxhold {
         let task = cx.background_spawn(async move {
             runtime
                 .block_on(client.edit_channel(server, channel, &patch_name))
-                .map_err(|error| error.to_string())
+                .map_err(|error| format_channel_error(ChannelErrorScope::General, &error))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -266,6 +309,7 @@ impl Voxhold {
                         Ok(()) => {
                             if let Some(panel) = &mut s.channel_settings {
                                 panel.name = name.clone();
+                                panel.section_error.clear();
                             }
                             if let Some(row) = s.channels.iter_mut().find(|row| row.id == channel) {
                                 row.name = name;
@@ -306,7 +350,7 @@ impl Voxhold {
         let task = cx.background_spawn(async move {
             runtime
                 .block_on(client.set_slowmode(server, channel, seconds))
-                .map_err(|error| error.to_string())
+                .map_err(|error| format_channel_error(ChannelErrorScope::Slowmode, &error))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -354,7 +398,7 @@ impl Voxhold {
         let task = cx.background_spawn(async move {
             runtime
                 .block_on(client.set_channel_access(server, channel, &access))
-                .map_err(|error| error.to_string())
+                .map_err(|error| format_channel_error(ChannelErrorScope::Access, &error))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -398,7 +442,7 @@ impl Voxhold {
         let task = cx.background_spawn(async move {
             runtime
                 .block_on(client.set_news_settings(server, channel, &news))
-                .map_err(|error| error.to_string())
+                .map_err(|error| format_channel_error(ChannelErrorScope::News, &error))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -441,7 +485,7 @@ impl Voxhold {
         let task = cx.background_spawn(async move {
             runtime
                 .block_on(client.set_voice_encryption(server, channel, required))
-                .map_err(|error| error.to_string())
+                .map_err(|error| format_channel_error(ChannelErrorScope::Encryption, &error))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -483,7 +527,7 @@ impl Voxhold {
         let task = cx.background_spawn(async move {
             runtime
                 .block_on(client.delete_channel(server, channel))
-                .map_err(|error| error.to_string())
+                .map_err(|error| format_channel_error(ChannelErrorScope::General, &error))
         });
         cx.spawn_in(window, async move |this, window| {
             let result = task.await;
@@ -545,7 +589,7 @@ impl Voxhold {
         let task = cx.background_spawn(async move {
             runtime
                 .block_on(client.channel_notifications(server, channel))
-                .map_err(|error| error.to_string())
+                .map_err(|error| format_channel_error(ChannelErrorScope::Notifications, &error))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -659,7 +703,7 @@ impl Voxhold {
         let task = cx.background_spawn(async move {
             runtime
                 .block_on(client.set_channel_notifications(server, channel, &request_mode))
-                .map_err(|error| error.to_string())
+                .map_err(|error| format_channel_error(ChannelErrorScope::Notifications, &error))
         });
         cx.spawn_in(window, async move |this, window| {
             let result = task.await;

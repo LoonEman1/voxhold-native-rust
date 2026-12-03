@@ -1093,7 +1093,7 @@ impl Voxhold {
         let task = cx.background_spawn(async move {
             runtime
                 .block_on(client.delete_account(&password))
-                .map_err(|error| error.to_string())
+                .map_err(|error| format_delete_account_error(&error, client.take_retry_after()))
         });
         cx.spawn_in(window, async move |this, window| {
             let result = task.await;
@@ -1120,5 +1120,19 @@ impl Voxhold {
         })
         .detach();
         cx.notify();
+    }
+}
+
+fn format_delete_account_error(error: &voxhold_api::Error, retry_after: Option<u64>) -> String {
+    match error.status() {
+        Some(429) => match retry_after.filter(|&secs| secs > 0) {
+            Some(secs) => {
+                format!("Слишком много попыток удаления аккаунта. Повторите через {secs} с.")
+            }
+            None => "Слишком много попыток удаления аккаунта. Попробуйте позже.".into(),
+        },
+        Some(403) => "Неверный пароль.".into(),
+        Some(404) => "Аккаунт не найден или уже удалён.".into(),
+        _ => error.to_string(),
     }
 }

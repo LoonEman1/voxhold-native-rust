@@ -11,13 +11,14 @@
 //! - [`ScreenCapture`] owns one capture thread per publishing attempt. The
 //!   capturer is created on that thread; creation failures are reported back
 //!   before `start` returns.
-//! - the frame callback converts BGRA to I420, directly through libyuv when
-//!   the picture is not rescaled and with a scalar box filter otherwise (the
-//!   raw frame is only valid during the callback) and stores only the newest
-//!   image. A slower consumer drops frames instead of growing a queue. The
-//!   local preview is a second, throttled copy that is only prepared while the
-//!   on-air card asks for it ([`PreviewDemand`], [`PreviewThrottle`]); the
-//!   published I420 frame and its rate never depend on it.
+//! - the frame callback converts BGRA to I420 through libyuv (directly via
+//!   `argb_to_i420` when the picture is not rescaled, or `ARGBScale` +
+//!   `argb_to_i420` into a reusable scratch buffer when scaling; the raw frame
+//!   is only valid during the callback) and stores only the newest image. A
+//!   slower consumer drops frames instead of growing a queue. The local preview
+//!   is a second, throttled copy that is only prepared while the on-air card
+//!   asks for it ([`PreviewDemand`], [`PreviewThrottle`]); the published I420
+//!   frame and its rate never depend on it.
 //! - [`PreviewStore`] keeps one small BGRA picture for the local on-air card.
 //!   It is bounded by [`MAX_PREVIEW_BYTES`] and never grows while idle.
 //! - [`capture_thumbnail`] grabs one bounded BGRA picture for the picker grid.
@@ -30,6 +31,7 @@
 //! The picker therefore lists `get_source_list` itself and the local grid is
 //! the only chooser on Windows.
 
+#[cfg(test)]
 use std::ops::Range;
 use std::sync::{
     Arc, Mutex,
@@ -38,7 +40,7 @@ use std::sync::{
 use std::time::Duration;
 
 use libwebrtc::{
-    native::yuv_helper::argb_to_i420,
+    native::yuv_helper::{argb_to_i420, i420_to_argb},
     video_frame::{I420Buffer, VideoBuffer},
 };
 use tokio::sync::Notify;
@@ -622,29 +624,8 @@ pub fn fit_even(width: u32, height: u32, max_width: u32, max_height: u32) -> (u3
     (out_w.max(2), out_h.max(2))
 }
 
-/// BT.601 limited-range conversion of one averaged BGRA pixel.
-fn bgra_to_yuv(red: u32, green: u32, blue: u32) -> (u8, u8, u8) {
-    // The averages are `sum / samples`; the scale is 1/256 of the full value.
-    let (red, green, blue) = (red as i32, green as i32, blue as i32);
-    let y = ((66 * red + 129 * green + 25 * blue + 128) >> 8) + 16;
-    let u = ((-38 * red - 74 * green + 112 * blue + 128) >> 8) + 128;
-    let v = ((112 * red - 94 * green - 18 * blue + 128) >> 8) + 128;
-    (
-        y.clamp(0, 255) as u8,
-        u.clamp(0, 255) as u8,
-        v.clamp(0, 255) as u8,
-    )
-}
-
 /// Source box of every destination sample of one conversion.
-///
-/// The four axes (luma and chroma, horizontal and vertical) differ only in
-/// their count and step, so they share one allocation per call: each axis is a
-/// range in the same buffer and nothing is kept between frames. The bounds
-/// depend only on the source and destination sizes, so they are built once per
-/// conversion instead of being recomputed with 64-bit divisions inside the
-/// per-pixel loops. `step` is 1 for luma and 2 for chroma: one chroma sample
-/// spans two luma samples of the same axis.
+#[cfg(test)]
 struct ScaleBounds {
     boxes: Vec<(u32, u32)>,
     luma_x: Range<usize>,
@@ -653,6 +634,7 @@ struct ScaleBounds {
     chroma_y: Range<usize>,
 }
 
+#[cfg(test)]
 impl ScaleBounds {
     /// `source` is `(width, height)`, `destination` is the even output size and
     /// `chroma` is its I420 chroma size.
@@ -698,6 +680,7 @@ impl ScaleBounds {
 }
 
 /// Append one axis of non-empty source boxes, never past `source`.
+#[cfg(test)]
 fn push_axis(boxes: &mut Vec<(u32, u32)>, count: usize, step: u64, source: u32, destination: u32) {
     let destination = u64::from(destination);
     for index in 0..count as u64 {
@@ -709,84 +692,109 @@ fn push_axis(boxes: &mut Vec<(u32, u32)>, count: usize, step: u64, source: u32, 
     }
 }
 
-/// Box-filter path for a scaled picture, used for every size change.
-///
-/// This is the reference filter: it averages the exact source rectangle of
-/// each destination sample, so the picture keeps its geometry at any ratio.
-/// The input is already validated by [`convert_bgra_to_i420`].
-fn convert_bgra_to_i420_box(
+unsafe extern "C" {
+    fn ARGBScale(
+        src_argb: *const u8, src_stride_argb: i32, src_width: i32, src_height: i32,
+        dst_argb: *mut u8, dst_stride_argb: i32, dst_width: i32, dst_height: i32,
+        filtering: i32,
+    ) -> i32;
+    fn I420Scale(
+        src_y: *const u8, src_stride_y: i32, src_u: *const u8, src_stride_u: i32,
+        src_v: *const u8, src_stride_v: i32, src_width: i32, src_height: i32,
+        dst_y: *mut u8, dst_stride_y: i32, dst_u: *mut u8, dst_stride_u: i32,
+        dst_v: *mut u8, dst_stride_v: i32, dst_width: i32, dst_height: i32,
+        filtering: i32,
+    ) -> i32;
+}
+
+const LIBYUV_FILTER_BILINEAR: i32 = 2;
+const LIBYUV_FILTER_BOX: i32 = 3;
+
+/// Validate a BGRA source slice and return `(width, height, stride)` as `i32`.
+fn validate_bgra_source(
     bgra: &[u8],
     width: u32,
     height: u32,
     stride: u32,
-    output: &mut I420Buffer,
-) {
-    let (out_w, out_h) = (output.width(), output.height());
-    let (stride_y, stride_u, stride_v) = output.strides();
-    let (stride_y, stride_u, stride_v) = (stride_y as usize, stride_u as usize, stride_v as usize);
-    let bounds = ScaleBounds::new(
-        (width, height),
-        (out_w, out_h),
-        (
-            output.chroma_width() as usize,
-            output.chroma_height() as usize,
-        ),
-    );
-    let (data_y, data_u, data_v) = output.data_mut();
-    let box_mean = |x0: u32, x1: u32, y0: u32, y1: u32| -> (u32, u32, u32) {
-        let mut red = 0_u32;
-        let mut green = 0_u32;
-        let mut blue = 0_u32;
-        let mut samples = 0_u32;
-        let columns = (x1 - x0) as usize;
-        for y in y0..y1 {
-            let mut at = y as usize * stride as usize + x0 as usize * 4;
-            for _ in 0..columns {
-                // BGRA: blue, green, red, alpha.
-                blue += u32::from(bgra[at]);
-                green += u32::from(bgra[at + 1]);
-                red += u32::from(bgra[at + 2]);
-                samples += 1;
-                at += 4;
-            }
-        }
-        let samples = samples.max(1);
-        (red / samples, green / samples, blue / samples)
-    };
-    // One chroma sample covers a 2×2 block of destination luma pixels, so its
-    // source box is the union of those four boxes.
-    for (chroma_row, &(y0, y1)) in bounds.chroma_rows().iter().enumerate() {
-        for (chroma_column, &(x0, x1)) in bounds.chroma_columns().iter().enumerate() {
-            let (red, green, blue) = box_mean(x0, x1, y0, y1);
-            let (_, u, v) = bgra_to_yuv(red, green, blue);
-            data_u[chroma_row * stride_u + chroma_column] = u;
-            data_v[chroma_row * stride_v + chroma_column] = v;
-        }
+) -> Option<(i32, i32, i32)> {
+    let row_bytes = width.checked_mul(4)?;
+    if width == 0 || height == 0 || stride < row_bytes {
+        return None;
     }
-    // Luma is written per destination pixel so a non-integer scale keeps the
-    // geometry; the chroma pass above used the same source boxes.
-    for (out_row, &(y0, y1)) in bounds.luma_rows().iter().enumerate() {
-        for (out_column, &(x0, x1)) in bounds.luma_columns().iter().enumerate() {
-            let (red, green, blue) = box_mean(x0, x1, y0, y1);
-            let (y, _, _) = bgra_to_yuv(red, green, blue);
-            data_y[out_row * stride_y + out_column] = y;
-        }
+    let required_src = (stride as usize).checked_mul(height as usize)?;
+    if bgra.len() < required_src {
+        return None;
     }
+    Some((
+        i32::try_from(width).ok()?,
+        i32::try_from(height).ok()?,
+        i32::try_from(stride).ok()?,
+    ))
 }
 
-/// Convert a BGRA picture into `output`.
+/// Convert a BGRA picture into `output`, reusing `scratch` when scaling.
 ///
 /// `output` must be sized to the wanted picture. The source may have any
 /// stride (including padding after every row) and odd sizes; the destination
 /// is I420 and therefore always even. Returns `false` on an unusable input.
 ///
-/// The path follows the size:
-/// - an unchanged size is converted by libyuv (`argb_to_i420`, SIMD), which
-///   reads the BGRA bytes as its `ARGB` fourcc: on little-endian Windows that
-///   word is 0xAARRGGBB, i.e. the same B,G,R,A byte order. Its fixed-point
-///   rounding may differ from the scalar reference by up to one bit;
-/// - any size change uses the scalar box filter, which averages the exact
-///   source rectangle of every destination sample.
+/// Both unchanged and scaled sizes run through libyuv SIMD (`argb_to_i420`,
+/// preceded by `ARGBScale` with box filtering into `scratch` on size change).
+pub fn convert_bgra_to_i420_with_scratch(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    stride: u32,
+    output: &mut I420Buffer,
+    scratch: &mut Vec<u8>,
+) -> bool {
+    let (out_w, out_h) = (output.width(), output.height());
+    if out_w == 0 || out_h == 0 || out_w & 1 == 1 || out_h & 1 == 1 {
+        return false;
+    }
+    let Some((src_w_i32, src_h_i32, src_stride_i32)) =
+        validate_bgra_source(bgra, width, height, stride)
+    else {
+        return false;
+    };
+    let (Ok(out_w_i32), Ok(out_h_i32)) = (i32::try_from(out_w), i32::try_from(out_h)) else {
+        return false;
+    };
+    let (src_bytes, src_bytes_stride) = if out_w == width && out_h == height {
+        (bgra, stride)
+    } else {
+        let Some(dst_stride) = out_w.checked_mul(4) else {
+            return false;
+        };
+        let Ok(dst_stride_i32) = i32::try_from(dst_stride) else {
+            return false;
+        };
+        let Some(scratch_len) = (dst_stride as usize).checked_mul(out_h as usize) else {
+            return false;
+        };
+        scratch.resize(scratch_len, 0);
+        let rc = unsafe {
+            ARGBScale(
+                bgra.as_ptr(), src_stride_i32, src_w_i32, src_h_i32,
+                scratch.as_mut_ptr(), dst_stride_i32, out_w_i32, out_h_i32,
+                LIBYUV_FILTER_BOX,
+            )
+        };
+        if rc != 0 {
+            return false;
+        }
+        (&scratch[..scratch_len], dst_stride)
+    };
+    let (stride_y, stride_u, stride_v) = output.strides();
+    let (data_y, data_u, data_v) = output.data_mut();
+    argb_to_i420(
+        src_bytes, src_bytes_stride, data_y, stride_y, data_u, stride_u, data_v, stride_v,
+        out_w_i32, out_h_i32,
+    );
+    true
+}
+
+/// Convert a BGRA picture into `output`.
 pub fn convert_bgra_to_i420(
     bgra: &[u8],
     width: u32,
@@ -794,43 +802,16 @@ pub fn convert_bgra_to_i420(
     stride: u32,
     output: &mut I420Buffer,
 ) -> bool {
-    let (out_w, out_h) = (output.width(), output.height());
-    if width == 0
-        || height == 0
-        || stride < width.saturating_mul(4)
-        || out_w == 0
-        || out_h == 0
-        || out_w & 1 == 1
-        || out_h & 1 == 1
-    {
-        return false;
-    }
-    if bgra.len() < stride as usize * height as usize {
-        return false;
-    }
-    if out_w == width && out_h == height {
-        let (stride_y, stride_u, stride_v) = output.strides();
-        let (data_y, data_u, data_v) = output.data_mut();
-        argb_to_i420(
-            bgra,
-            stride,
-            data_y,
-            stride_y,
-            data_u,
-            stride_u,
-            data_v,
-            stride_v,
-            width as i32,
-            height as i32,
-        );
-        return true;
-    }
-    convert_bgra_to_i420_box(bgra, width, height, stride, output);
-    true
+    let mut scratch = Vec::new();
+    convert_bgra_to_i420_with_scratch(bgra, width, height, stride, output, &mut scratch)
 }
 
-/// Nearest-neighbour BGRA preview built from an I420 picture.
-pub fn preview_from_i420(source: &I420Buffer, max_width: u32) -> Option<PreviewFrame> {
+/// SIMD BGRA preview built from an I420 picture, reusing `scratch` when scaling.
+pub fn preview_from_i420_with_scratch(
+    source: &I420Buffer,
+    max_width: u32,
+    scratch: &mut Option<I420Buffer>,
+) -> Option<PreviewFrame> {
     let (width, height) = (source.width(), source.height());
     if width == 0 || height == 0 {
         return None;
@@ -839,32 +820,43 @@ pub fn preview_from_i420(source: &I420Buffer, max_width: u32) -> Option<PreviewF
     if out_w == 0 || out_h == 0 {
         return None;
     }
-    let (stride_y, stride_u, stride_v) = source.strides();
-    let (data_y, data_u, data_v) = source.data();
-    let chroma_width = source.chroma_width();
-    let mut bgra = vec![0_u8; out_w as usize * out_h as usize * 4];
-    for y in 0..out_h {
-        let source_y = ((u64::from(y) * u64::from(height) / u64::from(out_h)) as usize)
-            .min(height as usize - 1);
-        for x in 0..out_w {
-            let source_x = ((u64::from(x) * u64::from(width) / u64::from(out_w)) as usize)
-                .min(width as usize - 1);
-            let luma = f32::from(data_y[source_y * stride_y as usize + source_x]);
-            let chroma_x = (source_x / 2).min(chroma_width as usize - 1);
-            let chroma_y = (source_y / 2).min(source.chroma_height() as usize - 1);
-            let u = f32::from(data_u[chroma_y * stride_u as usize + chroma_x]) - 128.0;
-            let v = f32::from(data_v[chroma_y * stride_v as usize + chroma_x]) - 128.0;
-            let c = (luma - 16.0).max(0.0) * 1.164;
-            let red = (c + 1.596 * v).clamp(0.0, 255.0) as u8;
-            let green = (c - 0.392 * u - 0.813 * v).clamp(0.0, 255.0) as u8;
-            let blue = (c + 2.017 * u).clamp(0.0, 255.0) as u8;
-            let at = (y as usize * out_w as usize + x as usize) * 4;
-            bgra[at] = blue;
-            bgra[at + 1] = green;
-            bgra[at + 2] = red;
-            bgra[at + 3] = 255;
+    let dst_stride = out_w.checked_mul(4)?;
+    let dst_len = (dst_stride as usize).checked_mul(out_h as usize)?;
+    let (out_w_i32, out_h_i32) = (i32::try_from(out_w).ok()?, i32::try_from(out_h).ok()?);
+    let plane_source = if out_w == width && out_h == height {
+        source
+    } else {
+        let (src_w_i32, src_h_i32) = (i32::try_from(width).ok()?, i32::try_from(height).ok()?);
+        if scratch
+            .as_ref()
+            .is_none_or(|buf| buf.width() != out_w || buf.height() != out_h)
+        {
+            *scratch = Some(I420Buffer::new(out_w, out_h));
         }
-    }
+        let scaled = scratch.as_mut()?;
+        let (sy, su, sv) = source.strides();
+        let (dy, du, dv) = scaled.strides();
+        let (src_y, src_u, src_v) = source.data();
+        let (dst_y, dst_u, dst_v) = scaled.data_mut();
+        let rc = unsafe {
+            I420Scale(
+                src_y.as_ptr(), sy as i32, src_u.as_ptr(), su as i32, src_v.as_ptr(), sv as i32,
+                src_w_i32, src_h_i32, dst_y.as_mut_ptr(), dy as i32, dst_u.as_mut_ptr(),
+                du as i32, dst_v.as_mut_ptr(), dv as i32, out_w_i32, out_h_i32,
+                LIBYUV_FILTER_BILINEAR,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        &*scaled
+    };
+    let mut bgra = vec![0_u8; dst_len];
+    let (sy, su, sv) = plane_source.strides();
+    let (y, u, v) = plane_source.data();
+    i420_to_argb(
+        y, sy, u, su, v, sv, &mut bgra, dst_stride, out_w_i32, out_h_i32,
+    );
     Some(PreviewFrame {
         width: out_w,
         height: out_h,
@@ -872,14 +864,16 @@ pub fn preview_from_i420(source: &I420Buffer, max_width: u32) -> Option<PreviewF
     })
 }
 
-/// Downscale one BGRA desktop frame into a bounded preview, preserving the
-/// aspect ratio and never upscaling. The output is at most `max_width` wide
-/// (clamped to [`MAX_THUMBNAIL_WIDTH`]) and at most
-/// [`MAX_THUMBNAIL_HEIGHT`] high; each destination pixel averages its source
-/// box. The input may have row padding and the result has no padding.
-///
-/// The loop is bounded by the destination size and the source size is checked
-/// first, so a malformed frame returns `None` instead of indexing out of range.
+/// SIMD BGRA preview built from an I420 picture.
+pub fn preview_from_i420(source: &I420Buffer, max_width: u32) -> Option<PreviewFrame> {
+    preview_from_i420_with_scratch(source, max_width, &mut None)
+}
+
+/// Downscale one BGRA desktop frame into a bounded preview using libyuv SIMD,
+/// preserving the aspect ratio and never upscaling. The output is at most
+/// `max_width` wide (clamped to [`MAX_THUMBNAIL_WIDTH`]) and at most
+/// [`MAX_THUMBNAIL_HEIGHT`] high. The input may have row padding and the
+/// result has no padding.
 pub fn preview_from_bgra(
     bgra: &[u8],
     width: u32,
@@ -887,48 +881,34 @@ pub fn preview_from_bgra(
     stride: u32,
     max_width: u32,
 ) -> Option<PreviewFrame> {
-    if width == 0 || height == 0 || stride < width.saturating_mul(4) {
-        return None;
-    }
-    if bgra.len() < stride as usize * height as usize {
-        return None;
-    }
+    let (src_w_i32, src_h_i32, src_stride_i32) =
+        validate_bgra_source(bgra, width, height, stride)?;
     let max_width = max_width.clamp(2, MAX_THUMBNAIL_WIDTH);
     let (out_w, out_h) = fit_even(width, height, max_width, MAX_THUMBNAIL_HEIGHT);
     if out_w == 0 || out_h == 0 {
         return None;
     }
-    let mut preview = vec![0_u8; out_w as usize * out_h as usize * 4];
-    for out_y in 0..out_h {
-        let y0 = ((u64::from(out_y) * u64::from(height)) / u64::from(out_h)) as u32;
-        let y1 = (((u64::from(out_y) + 1) * u64::from(height) / u64::from(out_h)) as u32)
-            .max(y0 + 1)
-            .min(height);
-        for out_x in 0..out_w {
-            let x0 = ((u64::from(out_x) * u64::from(width)) / u64::from(out_w)) as u32;
-            let x1 = (((u64::from(out_x) + 1) * u64::from(width) / u64::from(out_w)) as u32)
-                .max(x0 + 1)
-                .min(width);
-            let mut blue = 0_u32;
-            let mut green = 0_u32;
-            let mut red = 0_u32;
-            let mut samples = 0_u32;
-            for y in y0..y1 {
-                let row = y as usize * stride as usize;
-                for x in x0..x1 {
-                    let at = row + x as usize * 4;
-                    blue += u32::from(bgra[at]);
-                    green += u32::from(bgra[at + 1]);
-                    red += u32::from(bgra[at + 2]);
-                    samples += 1;
-                }
-            }
-            let samples = samples.max(1);
-            let at = (out_y as usize * out_w as usize + out_x as usize) * 4;
-            preview[at] = (blue / samples) as u8;
-            preview[at + 1] = (green / samples) as u8;
-            preview[at + 2] = (red / samples) as u8;
-            preview[at + 3] = 255;
+    let dst_stride = out_w.checked_mul(4)?;
+    let dst_len = (dst_stride as usize).checked_mul(out_h as usize)?;
+    let (dst_w_i32, dst_h_i32, dst_stride_i32) = (
+        i32::try_from(out_w).ok()?,
+        i32::try_from(out_h).ok()?,
+        i32::try_from(dst_stride).ok()?,
+    );
+    let mut preview = vec![0_u8; dst_len];
+    let rc = unsafe {
+        ARGBScale(
+            bgra.as_ptr(), src_stride_i32, src_w_i32, src_h_i32,
+            preview.as_mut_ptr(), dst_stride_i32, dst_w_i32, dst_h_i32,
+            LIBYUV_FILTER_BOX,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    if preview.chunks_exact(4).any(|px| px[3] != 255) {
+        for px in preview.chunks_exact_mut(4) {
+            px[3] = 255;
         }
     }
     Some(PreviewFrame {

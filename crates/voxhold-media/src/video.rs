@@ -4,8 +4,8 @@ use std::sync::{
 };
 
 use libwebrtc::{
-    native::yuv_helper::i420_to_argb,
-    video_frame::{BoxVideoFrame, I420Buffer, VideoBuffer},
+    native::yuv_helper::{i420_to_argb, nv12_to_argb},
+    video_frame::{BoxVideoFrame, I420Buffer, NV12Buffer, VideoBuffer},
     video_stream::native::NativeVideoStream,
     video_track::RtcVideoTrack,
 };
@@ -99,16 +99,23 @@ impl VideoStore {
             return -(len as isize);
         }
 
-        let converted;
-        let source = if let Some(buffer) = source.as_i420() {
-            buffer
-        } else {
-            converted = source.to_i420();
-            &converted
-        };
         if width == source.width() && height == source.height() {
-            bgra(source, output, width, height);
+            if let Some(nv12) = source.as_nv12() {
+                bgra_nv12(nv12, output, width, height);
+            } else if let Some(i420) = source.as_i420() {
+                bgra(i420, output, width, height);
+            } else {
+                let converted = source.to_i420();
+                bgra(&converted, output, width, height);
+            }
         } else {
+            let converted;
+            let source = if let Some(buffer) = source.as_i420() {
+                buffer
+            } else {
+                converted = source.to_i420();
+                &converted
+            };
             let mut scratch = self.scratch.lock().unwrap();
             if scratch
                 .as_ref()
@@ -180,6 +187,21 @@ fn bgra(source: &I420Buffer, output: &mut [u8], width: u32, height: u32) {
         su,
         v,
         sv,
+        output,
+        width * 4,
+        width as i32,
+        height as i32,
+    );
+}
+
+fn bgra_nv12(source: &NV12Buffer, output: &mut [u8], width: u32, height: u32) {
+    let (y, uv) = source.data();
+    let (sy, suv) = source.strides();
+    nv12_to_argb(
+        y,
+        sy,
+        uv,
+        suv,
         output,
         width * 4,
         width as i32,

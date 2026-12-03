@@ -16,7 +16,11 @@ use reqwest::{Method, Url};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use session::AuthShared;
-pub use session::{LoginSession, SessionUpdate};
+pub use session::{
+    classify_ws_close, is_terminal_auth_error_code, ws_reconnect_delay, LoginSession,
+    SessionUpdate, WsCloseDisposition, WsTimeouts, WS_CONNECT_TIMEOUT, WS_READY_TIMEOUT,
+};
+use session::is_account_revoked_reason;
 use std::{fmt, net::IpAddr, time::Duration};
 
 #[derive(Debug)]
@@ -29,6 +33,10 @@ pub enum Error {
     Network,
     Json(serde_json::Error),
     WebSocket(String),
+    WebSocketTerminal {
+        reason: String,
+        user_message: &'static str,
+    },
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -43,6 +51,7 @@ impl fmt::Display for Error {
             Self::Network => write!(f, "Не удалось связаться с сервером."),
             Self::Json(_) => write!(f, "Некорректный ответ сервера."),
             Self::WebSocket(_) => write!(f, "Соединение с сервером прервано."),
+            Self::WebSocketTerminal { user_message, .. } => write!(f, "{user_message}"),
         }
     }
 }
@@ -55,6 +64,20 @@ impl Error {
             _ => None,
         }
     }
+
+    pub fn terminal_ws_message(&self) -> Option<&'static str> {
+        match self {
+            Self::WebSocketTerminal { user_message, .. } => Some(*user_message),
+            _ => None,
+        }
+    }
+
+    pub fn terminal_ws_reason(&self) -> Option<&str> {
+        match self {
+            Self::WebSocketTerminal { reason, .. } => Some(reason.as_str()),
+            _ => None,
+        }
+    }
 }
 impl std::error::Error for Error {}
 impl From<serde_json::Error> for Error {
@@ -63,6 +86,17 @@ impl From<serde_json::Error> for Error {
     }
 }
 pub type Result<T> = std::result::Result<T, Error>;
+
+const INVALID_ID_PATH: &str = "invalid://id";
+const INVALID_ID_PREFIX: &str = "invalid://id/";
+
+fn require_id(id: i64) -> Result<i64> {
+    if id > 0 {
+        Ok(id)
+    } else {
+        Err(Error::InvalidResponse("Некорректный идентификатор."))
+    }
+}
 
 #[derive(Clone)]
 pub struct Client {
@@ -73,8 +107,7 @@ pub struct Client {
 impl Client {
     pub fn new(raw: &str) -> Result<Self> {
         let mut base = Url::parse(raw.trim()).map_err(|_| Error::InvalidOrigin)?;
-        if base.host_str().is_none()
-            || !base.username().is_empty()
+        if !base.username().is_empty()
             || base.password().is_some()
             || base.query().is_some()
             || base.fragment().is_some()
@@ -82,7 +115,9 @@ impl Client {
         {
             return Err(Error::InvalidOrigin);
         }
-        let host = base.host_str().unwrap();
+        let Some(host) = base.host_str() else {
+            return Err(Error::InvalidOrigin);
+        };
         let local = host.eq_ignore_ascii_case("localhost")
             || host
                 .trim_matches(['[', ']'])
@@ -126,6 +161,9 @@ impl Client {
         Error::Http(status)
     }
     fn url(&self, path: &str) -> Result<Url> {
+        if path == INVALID_ID_PATH || path.starts_with(INVALID_ID_PREFIX) {
+            return Err(Error::InvalidResponse("Некорректный идентификатор."));
+        }
         if !path.starts_with('/') || path.starts_with("//") {
             return Err(Error::InvalidOrigin);
         }
@@ -160,7 +198,18 @@ impl Client {
         }
         let mut response = r.send().await.map_err(|_| Error::Network)?;
         if !response.status().is_success() {
-            return Err(self.refused(response.status().as_u16(), &token));
+            let status = response.status().as_u16();
+            let retry_after = (status == 429)
+                .then(|| {
+                    response
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                })
+                .flatten();
+            self.auth.set_retry_after(retry_after);
+            return Err(self.refused(status, &token));
         }
         let etag = response
             .headers()
@@ -196,6 +245,7 @@ impl Client {
         self.request(Method::GET, "/api/v1/me/servers", None).await
     }
     pub async fn channels(&self, sid: i64) -> Result<Vec<Channel>> {
+        let sid = require_id(sid)?;
         self.request(
             Method::GET,
             &format!("/api/v1/servers/{sid}/channels"),
@@ -204,6 +254,7 @@ impl Client {
         .await
     }
     pub async fn members(&self, sid: i64) -> Result<Vec<Member>> {
+        let sid = require_id(sid)?;
         self.request(Method::GET, &format!("/api/v1/servers/{sid}/members"), None)
             .await
     }
@@ -213,12 +264,9 @@ impl Client {
             #[serde(default, deserialize_with = "null_default")]
             user_ids: Vec<i64>,
         }
+        let path = try_channel_path(sid, cid)?;
         let members: Members = self
-            .request(
-                Method::GET,
-                &format!("{}/members", channel_path(sid, cid)),
-                None,
-            )
+            .request(Method::GET, &format!("{path}/members"), None)
             .await?;
         Ok(members.user_ids)
     }
@@ -244,7 +292,7 @@ impl Client {
         Ok(page)
     }
     pub async fn messages_page(&self, sid: i64, cid: i64, before: i64) -> Result<MessagePage> {
-        self.page(&format!("{}/messages", channel_path(sid, cid)), before)
+        self.page(&format!("{}/messages", try_channel_path(sid, cid)?), before)
             .await
     }
     pub async fn thread_messages(
@@ -256,7 +304,7 @@ impl Client {
     ) -> Result<MessagePage> {
         let page = self
             .page(
-                &format!("{}/comments", message_path(sid, cid, root)),
+                &format!("{}/comments", try_message_path(sid, cid, root)?),
                 before,
             )
             .await?;
@@ -272,7 +320,7 @@ impl Client {
     pub async fn send_message(&self, sid: i64, cid: i64, content: &str) -> Result<Message> {
         self.request(
             Method::POST,
-            &format!("{}/messages", channel_path(sid, cid)),
+            &format!("{}/messages", try_channel_path(sid, cid)?),
             Some(json!({"content":content})),
         )
         .await
@@ -284,9 +332,10 @@ impl Client {
         id: i64,
         content: &str,
     ) -> Result<Message> {
+        let id = require_id(id)?;
         self.request(
             Method::POST,
-            &format!("{}/messages", channel_path(sid, cid)),
+            &format!("{}/messages", try_channel_path(sid, cid)?),
             Some(json!({"content":content,"reply_to_message_id":id})),
         )
         .await
@@ -300,24 +349,26 @@ impl Client {
     ) -> Result<Message> {
         self.request(
             Method::PATCH,
-            &message_path(sid, cid, id),
+            &try_message_path(sid, cid, id)?,
             Some(json!({"content":content})),
         )
         .await
     }
     pub async fn delete_message(&self, sid: i64, cid: i64, id: i64) -> Result<()> {
-        self.action(Method::DELETE, &message_path(sid, cid, id), None)
+        self.action(Method::DELETE, &try_message_path(sid, cid, id)?, None)
             .await
     }
     pub async fn mark_read(&self, sid: i64, cid: i64, id: i64) -> Result<()> {
+        let id = require_id(id)?;
         self.action(
             Method::PUT,
-            &format!("{}/read", channel_path(sid, cid)),
+            &format!("{}/read", try_channel_path(sid, cid)?),
             Some(json!({"last_read_message_id":id})),
         )
         .await
     }
     pub async fn mark_thread_read(&self, cid: i64, root: i64, id: i64) -> Result<()> {
+        let (cid, root, id) = (require_id(cid)?, require_id(root)?, require_id(id)?);
         self.action(
             Method::PUT,
             &format!("/api/v1/channels/{cid}/threads/{root}"),
@@ -383,6 +434,7 @@ impl Client {
         key: &str,
         attachments: &[String],
     ) -> Result<Message> {
+        let id = require_id(id)?;
         self.request(
             Method::POST,
             &format!("/api/v1/conversations/{id}/messages"),
@@ -391,6 +443,7 @@ impl Client {
         .await
     }
     pub async fn mark_conversation_read(&self, id: i64, message_id: i64) -> Result<()> {
+        let (id, message_id) = (require_id(id)?, require_id(message_id)?);
         self.action(
             Method::PUT,
             &format!("/api/v1/conversations/{id}/read"),
@@ -450,11 +503,19 @@ impl Client {
         Ok(v)
     }
 }
+pub fn try_channel_path(sid: i64, cid: i64) -> Result<String> {
+    let (sid, cid) = (require_id(sid)?, require_id(cid)?);
+    Ok(format!("/api/v1/servers/{sid}/channels/{cid}"))
+}
+pub fn try_message_path(sid: i64, cid: i64, id: i64) -> Result<String> {
+    let id = require_id(id)?;
+    Ok(format!("{}/messages/{id}", try_channel_path(sid, cid)?))
+}
 pub fn channel_path(sid: i64, cid: i64) -> String {
-    format!("/api/v1/servers/{sid}/channels/{cid}")
+    try_channel_path(sid, cid).unwrap_or_else(|_| INVALID_ID_PATH.to_owned())
 }
 pub fn message_path(sid: i64, cid: i64, id: i64) -> String {
-    format!("{}/messages/{id}", channel_path(sid, cid))
+    try_message_path(sid, cid, id).unwrap_or_else(|_| INVALID_ID_PATH.to_owned())
 }
 
 fn null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
@@ -689,45 +750,11 @@ pub struct WebRtcConfig {
 }
 
 pub struct VoiceSocket {
-    socket: tokio_tungstenite::WebSocketStream<
+    pub(crate) socket: tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
 }
 impl Client {
-    pub async fn open_voice_socket(&self) -> Result<VoiceSocket> {
-        Ok(self.open_voice_socket_with_token().await?.0)
-    }
-
-    /// Open the voice socket and return the exact token the `auth` event sent.
-    ///
-    /// A rotation may replace the shared token between the connect and the
-    /// read of `Client::token()`. The caller must compare a later refused
-    /// close with the credential this socket really authorized with, not with
-    /// whatever the client holds now. The returned token is a credential: it
-    /// is never logged.
-    pub async fn open_voice_socket_with_token(&self) -> Result<(VoiceSocket, String)> {
-        let mut u = self.url("/api/v1/ws")?;
-        u.set_scheme(if u.scheme() == "https" { "wss" } else { "ws" })
-            .map_err(|_| Error::InvalidOrigin)?;
-        let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
-            max_message_size: Some(1 << 20),
-            max_frame_size: Some(1 << 20),
-            ..Default::default()
-        };
-        let (socket, _) =
-            tokio_tungstenite::connect_async_with_config(u.as_str(), Some(config), false)
-                .await
-                .map_err(|e| Error::WebSocket(e.to_string()))?;
-        let token = self.auth.token();
-        let mut s = VoiceSocket { socket };
-        s.send(
-            "auth",
-            json!({"token":token.as_ref(),"multi_streams":true}),
-            None,
-        )
-        .await?;
-        Ok((s, token.to_string()))
-    }
     pub async fn subscribe<F: FnMut(RealtimeEvent)>(
         &self,
         sid: i64,
@@ -769,41 +796,50 @@ impl Client {
     }
 
     /// `subscribe_channels` with configurable heartbeat timing for tests.
-    ///
-    /// After `ready` one `ping` is sent per interval. The matching `pong` must
-    /// arrive within `timeout`; otherwise the socket is reported as a network
-    /// error so the caller can open a new one. At most one `pong` is awaited,
-    /// channel changes keep working while it is outstanding, and no `pong`
-    /// reaches `receive`. Intervals below 10 ms are clamped so a test cannot
-    /// turn the select into a busy loop; production keeps 25 s / 10 s.
     pub async fn subscribe_channels_with(
+        &self,
+        desired: tokio::sync::watch::Receiver<Option<ChannelSubscription>>,
+        receive: impl FnMut(RealtimeEvent),
+        heartbeat: HeartbeatConfig,
+    ) -> Result<()> {
+        self.subscribe_channels_with_timeouts(desired, receive, heartbeat, WsTimeouts::default())
+            .await
+    }
+
+    /// `subscribe_channels` with configurable heartbeat and handshake timeouts.
+    pub async fn subscribe_channels_with_timeouts(
         &self,
         mut desired: tokio::sync::watch::Receiver<Option<ChannelSubscription>>,
         mut receive: impl FnMut(RealtimeEvent),
         heartbeat: HeartbeatConfig,
+        timeouts: WsTimeouts,
     ) -> Result<()> {
         let minimum = Duration::from_millis(10);
         let heartbeat = HeartbeatConfig {
             interval: heartbeat.interval.max(minimum),
             timeout: heartbeat.timeout.max(minimum),
         };
-        let mut socket = self.open_voice_socket().await?;
-        let ready = tokio::time::timeout(Duration::from_secs(8), socket.read())
-            .await
-            .map_err(|_| Error::Network)??;
-        if ready.kind != "ready" {
-            return Err(Error::InvalidResponse(
-                "Сервер не подтвердил WebSocket-сессию.",
-            ));
-        }
+        let mut token_rx = self.auth.subscribe_token();
+        let (mut socket, sent_raw) = self.open_voice_socket_with_timeout(timeouts.connect).await?;
+        let mut sent_token: std::sync::Arc<str> = std::sync::Arc::from(sent_raw);
+        let ready = socket.wait_ready_within(timeouts.ready).await?;
         receive(ready);
 
         let mut subscribed: Option<ChannelSubscription> = None;
-        // The first check is sent only after a full interval, so a healthy
-        // `ready` is never immediately followed by a ping.
         let mut next_ping_at = tokio::time::Instant::now() + heartbeat.interval;
         let mut pending_pong: Option<(String, tokio::time::Instant)> = None;
         let mut ping_seq: u64 = 0;
+        let mut pending_auth_refresh: Option<String> = None;
+        let mut refresh_seq: u64 = 0;
+        // If the token rotated between `auth` and `ready`, send `auth.refresh` now.
+        let latest = self.auth.token();
+        if !latest.is_empty() && latest.as_ref() != sent_token.as_ref() {
+            let req_id = format!("native-auth-refresh-{refresh_seq}");
+            refresh_seq = refresh_seq.wrapping_add(1);
+            socket.refresh_auth(&latest, Some(&req_id)).await?;
+            pending_auth_refresh = Some(req_id);
+            sent_token = latest;
+        }
         loop {
             let next = *desired.borrow_and_update();
             if next != subscribed {
@@ -838,8 +874,42 @@ impl Client {
                         return Ok(());
                     }
                 }
+                token_changed = token_rx.changed() => {
+                    if token_changed.is_ok() {
+                        let next_token = self.auth.token();
+                        if !next_token.is_empty() && next_token.as_ref() != sent_token.as_ref() {
+                            let req_id = format!("native-auth-refresh-{refresh_seq}");
+                            refresh_seq = refresh_seq.wrapping_add(1);
+                            socket.refresh_auth(&next_token, Some(&req_id)).await?;
+                            pending_auth_refresh = Some(req_id);
+                            sent_token = next_token;
+                        }
+                    }
+                }
                 event = socket.read() => {
-                    let mut event = event?;
+                    let mut event = match event {
+                        Ok(event) => event,
+                        Err(Error::WebSocketTerminal { reason, user_message }) => {
+                            if !is_account_revoked_reason(&reason)
+                                && self.auth.token().as_ref() != sent_token.as_ref()
+                            {
+                                // A rotation already replaced the token that this socket used.
+                                return Err(Error::Network);
+                            }
+                            return Err(Error::WebSocketTerminal { reason, user_message });
+                        }
+                        Err(err) => return Err(err),
+                    };
+                    if VoiceSocket::is_auth_refreshed(&event, pending_auth_refresh.as_deref()) {
+                        pending_auth_refresh = None;
+                        continue;
+                    }
+                    if let Some(reason) = VoiceSocket::is_unauthorized_error(&event) {
+                        return Err(Error::WebSocketTerminal {
+                            reason: reason.to_owned(),
+                            user_message: session::ws_unauthorized_message(),
+                        });
+                    }
                     // A heartbeat answer belongs to the network loop. A
                     // matching id clears the one wait; a foreign one is still
                     // swallowed and does not extend the deadline. An `error`
@@ -978,50 +1048,6 @@ fn valid_id(s: &str, len: usize) -> bool {
     s.len() == len
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-impl VoiceSocket {
-    pub async fn send(&mut self, kind: &str, data: Value, id: Option<&str>) -> Result<()> {
-        let mut v = json!({"type":kind,"data":data});
-        if let Some(id) = id.filter(|s| !s.is_empty()) {
-            v["request_id"] = json!(id);
-        }
-        tokio::time::timeout(
-            Duration::from_secs(8),
-            self.socket
-                .send(tokio_tungstenite::tungstenite::Message::Text(
-                    v.to_string().into(),
-                )),
-        )
-        .await
-        .map_err(|_| Error::Network)?
-        .map_err(|e| Error::WebSocket(e.to_string()))
-    }
-    pub async fn read(&mut self) -> Result<RealtimeEvent> {
-        loop {
-            let m = self
-                .socket
-                .next()
-                .await
-                .ok_or(Error::Network)?
-                .map_err(|e| Error::WebSocket(e.to_string()))?;
-            match m {
-                tokio_tungstenite::tungstenite::Message::Text(s) => {
-                    return Ok(serde_json::from_str(&s)?)
-                }
-                tokio_tungstenite::tungstenite::Message::Binary(b) => {
-                    return Ok(serde_json::from_slice(&b)?)
-                }
-                tokio_tungstenite::tungstenite::Message::Close(_) => return Err(Error::Network),
-                _ => {}
-            }
-        }
-    }
-    pub async fn close(&mut self) -> Result<()> {
-        self.socket
-            .close(None)
-            .await
-            .map_err(|e| Error::WebSocket(e.to_string()))
-    }
 }
 
 #[cfg(test)]

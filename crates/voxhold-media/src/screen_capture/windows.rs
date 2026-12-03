@@ -386,6 +386,8 @@ pub(super) fn run(
     // the local card is gated.
     let mut throttle = PreviewThrottle::default();
     let preview_demand = demand;
+    let mut scratch = Vec::new();
+    let mut preview_scratch = None;
     capturer.start_capture(Some(selected), move |result| match result {
         Ok(frame) => {
             let (width, height) = (frame.width().max(0) as u32, frame.height().max(0) as u32);
@@ -394,10 +396,19 @@ pub(super) fn run(
                 return;
             }
             let mut buffer = I420Buffer::new(output.0, output.1);
-            if convert_bgra_to_i420(frame.data(), width, height, frame.stride(), &mut buffer) {
+            if convert_bgra_to_i420_with_scratch(
+                frame.data(),
+                width,
+                height,
+                frame.stride(),
+                &mut buffer,
+                &mut scratch,
+            ) {
                 let picture = throttle
                     .poll(Instant::now(), &preview_demand)
-                    .and_then(|max_width| preview_from_i420(&buffer, max_width));
+                    .and_then(|max_width| {
+                        preview_from_i420_with_scratch(&buffer, max_width, &mut preview_scratch)
+                    });
                 let preview = preview_demand.published_preview(picture);
                 converter_latest.publish(CapturedImage {
                     width: output.0,

@@ -837,4 +837,9 @@ impl Voxhold {
             .child(badge)
             .into_any_element()
     }
+
+    #[cfg(not(feature = "voxhold-media"))]
+    pub(super) fn voice_count(&self, _id: i64) -> usize {
+        0
+    }
 }

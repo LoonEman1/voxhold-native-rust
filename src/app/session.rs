@@ -184,10 +184,6 @@ impl Voxhold {
         self.adopt_session(login_session, window, cx);
         self.start_realtime(c, window, cx);
         self.servers = servers;
-        self.personal = Some(personal_settings::PersonalSettings::new(window, cx));
-        self.server_settings = Some(server_settings::ServerSettings::new(window, cx));
-        self.channel_settings = Some(channel_settings::ChannelSettings::new(window, cx));
-        self.channel_notifications = Some(channel_settings::ChannelNotifications::new());
         self.auth.status = "Choose a server".into();
         // Go selects the first server after login; an empty list leaves
         // the workspace on its empty state. This also gives narrow
@@ -246,10 +242,23 @@ impl Voxhold {
         cx.notify();
     }
 
-    /// A confirmed loss of the session (expired token or `401` on refresh).
-    /// The token is invalid, so only local state is cleared. The remembered
-    /// record cannot be used any more and is deleted even when offline.
+    /// A confirmed loss of the session (expired token, `401` on refresh, or
+    /// terminal WebSocket `1008` close). The token is invalid, so only local
+    /// state is cleared. The remembered record cannot be used any more and is
+    /// deleted even when offline.
     fn expire_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.expire_session_with_reason("Сессия истекла. Войдите снова.".into(), window, cx);
+    }
+
+    pub(super) fn expire_session_with_reason(
+        &mut self,
+        reason: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(client) = self.client.as_ref() {
+            client.set_refresh_in_flight(false);
+        }
         let stored = self.session.as_ref().map(|session| {
             (
                 session.origin().to_owned(),
@@ -263,7 +272,7 @@ impl Voxhold {
         if let Some(session) = self.session.as_mut() {
             session.invalidate();
         }
-        self.end_session(window, cx, "Сессия истекла. Войдите снова.".into());
+        self.end_session(window, cx, reason);
         self.forget_stored(stored, window, cx);
     }
 
@@ -629,6 +638,9 @@ impl Voxhold {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(client) = self.client.as_ref() {
+            client.set_refresh_in_flight(true);
+        }
         // The backend revokes the old token and closes the voice socket while
         // the refresh is in flight. Tell the existing handle now, so its close
         // waits for the answer instead of re-authorizing with the old token.
@@ -667,6 +679,9 @@ impl Voxhold {
             return;
         }
         self.session_gate.finish(generation);
+        if let Some(client) = self.client.as_ref() {
+            client.set_refresh_in_flight(false);
+        }
         enum Step {
             Rotated,
             /// The credential is gone for good: 401, a rejected request or a
@@ -752,9 +767,8 @@ impl Voxhold {
     }
 
     /// The rotation was accepted: every clone of the main client already shares
-    /// the new credential; the account socket is recreated and the open
-    /// channel subscription and the active voice call are restored through
-    /// their normal paths.
+    /// the new credential, and `set_token` notifies any active account socket
+    /// to send `auth.refresh` in-place without tearing down a healthy link.
     pub(super) fn apply_rotated_token(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(token) = self
             .session
@@ -766,10 +780,11 @@ impl Voxhold {
         if let Some(client) = self.client.as_mut() {
             client.set_token(token);
         }
-        self.stop_realtime();
-        if let Some(client) = self.client.clone() {
-            self.start_realtime(client, window, cx);
-            self.refresh_chat_subscription();
+        if self.event_task.is_none() {
+            if let Some(client) = self.client.clone() {
+                self.start_realtime(client, window, cx);
+                self.refresh_chat_subscription();
+            }
         }
         #[cfg(feature = "voxhold-media")]
         if let Some(panel) = self.voice.clone() {

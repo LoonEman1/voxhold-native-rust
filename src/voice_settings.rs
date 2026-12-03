@@ -331,7 +331,7 @@ fn write_atomic(path: &Path, text: &str) -> bool {
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&temporary, path)
+        crate::file_io::replace_file(&temporary, path)
     })();
     if written.is_err() {
         let _ = std::fs::remove_file(&temporary);

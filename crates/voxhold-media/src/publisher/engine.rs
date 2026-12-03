@@ -20,7 +20,6 @@
 //! ICE and the answer prove connectivity alone.
 
 use std::{
-    collections::VecDeque,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -31,9 +30,8 @@ use std::{
 use libwebrtc::{
     MediaType,
     audio_source::{AudioSourceOptions, native::NativeAudioSource},
-    ice_candidate::IceCandidate,
     media_stream_track::MediaStreamTrack,
-    peer_connection::{PeerConnection, PeerConnectionState},
+    peer_connection::PeerConnectionState,
     peer_connection_factory::{
         IceServer as RtcIceServer, IceTransportsType, PeerConnectionFactory, RtcConfiguration,
         native::PeerConnectionFactoryExt,
@@ -63,8 +61,6 @@ use crate::{
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 /// A disconnection that does not recover is treated as a dead SFU session.
 const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(8);
-/// Bounded pending ICE while no remote description exists (server contract).
-const ICE_CAPACITY: usize = 64;
 /// The server may hold up to 64 pending candidates; a burst plus an offer must
 /// fit without turning into a fatal command-channel overflow.
 const ENGINE_COMMAND_CAPACITY: usize = 64;
@@ -236,6 +232,8 @@ impl AppliedLimits {
 mod audio;
 use audio::{AudioCounters, AudioMeter, audio_loop};
 
+/// ICE ufrag tracking, pending candidate buffering, and restart recovery grace.
+mod ice;
 /// Codec negotiation of one publication: the requested SDR payload, the
 /// offered mid and the RTX pair.
 mod negotiation;
@@ -795,7 +793,7 @@ async fn run(
             return;
         }
         ice_events.push(EngineEvent::Ice(Candidate {
-            username_fragment: ufrag(&candidate).map(str::to_owned),
+            username_fragment: ice::candidate_ufrag(&candidate).map(str::to_owned),
             candidate,
             sdp_mid: Some(ice.sdp_mid()).filter(|mid| !mid.is_empty()),
             sdp_mline_index: u16::try_from(ice.sdp_mline_index()).ok(),
@@ -949,8 +947,7 @@ async fn run(
     let mut applied = Limits::default();
     let _ = ready.send(Ok(()));
 
-    let mut remote_set = false;
-    let mut pending: VecDeque<Candidate> = VecDeque::new();
+    let mut ice = ice::IceState::default();
     let mut disconnected_since: Option<Instant> = None;
     let mut last_stats = Instant::now();
     let mut audio_meter = AudioMeter::default();
@@ -966,8 +963,9 @@ async fn run(
             command = commands.recv() => command,
             _ = tokio::time::sleep(Duration::from_millis(250)) => {
                 if peer.connection_state() == PeerConnectionState::Disconnected {
-                    let since = disconnected_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() >= DISCONNECT_TIMEOUT {
+                    let now = Instant::now();
+                    let since = disconnected_since.get_or_insert(now);
+                    if ice.disconnect_timed_out(*since, DISCONNECT_TIMEOUT, now) {
                         events.push(EngineEvent::Error(
                             "Соединение трансляции потеряно.".into(),
                         ));
@@ -975,6 +973,7 @@ async fn run(
                     }
                 } else {
                     disconnected_since = None;
+                    ice.clear_restart_grace();
                 }
                 // Transmission is confirmed only by encoded frames and their
                 // reported codec. The check runs after the statistics poll of
@@ -1072,10 +1071,10 @@ async fn run(
                             confirm_deadline = Some(Instant::now() + confirm_timeout);
                         }
                         selected = Some(next);
-                        remote_set = true;
+                        let ready_ice = ice.accept_remote_sdp(&sdp, Instant::now());
                         events.push(EngineEvent::Answer(answer));
-                        while let Some(candidate) = pending.pop_front() {
-                            add_ice(&peer, candidate).await;
+                        for candidate in ready_ice {
+                            ice::add_ice(&peer, candidate).await;
                         }
                     }
                     Err(message) => {
@@ -1133,11 +1132,7 @@ async fn run(
                 });
             }
             Some(Command::Ice(candidate)) => {
-                if remote_set {
-                    add_ice(&peer, candidate).await;
-                } else if pending.len() < ICE_CAPACITY {
-                    pending.push_back(candidate);
-                }
+                ice.handle_candidate(&peer, candidate).await;
             }
             Some(Command::Stop) | None => break,
         }
@@ -1151,24 +1146,6 @@ async fn run(
     peer.on_connection_state_change(None);
     peer.on_ice_candidate(None);
     peer.close();
-}
-
-async fn add_ice(peer: &PeerConnection, candidate: Candidate) {
-    let mid = candidate.sdp_mid.as_deref().unwrap_or_default();
-    let index = candidate.sdp_mline_index.map(i32::from).unwrap_or(-1);
-    if let Ok(parsed) = IceCandidate::parse(mid, index, &candidate.candidate) {
-        let _ = peer.add_ice_candidate(parsed).await;
-    }
-}
-
-fn ufrag(candidate: &str) -> Option<&str> {
-    let mut tokens = candidate.split_ascii_whitespace().skip(8);
-    while let (Some(key), Some(value)) = (tokens.next(), tokens.next()) {
-        if key == "ufrag" {
-            return Some(value);
-        }
-    }
-    None
 }
 
 #[cfg(test)]

@@ -1073,3 +1073,16 @@ impl Render for Voxhold {
         root.into_any_element()
     }
 }
+
+#[cfg(not(feature = "voxhold-media"))]
+impl Voxhold {
+    pub(super) fn voice_room_visible(&self) -> bool {
+        false
+    }
+
+    pub(super) fn voice_chat_available(&self, _channel: i64) -> bool {
+        false
+    }
+
+    pub(super) fn toggle_voice_chat(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+}

@@ -63,6 +63,7 @@ impl Voxhold {
                 cx.notify();
             }
             Action::SetInputMode(index) => {
+                #[cfg(feature = "voxhold-media")]
                 let push_to_talk = index == 1;
                 self.voice_settings.prefs.set_input_mode(index);
                 self.persist_voice(cx);

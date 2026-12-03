@@ -125,6 +125,50 @@ fn the_retirer_fallback_releases_sources_when_the_thread_is_unavailable() {
         .expect("fallback must release the source when dropped");
 }
 
+#[test]
+fn a_panicking_stop_does_not_kill_the_retire_thread() {
+    let (tx, rx) = mpsc::channel();
+    let mut retirer = Retirer::new();
+    retirer.retire(Box::new(PanicStopSource));
+    retirer.retire(Box::new(SignalStopSource { signal: tx }));
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("a later source must still be stopped");
+}
+
+struct PanicStopSource;
+
+impl CaptureSource for PanicStopSource {
+    fn poll(&mut self, _now_frame: u64) -> Option<TimedBlock> {
+        None
+    }
+
+    fn failure(&self) -> Option<String> {
+        None
+    }
+
+    fn stop(&mut self) {
+        panic!("intentional retire panic");
+    }
+}
+
+struct SignalStopSource {
+    signal: mpsc::Sender<()>,
+}
+
+impl CaptureSource for SignalStopSource {
+    fn poll(&mut self, _now_frame: u64) -> Option<TimedBlock> {
+        None
+    }
+
+    fn failure(&self) -> Option<String> {
+        None
+    }
+
+    fn stop(&mut self) {
+        let _ = self.signal.send(());
+    }
+}
+
 struct DropProbeSource {
     signal: Option<mpsc::Sender<()>>,
 }

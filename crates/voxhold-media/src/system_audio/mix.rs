@@ -167,7 +167,9 @@ pub enum RootState {
 pub struct RootStatus {
     pub root: u32,
     pub state: RootState,
-    /// How many times this root has been opened, including re-adds.
+    /// How many successful captures have been inserted for this root,
+    /// including re-adds. Failed opens and stale/rejected prepared captures do
+    /// not increment it.
     pub opens: u64,
     pub dropped: u64,
     pub late: u64,
@@ -563,20 +565,22 @@ impl MultiSourceProducer {
 
     /// Record an open failure produced by a worker-side [`RootOpener::open`].
     /// A failure whose request epoch was invalidated by a removal is ignored,
-    /// so a late worker error cannot re-arm terminal failure. Otherwise the root
-    /// stays owned so `failure()` can become terminal if it was the only root.
+    /// so a late worker error cannot re-arm terminal failure. A failure for an
+    /// already Ready root is ignored as stale duplicate work, not queued as a
+    /// user-visible error. Otherwise the root stays owned so `failure()` can
+    /// become terminal if it was the only root. `opens` counts successful
+    /// inserts only; a failed open does not increment it.
     pub fn record_open_error(&mut self, failure: RootOpenFailure) {
         let error = failure.error;
         if failure.epoch != current_epoch(&self.epochs, error.root) {
             return;
         }
         if self.tracks.contains_key(&error.root) {
-            self.push_error(error);
             return;
         }
         let (opens, base_dropped, base_late) = match self.statuses.get(&error.root) {
-            Some(status) => (status.opens.saturating_add(1), status.dropped, status.late),
-            None => (1, 0, 0),
+            Some(status) => (status.opens, status.dropped, status.late),
+            None => (0, 0, 0),
         };
         self.owned.insert(error.root);
         self.statuses.insert(

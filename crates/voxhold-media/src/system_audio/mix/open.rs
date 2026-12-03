@@ -85,7 +85,12 @@ impl RequestEpochs {
     }
 
     pub(super) fn clear_all(&mut self) {
-        self.global = self.global.saturating_add(1);
+        // `current(root)` is `max(global, roots[root])`. A per-root epoch can be
+        // above `global`, so `global + 1` alone would leave some in-flight
+        // requests valid. Move `global` above every per-root value.
+        let highest = self.roots.values().copied().max().unwrap_or(0);
+        self.global = self.global.max(highest).saturating_add(1);
+        self.roots.clear();
     }
 }
 

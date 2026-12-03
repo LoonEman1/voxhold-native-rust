@@ -109,6 +109,7 @@ fn record_open_error_marks_a_fresh_failure_once() {
         status.failure_kind,
         Some(MixErrorKind::SourceOpen(OpenFailure::Capture))
     );
+    assert_eq!(status.opens, 0, "a failed open is not an inserted capture");
     assert_eq!(producer.take_error().map(|error| error.root), Some(3));
     assert!(producer.failure().is_none(), "root 1 is still healthy");
 }
@@ -140,6 +141,150 @@ fn a_read_failure_after_audio_fades_from_the_first_frame() {
     );
     assert_eq!(fade[RAMP_FRAMES * 2], 0);
     assert!(producer.failure().is_some());
+}
+
+#[test]
+fn clear_all_invalidates_a_per_root_epoch_above_global() {
+    let config = SharedConfig::default();
+    let opened = Log::default();
+    let stopped = Log::default();
+    {
+        let mut config = config.lock().expect("config");
+        config
+            .scripts
+            .insert(1, constant_packets(0, 6, 1_000, 1_000));
+        config.scripts.insert(2, constant_packets(0, 6, 0, 500));
+    }
+    let mut producer = start(&[1, 2], &config, &opened, &stopped).expect("start");
+    assert!(producer.remove_root(1));
+    {
+        let mut config = config.lock().expect("config");
+        config
+            .scripts
+            .insert(1, constant_packets(0, 6, 1_000, 1_000));
+    }
+    let prepared = producer.opener().open(1, None).expect("open root 1");
+
+    assert!(producer.remove_root(2));
+    producer
+        .insert_root(prepared)
+        .expect("stale insert is ignored");
+    assert_eq!(producer.roots().count(), 0);
+    assert!(producer.failure().is_none());
+}
+
+#[test]
+fn clear_all_invalidates_a_late_per_root_error_above_global() {
+    let config = SharedConfig::default();
+    let opened = Log::default();
+    let stopped = Log::default();
+    {
+        let mut config = config.lock().expect("config");
+        config
+            .scripts
+            .insert(1, constant_packets(0, 6, 1_000, 1_000));
+        config.scripts.insert(2, constant_packets(0, 6, 0, 500));
+    }
+    let mut producer = start(&[1, 2], &config, &opened, &stopped).expect("start");
+    assert!(producer.remove_root(1));
+    {
+        let mut config = config.lock().expect("config");
+        config.failures.insert(1, "поздний отказ".into());
+    }
+    let failure = producer
+        .opener()
+        .open(1, None)
+        .expect_err("configured root 1 open fails");
+
+    assert!(producer.remove_root(2));
+    producer.record_open_error(failure);
+    assert!(producer.failure().is_none());
+    assert!(
+        producer.status(1).is_some(),
+        "the removal status is preserved"
+    );
+    assert!(producer.take_error().is_none());
+}
+
+#[test]
+fn removing_root_1_while_root_2_plays_ignores_a_stale_prepared_root_1() {
+    let config = SharedConfig::default();
+    let opened = Log::default();
+    let stopped = Log::default();
+    {
+        let mut config = config.lock().expect("config");
+        config
+            .scripts
+            .insert(1, constant_packets(0, 6, 1_000, 1_000));
+        config.scripts.insert(2, constant_packets(0, 6, 0, 500));
+    }
+    let mut producer = start(&[1, 2], &config, &opened, &stopped).expect("start");
+    {
+        let mut config = config.lock().expect("config");
+        config
+            .scripts
+            .insert(1, constant_packets(0, 6, 1_000, 1_000));
+    }
+    let prepared = producer
+        .opener()
+        .open(1, None)
+        .expect("open duplicate root 1");
+    assert!(producer.remove_root(1));
+    producer
+        .insert_root(prepared)
+        .expect("stale insert is ignored");
+
+    assert_eq!(producer.roots().collect::<Vec<_>>(), vec![2]);
+    let block = producer.next_block().expect("root 2 still plays");
+    assert_eq!(block[(RAMP_FRAMES + 1) * 2], 0);
+    assert_eq!(block[(RAMP_FRAMES + 1) * 2 + 1], 500);
+}
+
+#[test]
+fn inserting_two_prepared_copies_of_one_root_keeps_one_track() {
+    let config = SharedConfig::default();
+    let opened = Log::default();
+    let stopped = Log::default();
+    let (stop_tx, stop_rx) = mpsc::channel();
+    {
+        let mut config = config.lock().expect("config");
+        config.stop_events = Some(stop_tx);
+    }
+    let mut producer = start(&[], &config, &opened, &stopped).expect("empty start");
+    let opener = producer.opener();
+    let first = opener.open(1, None).expect("first open");
+    let second = opener.open(1, None).expect("second open");
+    producer.insert_root(first).expect("insert first");
+    producer.insert_root(second).expect("second is ignored");
+    assert_eq!(producer.roots().collect::<Vec<_>>(), vec![1]);
+    assert_eq!(producer.status(1).expect("root 1").opens, 1);
+    wait_for_stop(&stop_rx, 1);
+}
+
+#[test]
+fn record_open_error_for_an_active_root_is_ignored() {
+    let config = SharedConfig::default();
+    let opened = Log::default();
+    let stopped = Log::default();
+    {
+        let mut config = config.lock().expect("config");
+        config
+            .scripts
+            .insert(1, constant_packets(0, 6, 1_000, 1_000));
+    }
+    let mut producer = start(&[1], &config, &opened, &stopped).expect("start");
+    {
+        let mut config = config.lock().expect("config");
+        config.failures.insert(1, "дубль".into());
+    }
+    let failure = producer
+        .opener()
+        .open(1, None)
+        .expect_err("duplicate open fails");
+    producer.record_open_error(failure);
+    assert!(producer.failure().is_none());
+    assert!(producer.take_error().is_none());
+    assert_eq!(producer.status(1).expect("root 1").state, RootState::Ready);
 }
 
 #[test]

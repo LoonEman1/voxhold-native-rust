@@ -196,9 +196,10 @@ struct Metrics {
     limited_blocks: AtomicU64,
     limiter_releases: AtomicU64,
     blocks: AtomicU64,
-    /// Whole blocks the sink accepted. Stability requires real writes, not just
-    /// a successful `waveOutOpen`.
-    blocks_written: AtomicU64,
+    /// Blocks accepted by the sink that is installed *now*. The worker resets
+    /// it when a `Msg::Sink` replaces the device, so both the reported value and
+    /// the stability proof belong to that device only.
+    sink_blocks: AtomicU64,
     running: AtomicBool,
 }
 
@@ -235,7 +236,7 @@ impl Metrics {
             limited_blocks: self.limited_blocks.load(Ordering::Relaxed),
             limiter_releases: self.limiter_releases.load(Ordering::Relaxed),
             blocks: self.blocks.load(Ordering::Relaxed),
-            blocks_written: self.blocks_written.load(Ordering::Relaxed),
+            blocks_written: self.sink_blocks.load(Ordering::Relaxed),
             receivers: 0,
             attachments: 0,
             reconnects: 0,
@@ -421,16 +422,15 @@ pub(crate) struct Playout {
     /// possibly full channel.
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
-    /// Proof window of the current sink: `since` and the cumulative written
-    /// counter at that moment. Replacing the sink restarts the window, so a
-    /// new (possibly dead) device cannot inherit the old proof.
+    /// Proof window of the current sink. The worker resets the per-sink block
+    /// counter when it installs a new device, so replacing the sink restarts the
+    /// window and a new (possibly dead) device cannot inherit the old proof.
     stability: Arc<Mutex<Stability>>,
 }
 
 #[derive(Clone, Copy, Debug)]
 struct Stability {
     since: Instant,
-    blocks: u64,
 }
 
 /// A cheap handle a source task uses to push decoded frames.
@@ -566,7 +566,6 @@ impl Playout {
             thread: Some(thread),
             stability: Arc::new(Mutex::new(Stability {
                 since: Instant::now(),
-                blocks: 0,
             })),
         })
     }
@@ -585,12 +584,12 @@ impl Playout {
         self.sender
             .try_send(Msg::Sink(sink))
             .map_err(|_| "Микшер воспроизведения недоступен.".to_owned())?;
-        // The new device has to prove itself from scratch; the old sink's age
-        // and written blocks must not carry over.
+        // The new device has to prove itself from scratch. Its per-sink block
+        // counter is reset by the worker when the swap is installed, so the old
+        // sink's writes can never count toward the new proof.
         if let Ok(mut stability) = self.stability.lock() {
             *stability = Stability {
                 since: Instant::now(),
-                blocks: self.metrics.blocks_written.load(Ordering::Relaxed),
             };
         }
         Ok(())
@@ -625,23 +624,19 @@ impl Playout {
     }
 
     /// A sink proves stability by living `STABLE_AFTER` and accepting
-    /// `STABLE_BLOCKS` whole blocks since the current sink was installed.
+    /// `STABLE_BLOCKS` whole blocks since the current sink was installed. The
+    /// per-sink counter makes both halves of the proof exact.
     pub(crate) fn stable(&self, now: Instant) -> bool {
         let Ok(stability) = self.stability.lock() else {
             return false;
         };
         now.duration_since(stability.since) >= STABLE_AFTER
-            && self
-                .metrics
-                .blocks_written
-                .load(Ordering::Relaxed)
-                .saturating_sub(stability.blocks)
-                >= STABLE_BLOCKS
+            && self.metrics.sink_blocks.load(Ordering::Relaxed) >= STABLE_BLOCKS
     }
 
     #[cfg(test)]
     pub(crate) fn written_blocks(&self) -> u64 {
-        self.metrics.blocks_written.load(Ordering::Relaxed)
+        self.metrics.sink_blocks.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -702,6 +697,9 @@ fn run(
                 Ok(Msg::Sink(next)) => {
                     let mut old = std::mem::replace(&mut sink, next);
                     old.close();
+                    // The reported proof belongs to the sink that is installed
+                    // now; the previous device's blocks must not carry over.
+                    metrics.sink_blocks.store(0, Ordering::Relaxed);
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     stopped = true;
@@ -751,7 +749,7 @@ fn run(
             if !sink.write(&block) {
                 break;
             }
-            metrics.blocks_written.fetch_add(1, Ordering::Relaxed);
+            metrics.sink_blocks.fetch_add(1, Ordering::Relaxed);
             filled += 1;
             // Without attached sources, keep the device alive with silence but
             // do not spin through the buffers faster than real time.

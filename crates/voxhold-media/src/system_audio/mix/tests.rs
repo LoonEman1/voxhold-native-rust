@@ -11,6 +11,7 @@ use std::{
 use super::*;
 use crate::system_audio::{
     BLOCK_FRAMES, BLOCK_SAMPLES, SAMPLE_RATE,
+    plan::AudioSessionSnapshot,
     timeline::{BlockClock, TimedBlock},
 };
 
@@ -105,6 +106,7 @@ impl CaptureSourceFactory for FakeFactory {
         &mut self,
         root: u32,
         _clock: BlockClock,
+        _session: Option<&AudioSessionSnapshot>,
     ) -> Result<Box<dyn CaptureSource>, SourceOpenError> {
         self.opened.lock().expect("open log").push(root);
         let mut config = self.config.lock().expect("fake config");
@@ -595,7 +597,9 @@ fn roots_can_be_added_and_removed_during_playback() {
     assert!(producer.remove_root(2));
     wait_for_stop(&stop_rx, 2);
     assert_eq!(producer.roots().count(), 0);
-    for _ in 0..3 {
+    let fade = producer.next_block().expect("fade after last removal");
+    assert!(fade[0] != 0 || fade[1] != 0, "the last source fades out");
+    for _ in 0..2 {
         let silence = producer.next_block().expect("the producer stays alive");
         assert!(silence.iter().all(|sample| *sample == 0));
     }
@@ -656,7 +660,9 @@ fn all_sources_gone_outputs_silence_and_keeps_the_producer_alive() {
     producer.next_block().expect("tick 0");
     assert!(producer.remove_root(1));
 
-    for _ in 0..5 {
+    let fade = producer.next_block().expect("fade block");
+    assert!(fade[0] > 0, "removal fades instead of clicking");
+    for _ in 0..4 {
         let block = producer.next_block().expect("still alive");
         assert_eq!(block.len(), BLOCK_SAMPLES);
         assert!(block.iter().all(|sample| *sample == 0));
@@ -735,7 +741,9 @@ fn removing_the_last_healthy_root_clears_terminal_state() {
         producer.failure().is_none(),
         "an intentionally empty mix is not a terminal failure"
     );
-    for _ in 0..3 {
+    let fade = producer.next_block().expect("fade block");
+    assert!(fade[0] != 0, "the removed source fades out");
+    for _ in 0..2 {
         let block = producer.next_block().expect("still alive");
         assert!(block.iter().all(|sample| *sample == 0));
     }
@@ -914,31 +922,6 @@ fn a_source_read_failure_drops_only_that_root_and_is_reported() {
     wait_for_stop(&stop_rx, 2);
 }
 
-#[test]
-fn removing_a_root_stops_the_source_off_the_audio_thread() {
-    let config = SharedConfig::default();
-    let opened = Log::default();
-    let stopped = Log::default();
-    let (stop_tx, stop_rx) = mpsc::channel();
-    {
-        let mut config = config.lock().expect("config");
-        config.stop_events = Some(stop_tx);
-        config
-            .scripts
-            .insert(1, constant_packets(0, 6, 1_000, 1_000));
-    }
-    let mut producer = start(&[1], &config, &opened, &stopped).expect("start");
-    producer.next_block().expect("tick 0");
-    let caller = thread::current().id();
-    assert!(producer.remove_root(1));
-    let stopped_on = wait_for_stop(&stop_rx, 1);
-    assert_ne!(
-        stopped_on, caller,
-        "stop/join must run on the retire thread, not in the engine tick"
-    );
-    // The tick still has to be non-blocking after the source was retired.
-    producer.next_block().expect("next tick");
-}
-
 mod factory;
+mod lifecycle;
 mod markers;

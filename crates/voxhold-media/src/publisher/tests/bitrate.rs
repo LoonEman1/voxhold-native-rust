@@ -162,6 +162,59 @@ fn a_bitrate_only_change_is_applied_to_the_live_sender_without_a_restart() {
 }
 
 #[test]
+fn a_legacy_confirmed_device_scope_does_not_turn_a_bitrate_edit_into_a_restart() {
+    use crate::system_audio::AudioScope;
+
+    let now = Instant::now();
+    let mut publisher = publisher();
+    // The live fixture keeps the confirmed `Device` value an older build wrote.
+    live(&mut publisher, now);
+    let legacy = publisher.request().cloned().expect("live request");
+    assert_eq!(legacy.audio_scope, AudioScope::Device);
+
+    // The dialog now sends the monitor scope the source really captures. A
+    // bitrate-only edit must still be applied in place, not restarted.
+    let next = PublishRequest {
+        quality: Quality {
+            bitrate_kbps: 7200,
+            ..Quality::default()
+        },
+        audio_scope: AudioScope::EverythingExceptSelf,
+        ..request()
+    };
+    assert_eq!(
+        legacy.change_to(&next),
+        QualityChange::LiveBitrate,
+        "a legacy Device snapshot is not a scope change"
+    );
+    let outcomes = publisher.apply_quality(11, next.clone(), now);
+    assert!(
+        matches!(outcomes.first(), Some(Outcome::SetBitrate { op: 11, .. })),
+        "the live sender receives the bitrate: {outcomes:?}"
+    );
+    assert_eq!(publisher.phase(), Phase::Live);
+    assert_eq!(publisher.request(), Some(&legacy));
+
+    // A raw legacy value on both sides is normalized the same way.
+    assert_eq!(legacy.change_to(&legacy), QualityChange::Unchanged);
+
+    // Quality and audio changes still need a new capture.
+    let higher_fps = PublishRequest {
+        quality: Quality {
+            fps: 60,
+            ..next.quality
+        },
+        ..next.clone()
+    };
+    assert_eq!(legacy.change_to(&higher_fps), QualityChange::Restart);
+    let with_audio = PublishRequest {
+        audio: true,
+        ..next.clone()
+    };
+    assert_eq!(legacy.change_to(&with_audio), QualityChange::Restart);
+}
+
+#[test]
 fn a_full_command_queue_keeps_the_live_attempt_and_its_previous_limit() {
     let now = Instant::now();
     let mut publisher = publisher();

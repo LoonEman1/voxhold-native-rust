@@ -333,13 +333,15 @@ impl PublisherEngine {
         // The loopback is opened before the engine reports itself ready, so
         // `stream.start` can carry the real `has_audio`. A missing endpoint is
         // an explicit capability error, never a silent video-only stream. The
-        // user's scope is resolved here, on the preparation thread: a window
+        // effective scope is resolved here, on the preparation thread: a window
         // becomes its process id and the whole-screen choice becomes an
-        // exclude-self process loopback. No failure falls back to the device.
+        // exclude-self process loopback. A legacy stored `Device` value is
+        // normalized by the same source-kind rule `change_to` uses. No failure
+        // falls back to the device.
         let mut audio_scope = None;
         let audio: Option<Box<dyn AudioProducer>> = if request.audio {
             let scope = request
-                .audio_scope
+                .effective_audio_scope()
                 .resolve(&request.source)
                 .map_err(|error| format!("Системный звук недоступен: {error}"))?;
             match SystemAudio::start(scope) {

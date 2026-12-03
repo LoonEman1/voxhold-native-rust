@@ -110,9 +110,7 @@ fn cancelled(op: u64, base: &Sharing) -> Sharing {
 }
 
 #[gpui::test]
-async fn a_refused_whole_device_attempt_does_not_replace_the_confirmed_scope(
-    cx: &mut TestAppContext,
-) {
+async fn a_refused_restart_does_not_replace_the_confirmed_scope(cx: &mut TestAppContext) {
     let (mut visual, _view, voice) = super::voice_tests::fixture(cx);
     draw(&mut visual);
     let live_source = window(11, "Документ");
@@ -138,9 +136,8 @@ async fn a_refused_whole_device_attempt_does_not_replace_the_confirmed_scope(
                 "opening the dialog must not widen the confirmed scope"
             );
 
-            // The user explicitly widens the scope; the preflight refuses it.
-            panel.test_select_audio_scope(AudioScope::Device, cx);
-            assert_eq!(panel.test_audio_scope(), AudioScope::Device);
+            // A frame-rate change needs a restart; the preflight refuses it.
+            panel.test_apply_preset(Preset::Games, cx);
             panel.test_start_screen_share(window, cx);
             let op = panel
                 .test_pending_quality_op()
@@ -177,8 +174,8 @@ async fn a_refused_whole_device_attempt_does_not_replace_the_confirmed_scope(
                 panel.test_restart_warning()
             );
 
-            // A frame-rate change needs a restart for the frame rate only; it
-            // must carry the confirmed narrow scope, never the refused one.
+            // A different frame-rate preset needs a restart; it must carry the
+            // confirmed narrow scope, never a widened one.
             panel.test_apply_preset(Preset::Games, cx);
             assert!(
                 panel
@@ -226,7 +223,7 @@ async fn a_cancelled_attempt_keeps_the_confirmed_scope(cx: &mut TestAppContext) 
                 ),
             );
             open_dialog(panel, base.clone(), window, cx);
-            panel.test_select_audio_scope(AudioScope::Device, cx);
+            panel.test_apply_preset(Preset::Games, cx);
             panel.test_start_screen_share(window, cx);
             let op = panel
                 .test_pending_quality_op()
@@ -258,62 +255,39 @@ async fn a_cancelled_attempt_keeps_the_confirmed_scope(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
-async fn a_confirmed_whole_device_change_is_shown_on_the_next_open(cx: &mut TestAppContext) {
+async fn an_old_whole_device_snapshot_is_narrowed_on_open(cx: &mut TestAppContext) {
     let (mut visual, _view, voice) = super::voice_tests::fixture(cx);
     draw(&mut visual);
     let live_source = window(11, "Документ");
     let quality = Quality::default();
     visual.update(|window, app| {
         voice.update(app, |panel, cx| {
+            // A publication accepted by an older build still names Device in
+            // its confirmed snapshot. Opening it must recalculate the scope
+            // from the window kind instead of restoring the wide choice.
             let base = live(
                 &live_source,
                 quality,
                 true,
-                confirmed(
-                    1,
-                    &live_source,
-                    quality,
-                    true,
-                    AudioScope::WindowApplication,
-                ),
+                confirmed(1, &live_source, quality, true, AudioScope::Device),
             );
             open_dialog(panel, base.clone(), window, cx);
+            assert_eq!(
+                panel.test_audio_scope(),
+                AudioScope::WindowApplication,
+                "a legacy whole-device snapshot is narrowed to the window tree"
+            );
 
-            // The user widens the scope and the restart is really committed.
-            panel.test_select_audio_scope(AudioScope::Device, cx);
+            panel.test_apply_preset(Preset::Games, cx);
             panel.test_start_screen_share(window, cx);
             let op = panel
                 .test_pending_quality_op()
                 .expect("the restart carries an operation id");
             assert_eq!(panel.test_take_screen_commands(), vec![("restart", op)]);
-            let committed = Sharing {
-                phase: Phase::Stopping,
-                live: false,
-                restarting: true,
-                quality_status: Some(QualityStatus::new(op, QualityOutcome::Committed)),
-                ..base.clone()
-            };
-            assert!(panel.test_apply_screen_sharing(window, committed));
-            assert!(!panel.screen_share_open(), "the committed dialog closes");
-
-            // The new attempt turns Live with the accepted whole-device scope.
-            let accepted = live(
-                &live_source,
-                quality,
-                true,
-                confirmed(2, &live_source, quality, true, AudioScope::Device),
-            );
-            assert!(panel.test_apply_screen_sharing(window, accepted));
-            panel.test_open_live_screen_settings(window, cx);
-            assert_eq!(
-                panel.test_audio_scope(),
-                AudioScope::Device,
-                "a confirmed whole-device change is shown as applied"
-            );
             assert_eq!(
                 panel.test_screen_request().audio_scope,
-                AudioScope::Device,
-                "the next restart starts from the confirmed scope"
+                AudioScope::WindowApplication,
+                "the restart request never carries the legacy Device scope"
             );
         });
     });
@@ -340,7 +314,7 @@ async fn a_rollback_shows_the_restored_configuration(cx: &mut TestAppContext) {
                 ),
             );
             open_dialog(panel, base.clone(), window, cx);
-            panel.test_select_audio_scope(AudioScope::Device, cx);
+            panel.test_apply_preset(Preset::Games, cx);
             panel.test_start_screen_share(window, cx);
             let op = panel
                 .test_pending_quality_op()

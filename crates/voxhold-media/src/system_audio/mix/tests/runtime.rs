@@ -1,7 +1,10 @@
 //! Runtime add/removal contracts: request epochs, stale prepared audits, and
 //! non-blocking discard.
 
-use std::sync::mpsc;
+use std::{
+    sync::{Arc, Mutex, mpsc},
+    time::Duration,
+};
 
 use super::*;
 
@@ -158,6 +161,56 @@ fn prepared_root_discard_stops_outside_the_caller() {
     prepared.discard();
     wait_for_stop(&stop_rx, 2);
     assert_eq!(producer.roots().collect::<Vec<_>>(), vec![1]);
+}
+
+#[test]
+fn prepared_root_discard_returns_before_the_blocking_stop_finishes() {
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let prepared = PreparedRoot {
+        root: 2,
+        source: Box::new(BlockingStopSource {
+            entered: entered_tx,
+            release: Arc::new(Mutex::new(release_rx)),
+        }),
+        epoch: 0,
+    };
+    let (done_tx, done_rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        prepared.discard();
+        let _ = done_tx.send(());
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("discard must reach the blocking stop");
+    let returned = done_rx.recv_timeout(Duration::from_secs(1)).is_ok();
+    let _ = release_tx.send(());
+    worker.join().expect("discard worker");
+    assert!(
+        returned,
+        "discard must return before the source stop finishes"
+    );
+}
+
+struct BlockingStopSource {
+    entered: mpsc::Sender<()>,
+    release: Arc<Mutex<mpsc::Receiver<()>>>,
+}
+
+impl CaptureSource for BlockingStopSource {
+    fn poll(&mut self, _now_frame: u64) -> Option<TimedBlock> {
+        None
+    }
+
+    fn failure(&self) -> Option<String> {
+        None
+    }
+
+    fn stop(&mut self) {
+        let _ = self.entered.send(());
+        let release = self.release.lock().expect("release");
+        let _ = release.recv();
+    }
 }
 
 #[test]

@@ -10,9 +10,10 @@ use super::CaptureSource;
 pub(crate) struct Retirer {
     pub(crate) sender: Option<mpsc::Sender<Box<dyn CaptureSource>>>,
     /// Sources retained only when the stopper thread cannot be created or has
-    /// already gone away. They are released when the producer is dropped; this
-    /// list is bounded by the number of retired captures and never blocks a
-    /// tick.
+    /// already gone away. The list grows until the producer is dropped; there
+    /// is deliberately no cap here because dropping a source on the audio tick
+    /// would block. Its size is therefore bounded by the application's retired
+    /// captures, not by a tick-time budget.
     pub(crate) fallback: Vec<Box<dyn CaptureSource>>,
 }
 
@@ -23,10 +24,16 @@ impl Retirer {
             .name("voxhold-mixer-retire".into())
             .spawn(move || {
                 while let Ok(source) = receiver.recv() {
+                    let mut slot = Some(source);
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if let Some(source) = slot.as_mut() {
+                            source.stop();
+                        }
+                    }));
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                        let mut source = source;
-                        source.stop();
-                        drop(source);
+                        if let Some(source) = slot.take() {
+                            drop(source);
+                        }
                     }));
                 }
             });
@@ -53,7 +60,8 @@ impl Drop for Retirer {
     fn drop(&mut self) {
         // Dropping the sender closes the queue; the stopper thread drains it
         // and exits. Sources only reach `fallback` if the thread could not be
-        // created, in which case this drop is still off the audio tick.
+        // created or has gone away, in which case this drop is still off the
+        // audio tick.
         self.fallback.clear();
     }
 }

@@ -524,7 +524,7 @@ impl MultiSourceProducer {
             source,
             epoch,
         } = prepared;
-        if epoch != current_epoch(&self.epochs, root) {
+        if epoch == u64::MAX || epoch != current_epoch(&self.epochs, root) {
             self.retirer.retire(source);
             return Ok(());
         }
@@ -566,16 +566,23 @@ impl MultiSourceProducer {
     /// Record an open failure produced by a worker-side [`RootOpener::open`].
     /// A failure whose request epoch was invalidated by a removal is ignored,
     /// so a late worker error cannot re-arm terminal failure. A failure for an
-    /// already Ready root is ignored as stale duplicate work, not queued as a
-    /// user-visible error. Otherwise the root stays owned so `failure()` can
-    /// become terminal if it was the only root. `opens` counts successful
-    /// inserts only; a failed open does not increment it.
+    /// already Ready or Failed root is ignored as stale duplicate work, not
+    /// queued as a user-visible error. Otherwise the root stays owned so
+    /// `failure()` can become terminal if it was the only root. `opens` counts
+    /// successful inserts only; a failed open does not increment it.
     pub fn record_open_error(&mut self, failure: RootOpenFailure) {
         let error = failure.error;
-        if failure.epoch != current_epoch(&self.epochs, error.root) {
+        if failure.epoch == u64::MAX || failure.epoch != current_epoch(&self.epochs, error.root) {
             return;
         }
         if self.tracks.contains_key(&error.root) {
+            return;
+        }
+        if self
+            .statuses
+            .get(&error.root)
+            .is_some_and(|status| status.state == RootState::Failed)
+        {
             return;
         }
         let (opens, base_dropped, base_late) = match self.statuses.get(&error.root) {
@@ -728,6 +735,7 @@ impl MultiSourceProducer {
     }
 
     fn fail_root(&mut self, root: u32, detail: String) {
+        self.invalidate_root(root);
         if let Some(track) = self.tracks.remove(&root) {
             let (dropped, late) = self.retire_track(track);
             if let Some(status) = self.statuses.get_mut(&root) {

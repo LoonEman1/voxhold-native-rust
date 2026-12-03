@@ -288,6 +288,120 @@ fn record_open_error_for_an_active_root_is_ignored() {
 }
 
 #[test]
+fn a_read_failure_invalidates_an_in_flight_prepared_root() {
+    let config = SharedConfig::default();
+    let opened = Log::default();
+    let stopped = Log::default();
+    {
+        let mut config = config.lock().expect("config");
+        config.read_failures.insert(
+            1,
+            ReadFailure {
+                after_polls: 0,
+                detail: "сбой после открытия".into(),
+            },
+        );
+    }
+    let mut producer = start(&[], &config, &opened, &stopped).expect("empty start");
+    let opener = producer.opener();
+    let first = opener.open(1, None).expect("first prepared root");
+    let second = opener.open(1, None).expect("second prepared root");
+    producer.insert_root(first).expect("insert first");
+    producer.next_block().expect("detect read failure");
+    assert!(producer.failure().is_some());
+    assert_eq!(producer.roots().count(), 0);
+
+    producer
+        .insert_root(second)
+        .expect("prepared root from before the failure is stale");
+    assert_eq!(producer.roots().count(), 0);
+    assert!(
+        producer.failure().is_some(),
+        "the stale insert must not clear terminal failure"
+    );
+
+    {
+        let mut config = config.lock().expect("config");
+        config.read_failures.remove(&1);
+        config
+            .scripts
+            .insert(1, constant_packets(0, 6, 1_000, 1_000));
+    }
+    producer
+        .add_root(1)
+        .expect("legitimate re-add after failure");
+    assert!(producer.failure().is_none());
+    assert_eq!(producer.roots().collect::<Vec<_>>(), vec![1]);
+}
+
+#[test]
+fn a_late_open_error_for_a_failed_root_is_ignored() {
+    let config = SharedConfig::default();
+    let opened = Log::default();
+    let stopped = Log::default();
+    {
+        let mut config = config.lock().expect("config");
+        config.read_failures.insert(
+            1,
+            ReadFailure {
+                after_polls: 0,
+                detail: "read failure".into(),
+            },
+        );
+    }
+    let mut producer = start(&[1], &config, &opened, &stopped).expect("start");
+    producer.next_block().expect("detect read failure");
+    assert!(producer.failure().is_some());
+    let _ = producer.take_error();
+    {
+        let mut config = config.lock().expect("config");
+        config.failures.insert(1, "late source open".into());
+    }
+    let failure = producer
+        .opener()
+        .open(1, None)
+        .expect_err("configured late open failure");
+    producer.record_open_error(failure);
+    assert!(producer.take_error().is_none());
+    let status = producer.status(1).expect("root 1");
+    assert_eq!(status.failure_kind, Some(MixErrorKind::SourceRead));
+    assert!(producer.failure().is_some());
+}
+
+#[test]
+fn discard_prepared_returns_before_a_blocking_stop_finishes() {
+    let config = SharedConfig::default();
+    let opened = Log::default();
+    let stopped = Log::default();
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let mut producer = start(&[], &config, &opened, &stopped).expect("empty start");
+    let prepared = PreparedRoot {
+        root: 2,
+        source: Box::new(BlockingStopSource {
+            entered: entered_tx,
+            release: Arc::new(Mutex::new(release_rx)),
+        }),
+        epoch: 0,
+    };
+    let (done_tx, done_rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        producer.discard_prepared(prepared);
+        let _ = done_tx.send(());
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("discard_prepared must reach the blocking stop");
+    let returned = done_rx.recv_timeout(Duration::from_secs(1)).is_ok();
+    let _ = release_tx.send(());
+    worker.join().expect("discard_prepared worker");
+    assert!(
+        returned,
+        "discard_prepared must return before the source stop finishes"
+    );
+}
+
+#[test]
 fn prepared_root_discard_stops_outside_the_caller() {
     let config = SharedConfig::default();
     let opened = Log::default();

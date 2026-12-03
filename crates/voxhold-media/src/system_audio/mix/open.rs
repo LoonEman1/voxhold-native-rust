@@ -34,8 +34,17 @@ impl PreparedRoot {
         let _ = thread::Builder::new()
             .name("voxhold-mixer-discard".into())
             .spawn(move || {
-                let mut source = source;
-                source.stop();
+                let mut slot = Some(source);
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if let Some(source) = slot.as_mut() {
+                        source.stop();
+                    }
+                }));
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    if let Some(source) = slot.take() {
+                        drop(source);
+                    }
+                }));
             });
     }
 }
@@ -87,7 +96,9 @@ impl RequestEpochs {
     pub(super) fn clear_all(&mut self) {
         // `current(root)` is `max(global, roots[root])`. A per-root epoch can be
         // above `global`, so `global + 1` alone would leave some in-flight
-        // requests valid. Move `global` above every per-root value.
+        // requests valid. Move `global` above every per-root value. A saturated
+        // `u64::MAX` is treated as exhausted by the open/insert paths, so all
+        // in-flight work becomes stale instead of freezing invalidation.
         let highest = self.roots.values().copied().max().unwrap_or(0);
         self.global = self.global.max(highest).saturating_add(1);
         self.roots.clear();
@@ -96,6 +107,9 @@ impl RequestEpochs {
 
 pub(super) type SharedEpochs = Arc<Mutex<RequestEpochs>>;
 
+/// `u64::MAX` means the epoch counter is exhausted or the lock is poisoned;
+/// callers treat that as "all in-flight requests are stale" rather than
+/// accepting a request whose invalidation saturated.
 pub(super) fn current_epoch(epochs: &SharedEpochs, root: u32) -> u64 {
     epochs
         .lock()
@@ -119,6 +133,16 @@ impl RootOpener {
         session: Option<&AudioSessionSnapshot>,
     ) -> Result<PreparedRoot, RootOpenFailure> {
         let epoch = current_epoch(&self.epochs, root);
+        if epoch == u64::MAX {
+            return Err(RootOpenFailure {
+                error: MixError {
+                    kind: MixErrorKind::SourceOpen(OpenFailure::Capture),
+                    root,
+                    detail: "Счётчик запросов микшера исчерпан.".into(),
+                },
+                epoch,
+            });
+        }
         let error = |kind, detail: String| RootOpenFailure {
             error: MixError {
                 kind: MixErrorKind::SourceOpen(kind),

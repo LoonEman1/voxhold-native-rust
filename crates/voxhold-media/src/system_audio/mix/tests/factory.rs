@@ -85,12 +85,8 @@ fn process_factory_fails_closed_without_a_fresh_snapshot_provider() {
     assert_eq!(error.kind, OpenFailure::Unsupported);
 }
 
-#[test]
-fn process_factory_rechecks_a_fresh_tree_before_add_root() {
-    let trees = Arc::new(Mutex::new(VecDeque::from([
-        tree_with(7, 100),
-        tree_with(7, 200),
-    ])));
+fn producer_with_two_snapshots(second: ProcessTree) -> (MultiSourceProducer, Arc<Mutex<usize>>) {
+    let trees = Arc::new(Mutex::new(VecDeque::from([tree_with(7, 100), second])));
     let provider_trees = trees.clone();
     let opens = Arc::new(Mutex::new(0_usize));
     let opener_opens = opens.clone();
@@ -101,6 +97,76 @@ fn process_factory_rechecks_a_fresh_tree_before_add_root() {
                 .expect("trees")
                 .pop_front()
                 .ok_or_else(|| "no fresh tree".to_owned())
+        })
+        .with_test_opener(move |_root| {
+            *opener_opens.lock().expect("opens") += 1;
+            Ok(Box::new(SilentSource))
+        });
+    factory.expect(session(7, 100));
+    let producer = MultiSourceProducer::start_with(
+        &plan(&[7]),
+        Box::new(factory),
+        BlockClock::new(0, 48_000),
+        0,
+    )
+    .expect("start with the first snapshot");
+    (producer, opens)
+}
+
+#[test]
+fn process_factory_rechecks_a_changed_tree_before_add_root() {
+    let (mut producer, opens) = producer_with_two_snapshots(tree_with(7, 200));
+    assert!(producer.remove_root(7));
+
+    let error = producer
+        .add_root(7)
+        .expect_err("the second snapshot has a different creation time");
+    assert_eq!(
+        error.kind,
+        MixErrorKind::SourceOpen(OpenFailure::IdentityChanged)
+    );
+    assert_eq!(
+        *opens.lock().expect("opens"),
+        1,
+        "the rejected PID must not reach the capture opener"
+    );
+}
+
+#[test]
+fn process_factory_rechecks_a_removed_tree_before_add_root() {
+    // The process exited between `start` and `add_root`: the fresh snapshot no
+    // longer contains PID 7, so the stale expected identity must not open a
+    // bare PID (which Windows may already have handed to another process).
+    let (mut producer, opens) = producer_with_two_snapshots(ProcessTree::default());
+    assert!(producer.remove_root(7));
+
+    let error = producer
+        .add_root(7)
+        .expect_err("a PID absent from the fresh tree must not open");
+    assert_eq!(
+        error.kind,
+        MixErrorKind::SourceOpen(OpenFailure::IdentityChanged)
+    );
+    assert_eq!(
+        *opens.lock().expect("opens"),
+        1,
+        "the missing PID must not reach the capture opener"
+    );
+}
+
+#[test]
+fn process_factory_fails_closed_when_the_fresh_snapshot_is_unavailable() {
+    let trees = Arc::new(Mutex::new(VecDeque::from([tree_with(7, 100)])));
+    let provider_trees = trees.clone();
+    let opens = Arc::new(Mutex::new(0_usize));
+    let opener_opens = opens.clone();
+    let mut factory = ProcessLoopbackFactory::new()
+        .with_process_tree_provider(move || {
+            provider_trees
+                .lock()
+                .expect("trees")
+                .pop_front()
+                .ok_or_else(|| "snapshot failed".to_owned())
         })
         .with_test_opener(move |_root| {
             *opener_opens.lock().expect("opens") += 1;
@@ -119,14 +185,14 @@ fn process_factory_rechecks_a_fresh_tree_before_add_root() {
 
     let error = producer
         .add_root(7)
-        .expect_err("the second snapshot has a different creation time");
+        .expect_err("without a fresh snapshot the open must fail closed");
     assert_eq!(
         error.kind,
-        MixErrorKind::SourceOpen(OpenFailure::IdentityChanged)
+        MixErrorKind::SourceOpen(OpenFailure::Unsupported)
     );
     assert_eq!(
         *opens.lock().expect("opens"),
         1,
-        "the rejected PID must not reach the capture opener"
+        "an unavailable snapshot must not reach the capture opener"
     );
 }

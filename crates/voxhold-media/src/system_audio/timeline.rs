@@ -120,6 +120,12 @@ impl Timeline {
 /// placed sequentially after it. When the master moved past that sequence (a
 /// late wake or a stalled source), the next read jumps to the current tick
 /// instead of staying behind forever.
+///
+/// A multi-block pump can leave a bounded lookahead of at most
+/// `MAX_QUEUE_BLOCKS` slots (about 60 ms): the mixer's pump caps how many
+/// blocks can receive a stamp in one tick. The lookahead does not grow across
+/// ticks; once the master reaches or passes it, [`Self::stamp`] re-syncs to
+/// `now`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StampPolicy {
     next_frame: Option<u64>,
@@ -283,6 +289,28 @@ mod tests {
         // current master tick.
         assert_eq!(policy.stamp(7 * 480), 7 * 480);
         assert_eq!(policy.stamp(7 * 480), 8 * 480);
+    }
+
+    #[test]
+    fn a_multi_block_burst_has_a_bounded_lead_and_resyncs_after_the_master() {
+        use crate::system_audio::MAX_QUEUE_BLOCKS;
+
+        let mut policy = StampPolicy::new();
+        assert_eq!(policy.stamp(0), 0);
+        for _ in 1..MAX_QUEUE_BLOCKS {
+            policy.stamp(0);
+        }
+        let lead_end = policy.next_frame.expect("the burst set a sequence");
+        assert_eq!(
+            lead_end,
+            MAX_QUEUE_BLOCKS as u64 * 480,
+            "the lead is capped by the mixer's pump size"
+        );
+        assert_eq!(
+            policy.stamp(lead_end + 480),
+            lead_end + 480,
+            "the next read re-syncs to the master instead of staying behind"
+        );
     }
 
     #[test]

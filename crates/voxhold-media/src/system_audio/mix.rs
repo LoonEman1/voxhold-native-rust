@@ -293,7 +293,11 @@ impl Track {
         };
         match block {
             Some(block) => {
-                self.add_with_fade_in(&block.samples, out);
+                if self.playing {
+                    self.add_block(&block.samples, out);
+                } else {
+                    self.add_with_fade_in(&block.samples, out);
+                }
                 self.playing = true;
                 let channels = CHANNELS as usize;
                 let last_frame = (BLOCK_FRAMES as usize - 1) * channels;
@@ -308,6 +312,14 @@ impl Track {
             None => {}
         }
         self.refresh_source_dropped();
+    }
+
+    /// A steady source block must not be attenuated: the fade belongs only to
+    /// the first block after a start or resume, never to every 10 ms block.
+    fn add_block(&self, input: &[i16], out: &mut [i32; BLOCK_SAMPLES]) {
+        for (target, sample) in out.iter_mut().zip(input.iter()) {
+            *target += i32::from(*sample);
+        }
     }
 
     fn add_with_fade_in(&self, input: &[i16], out: &mut [i32; BLOCK_SAMPLES]) {
@@ -462,6 +474,10 @@ impl MultiSourceProducer {
     /// Start one more root during playback. The already running roots are not
     /// touched. On failure the typed error is returned and also kept for
     /// [`Self::take_error`]; the existing roots keep playing.
+    ///
+    /// This opens a process-loopback client and may block for the adapter's
+    /// bounded readiness timeout (about three seconds). Call it from a worker
+    /// thread, never from the UI thread or [`AudioProducer::next_block`].
     pub fn add_root(&mut self, root: u32) -> Result<(), MixError> {
         self.add_root_inner(root)
     }
@@ -481,6 +497,12 @@ impl MultiSourceProducer {
             status.late = late;
             status.failure = None;
             status.failure_kind = None;
+        }
+        if self.tracks.is_empty() {
+            // Removing the last healthy root is an intentional empty mix, even
+            // if a failed root is still recorded in `statuses`. Do not turn
+            // that into a terminal failure.
+            self.owned.clear();
         }
         true
     }
@@ -517,10 +539,6 @@ impl MultiSourceProducer {
     /// the producer; the engine can report them and keep the remaining roots.
     pub fn take_error(&mut self) -> Option<MixError> {
         self.pending_errors.pop_front()
-    }
-
-    pub fn last_error(&self) -> Option<&MixError> {
-        self.pending_errors.back()
     }
 
     fn push_error(&mut self, error: MixError) {
@@ -701,12 +719,14 @@ impl Drop for MultiSourceProducer {
 /// Production adapter: one Windows process-loopback capture per root.
 ///
 /// The factory never asks for a whole-device scope. It is fail-closed: an
-/// expected session and a process snapshot are required for every root, because
-/// a bare PID can belong to another process after Windows reuses it. The next
-/// slice must call [`Self::expect`] for every planned root before opening.
+/// expected session and a **fresh** process snapshot are required for every
+/// open, because a bare PID can belong to another process after Windows reuses
+/// it. A stored snapshot is not enough: `add_root` may run minutes after
+/// `start`, so the provider is called again on every open.
 pub struct ProcessLoopbackFactory {
     expected: BTreeMap<u32, AudioSessionSnapshot>,
-    tree: Option<ProcessTree>,
+    provider: Option<Box<dyn FnMut() -> Result<ProcessTree, String> + Send>>,
+    opener: Option<Box<dyn FnMut(u32) -> Result<Box<dyn CaptureSource>, SourceOpenError> + Send>>,
 }
 
 impl Default for ProcessLoopbackFactory {
@@ -719,21 +739,36 @@ impl ProcessLoopbackFactory {
     pub fn new() -> Self {
         Self {
             expected: BTreeMap::new(),
-            tree: None,
+            provider: None,
+            opener: None,
         }
     }
 
-    /// Provide the process snapshot the capture opens against. Without it an
-    /// expected identity cannot be proven and `open` rejects every root.
-    pub fn with_process_tree(mut self, tree: ProcessTree) -> Self {
-        self.tree = Some(tree);
+    /// Provide a fresh process snapshot for every open. The callback must
+    /// enumerate the process table again; returning a cached tree reopens the
+    /// PID-reuse window. Without a provider, `open` fails closed.
+    pub fn with_process_tree_provider(
+        mut self,
+        provider: impl FnMut() -> Result<ProcessTree, String> + Send + 'static,
+    ) -> Self {
+        self.provider = Some(Box::new(provider));
         self
     }
 
     /// Require the planned session identity. [`super::enumerator::same_process`]
-    /// checks the PID and creation time before the capture opens.
+    /// checks the PID and creation time against the fresh snapshot before the
+    /// capture opens.
     pub fn expect(&mut self, session: AudioSessionSnapshot) {
         self.expected.insert(session.pid, session);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_opener(
+        mut self,
+        opener: impl FnMut(u32) -> Result<Box<dyn CaptureSource>, SourceOpenError> + Send + 'static,
+    ) -> Self {
+        self.opener = Some(Box::new(opener));
+        self
     }
 }
 
@@ -743,14 +778,20 @@ impl CaptureSourceFactory for ProcessLoopbackFactory {
         root: u32,
         _clock: BlockClock,
     ) -> Result<Box<dyn CaptureSource>, SourceOpenError> {
+        let Some(provider) = self.provider.as_mut() else {
+            return Err(SourceOpenError::unsupported(
+                "Нет источника свежего снимка процессов.",
+            ));
+        };
+        let tree = provider().map_err(SourceOpenError::unsupported)?;
         let Some(session) = self.expected.get(&root) else {
             return Err(SourceOpenError::identity_changed());
         };
-        let Some(tree) = self.tree.as_ref() else {
+        if !super::enumerator::same_process(session, &tree) {
             return Err(SourceOpenError::identity_changed());
-        };
-        if !super::enumerator::same_process(session, tree) {
-            return Err(SourceOpenError::identity_changed());
+        }
+        if let Some(opener) = self.opener.as_mut() {
+            return opener(root);
         }
         let capture = super::SystemAudio::start(super::CaptureScope::Process { pid: root })
             .map_err(SourceOpenError::capture)?;

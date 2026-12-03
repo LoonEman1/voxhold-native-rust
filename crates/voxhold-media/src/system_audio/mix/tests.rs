@@ -11,8 +11,6 @@ use std::{
 use super::*;
 use crate::system_audio::{
     BLOCK_FRAMES, BLOCK_SAMPLES, SAMPLE_RATE,
-    plan::{AudioSessionSnapshot, SessionRole, SessionState},
-    process_tree::{ProcessNode, ProcessTree},
     timeline::{BlockClock, TimedBlock},
 };
 
@@ -132,19 +130,6 @@ fn plan(roots: &[u32]) -> CapturePlan {
     CapturePlan {
         roots: roots.to_vec(),
         ..CapturePlan::default()
-    }
-}
-
-fn session(pid: u32, creation_time: u64) -> AudioSessionSnapshot {
-    AudioSessionSnapshot {
-        endpoint_id: "endpoint".into(),
-        instance_id: 1,
-        pid,
-        creation_time: Some(creation_time),
-        state: SessionState::Active,
-        is_system_sounds: false,
-        image_name: Some("game.exe".into()),
-        role: SessionRole::Original,
     }
 }
 
@@ -357,6 +342,34 @@ fn a_short_block_is_dropped_and_counted_instead_of_panicking() {
 }
 
 #[test]
+fn a_steady_source_is_not_faded_on_later_blocks() {
+    let config = SharedConfig::default();
+    let opened = Log::default();
+    let stopped = Log::default();
+    {
+        let mut config = config.lock().expect("config");
+        config
+            .scripts
+            .insert(1, constant_packets(0, 3, 1_000, -1_000));
+    }
+    let mut producer = start(&[1], &config, &opened, &stopped).expect("start");
+    producer.next_block().expect("tick 0 fades in");
+    let second = producer.next_block().expect("tick 1");
+    for frame in 0..BLOCK_FRAMES as usize {
+        assert_eq!(
+            second[frame * 2],
+            1_000,
+            "the second block must keep its L sample at frame {frame}"
+        );
+        assert_eq!(
+            second[frame * 2 + 1],
+            -1_000,
+            "the second block must keep its R sample at frame {frame}"
+        );
+    }
+}
+
+#[test]
 fn a_hot_sum_saturates_instead_of_wrapping() {
     let config = SharedConfig::default();
     let opened = Log::default();
@@ -462,6 +475,10 @@ fn a_missing_mid_play_block_fades_out_and_then_stays_silent() {
     );
 
     let resumed = producer.next_block().expect("tick 3");
+    assert!(
+        resumed[0] != 1_000,
+        "a resumed source fades in instead of stepping to full level"
+    );
     assert_eq!(
         resumed[(RAMP_FRAMES + 1) * 2],
         1_000,
@@ -689,6 +706,42 @@ fn a_read_failure_before_the_first_block_is_reported_and_other_roots_continue() 
 }
 
 #[test]
+fn removing_the_last_healthy_root_clears_terminal_state() {
+    let config = SharedConfig::default();
+    let opened = Log::default();
+    let stopped = Log::default();
+    {
+        let mut config = config.lock().expect("config");
+        config
+            .scripts
+            .insert(1, constant_packets(0, 6, 1_000, -1_000));
+        config.scripts.insert(2, constant_packets(0, 6, 0, 500));
+        config.read_failures.insert(
+            2,
+            ReadFailure {
+                after_polls: 0,
+                detail: "источник закрыт".into(),
+            },
+        );
+    }
+    let mut producer = start(&[1, 2], &config, &opened, &stopped).expect("start");
+    producer.next_block().expect("tick 0");
+    assert!(
+        producer.failure().is_none(),
+        "the healthy root keeps the mix alive"
+    );
+    assert!(producer.remove_root(1));
+    assert!(
+        producer.failure().is_none(),
+        "an intentionally empty mix is not a terminal failure"
+    );
+    for _ in 0..3 {
+        let block = producer.next_block().expect("still alive");
+        assert!(block.iter().all(|sample| *sample == 0));
+    }
+}
+
+#[test]
 fn all_owned_roots_failing_is_a_terminal_failure() {
     let config = SharedConfig::default();
     let opened = Log::default();
@@ -811,51 +864,6 @@ fn a_runtime_open_failure_is_reported_without_replacing_the_running_root() {
 }
 
 #[test]
-fn process_factory_rejects_a_reused_pid_before_opening_a_device() {
-    let tree = ProcessTree::new([ProcessNode {
-        pid: 7,
-        parent: 0,
-        image_name: Some("game.exe".into()),
-        creation_time: Some(100),
-    }]);
-    let mut factory = ProcessLoopbackFactory::new().with_process_tree(tree);
-    factory.expect(session(7, 99));
-    let error = match factory.open(7, BlockClock::new(0, 48_000)) {
-        Ok(_) => panic!("the factory must not open a reused PID"),
-        Err(error) => error,
-    };
-    assert_eq!(error.kind, OpenFailure::IdentityChanged);
-    assert!(error.detail.contains("сменился"));
-}
-
-#[test]
-fn process_factory_fails_closed_without_an_expected_identity() {
-    let tree = ProcessTree::new([ProcessNode {
-        pid: 7,
-        parent: 0,
-        image_name: Some("game.exe".into()),
-        creation_time: Some(100),
-    }]);
-    let mut factory = ProcessLoopbackFactory::new().with_process_tree(tree);
-    let error = match factory.open(7, BlockClock::new(0, 48_000)) {
-        Ok(_) => panic!("a bare PID must never open a capture"),
-        Err(error) => error,
-    };
-    assert_eq!(error.kind, OpenFailure::IdentityChanged);
-}
-
-#[test]
-fn process_factory_fails_closed_without_a_process_tree() {
-    let mut factory = ProcessLoopbackFactory::new();
-    factory.expect(session(7, 100));
-    let error = match factory.open(7, BlockClock::new(0, 48_000)) {
-        Ok(_) => panic!("an unverified identity must never open a capture"),
-        Err(error) => error,
-    };
-    assert_eq!(error.kind, OpenFailure::IdentityChanged);
-}
-
-#[test]
 fn a_source_read_failure_drops_only_that_root_and_is_reported() {
     let config = SharedConfig::default();
     let opened = Log::default();
@@ -932,4 +940,5 @@ fn removing_a_root_stops_the_source_off_the_audio_thread() {
     producer.next_block().expect("next tick");
 }
 
+mod factory;
 mod markers;

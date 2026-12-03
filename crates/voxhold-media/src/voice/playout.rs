@@ -24,6 +24,7 @@ use std::{
 };
 
 use libwebrtc::{
+    audio_frame::AudioFrame,
     audio_stream::native::{NativeAudioStream, NativeAudioStreamOptions},
     audio_track::RtcAudioTrack,
     media_stream_track::RtcTrackState,
@@ -128,6 +129,13 @@ impl Epochs {
             false
         }
     }
+}
+
+/// Take the decoded PCM out of a native frame. The pinned `libwebrtc` sink
+/// stores an owned `Vec` in `Cow`, so `into_owned` moves that buffer instead of
+/// allocating and copying a second one per 10 ms block.
+fn take_frame_data(frame: AudioFrame<'_>) -> Vec<i16> {
+    frame.data.into_owned()
 }
 
 /// Apply one decoded frame for its attachment generation. A new generation may
@@ -511,7 +519,7 @@ impl PlayoutClip {
                     // on the state tick loses no frame.
                     frame = stream.next() => match frame {
                         Some(frame) => {
-                            if !clip.push_frame(&track_id, epoch, frame.data.to_vec()) {
+                            if !clip.push_frame(&track_id, epoch, take_frame_data(frame)) {
                                 break;
                             }
                         }
@@ -835,6 +843,8 @@ fn run(
 
 mod session;
 
+#[cfg(test)]
+mod alloc_tests;
 #[cfg(test)]
 mod observability_tests;
 #[cfg(test)]

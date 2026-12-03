@@ -75,7 +75,7 @@ pub(super) fn always_open_broken_sink() -> (Arc<OpenSink>, Arc<AtomicUsize>) {
     (Arc::new(open), calls)
 }
 
-fn test_clip(capacity: usize) -> (PlayoutClip, Receiver<Msg>, Arc<Metrics>) {
+pub(super) fn test_clip(capacity: usize) -> (PlayoutClip, Receiver<Msg>, Arc<Metrics>) {
     let (sender, receiver) = sync_channel(capacity);
     let metrics = Arc::new(Metrics::default());
     let clip = PlayoutClip {

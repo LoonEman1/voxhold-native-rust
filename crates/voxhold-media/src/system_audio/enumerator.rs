@@ -1,9 +1,9 @@
 //! Render-session enumeration for the monitor capture plan.
 //!
-//! This slice only produces a snapshot: no mixer, engine or preflight consumes
-//! it yet, so the module stays `pub(crate)`. The COM adapter in
-//! [`mod@windows`] is a thin reader; [`snapshot`] is pure and tested without a
-//! device.
+//! The publication wiring resolves the plan from this snapshot and reuses the
+//! same root identities when the factory opens each process-loopback capture.
+//! The COM adapter in [`mod@windows`] is a thin reader; [`snapshot`] is pure and
+//! tested without a device.
 //!
 //! A capture must not keep using a snapshot forever. Windows reuses PIDs, so a
 //! capture open re-enumerates the sessions and calls [`same_process`] for every
@@ -36,9 +36,42 @@ pub(crate) struct RawSession {
     pub image_name: Option<String>,
 }
 
-/// Verified origin mapping. It is empty until a later slice proves a concrete
-/// mixer relation, so every other session stays [`SessionRole::Unknown`].
-/// A process name or an image path is never used as a guess.
+/// Verified re-output executable basenames. This is a small, documented known
+/// list for FxSound and the Voicemeeter family, not a universal virtual-mixer
+/// detector: an unknown mixer can still re-output another application's audio.
+/// Such a configuration needs live diagnosis or a window share, and its
+/// sessions stay [`SessionRole::Unknown`] and make the plan unconfirmed.
+const KNOWN_REOUTPUT_IMAGES: &[&str] = &[
+    "fxsound",
+    "voicemeeter",
+    "voicemeeter8",
+    "voicemeeter8x64",
+    "voicemeeterpro",
+    "voicemeeterbanana",
+    "voicemeeterpotato",
+];
+
+/// Normalize an executable path or basename for the known list: only the last
+/// path component, ASCII case-insensitive, without a trailing `.exe`.
+pub(crate) fn normalized_image_basename(name: &str) -> String {
+    let basename = image_name(name).to_ascii_lowercase();
+    basename
+        .strip_suffix(".exe")
+        .unwrap_or(&basename)
+        .to_owned()
+}
+
+/// Whether the readable image basename is one of the verified re-output
+/// executables in [`KNOWN_REOUTPUT_IMAGES`].
+pub(crate) fn is_known_reoutput_image(name: &str) -> bool {
+    let normalized = normalized_image_basename(name);
+    KNOWN_REOUTPUT_IMAGES.contains(&normalized.as_str())
+}
+
+/// Verified origin mapping. Known re-output images are marked explicitly and
+/// every other readable image is an original; an unreadable image has no entry
+/// and stays [`SessionRole::Unknown`]. The planner never guesses from a process
+/// name that was not readable.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RoleMap {
     roles: BTreeMap<u64, SessionRole>,
@@ -47,6 +80,34 @@ pub(crate) struct RoleMap {
 impl RoleMap {
     pub(crate) fn insert(&mut self, instance_id: u64, role: SessionRole) {
         self.roles.insert(instance_id, role);
+    }
+
+    /// Build the role map from readable session images. A known re-output
+    /// executable is [`SessionRole::Reoutput`]; every other readable image is
+    /// [`SessionRole::Original`]. A session with neither a session image nor a
+    /// process-tree image is left without an entry, so the plan reports
+    /// [`SessionRole::Unknown`](super::plan::SessionRole::Unknown) and refuses to
+    /// publish it as a confirmed route.
+    pub(crate) fn from_raw_sessions(sessions: &[RawSession], tree: &ProcessTree) -> Self {
+        let mut roles = Self::default();
+        for session in sessions {
+            let image = session
+                .image_name
+                .as_deref()
+                .map(image_name)
+                .filter(|name| !name.is_empty())
+                .or_else(|| tree.image_name(session.pid));
+            let Some(image) = image else {
+                continue;
+            };
+            let role = if is_known_reoutput_image(image) {
+                SessionRole::Reoutput
+            } else {
+                SessionRole::Original
+            };
+            roles.insert(session.instance_id, role);
+        }
+        roles
     }
 
     pub(crate) fn role(&self, instance_id: u64) -> SessionRole {
@@ -110,6 +171,23 @@ pub(crate) fn same_process(session: &AudioSessionSnapshot, tree: &ProcessTree) -
         (Some(created), Some(node)) => node.creation_time == Some(created),
         _ => false,
     }
+}
+
+/// Redacted image file name of this process. It identifies Voxhold in the plan
+/// without exposing the installation path.
+pub(crate) fn local_image_name() -> Option<String> {
+    std::env::current_exe()
+        .ok()?
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+}
+
+/// A fresh process table for factory identity checks. It deliberately does not
+/// reuse the snapshot that produced the plan, so PID reuse between planning and
+/// each capture open is detected.
+#[cfg(windows)]
+pub(crate) fn fresh_process_tree() -> Result<ProcessTree, String> {
+    windows::process_snapshot()
 }
 
 #[cfg(windows)]
@@ -190,6 +268,74 @@ mod tests {
         let other = snapshot(&raw(100, 8), &tree(), &roles);
         assert_eq!(mapped.role, SessionRole::Reoutput);
         assert_eq!(other.role, SessionRole::Unknown);
+    }
+
+    #[test]
+    fn known_mixer_images_are_reoutput_and_other_readable_images_are_original() {
+        let mut fxsound = raw(100, 7);
+        fxsound.image_name = Some("C:\\Program Files\\FxSound\\FxSound.exe".into());
+        let mut voicemeeter = raw(200, 8);
+        voicemeeter.image_name = Some("VoicemeeterBanana.exe".into());
+        let mut game = raw(300, 9);
+        game.image_name = Some("C:\\Games\\game.exe".into());
+
+        let tree = ProcessTree::new([
+            ProcessNode {
+                pid: 100,
+                parent: 0,
+                image_name: Some("fxsound.exe".into()),
+                creation_time: Some(1),
+            },
+            ProcessNode {
+                pid: 200,
+                parent: 0,
+                image_name: Some("voicemeeterbanana.exe".into()),
+                creation_time: Some(2),
+            },
+            ProcessNode {
+                pid: 300,
+                parent: 0,
+                image_name: Some("game.exe".into()),
+                creation_time: Some(3),
+            },
+        ]);
+        let roles = RoleMap::from_raw_sessions(&[fxsound, voicemeeter, game], &tree);
+        assert_eq!(roles.role(7), SessionRole::Reoutput);
+        assert_eq!(roles.role(8), SessionRole::Reoutput);
+        assert_eq!(roles.role(9), SessionRole::Original);
+    }
+
+    #[test]
+    fn a_missing_image_stays_unknown_instead_of_becoming_an_original() {
+        let mut unreadable = raw(100, 7);
+        unreadable.image_name = None;
+        let tree = ProcessTree::new([ProcessNode {
+            pid: 100,
+            parent: 0,
+            image_name: None,
+            creation_time: Some(42),
+        }]);
+        let roles = RoleMap::from_raw_sessions(&[unreadable], &tree);
+        assert_eq!(roles.role(7), SessionRole::Unknown);
+    }
+
+    #[test]
+    fn the_known_reoutput_list_is_normalized_and_case_insensitive() {
+        for image in [
+            "FxSound.exe",
+            "C:\\Program Files\\Voicemeeter\\voicemeeter.exe",
+            "VOICEMEETER8X64.EXE",
+            "voicemeeterpro.exe",
+            "VoicemeeterPotato.exe",
+        ] {
+            assert!(is_known_reoutput_image(image), "{image}");
+        }
+        assert!(!is_known_reoutput_image("game.exe"));
+        assert!(!is_known_reoutput_image("notvoicemeeterpro.exe"));
+        assert_eq!(
+            normalized_image_basename("C:\\Users\\alice\\FxSound.EXE"),
+            "fxsound"
+        );
     }
 
     #[test]

@@ -44,7 +44,7 @@ impl SessionSource for SystemSessionSource {
         let _com = wasapi::Com::init()?;
         let tree = process_snapshot()?;
         let raw = render_sessions()?;
-        let roles = RoleMap::default();
+        let roles = RoleMap::from_raw_sessions(&raw, &tree);
         let sessions = raw
             .iter()
             .map(|session| snapshot(session, &tree, &roles))
@@ -54,7 +54,7 @@ impl SessionSource for SystemSessionSource {
 }
 
 /// ToolHelp snapshot with a redacted image name and a creation time per PID.
-fn process_snapshot() -> Result<ProcessTree, String> {
+pub(super) fn process_snapshot() -> Result<ProcessTree, String> {
     let handle = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }
         .map_err(|error| format!("Не удалось создать снимок процессов: {error}"))?;
     let _guard = SnapshotHandle(handle);

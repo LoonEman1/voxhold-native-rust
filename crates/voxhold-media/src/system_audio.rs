@@ -31,8 +31,11 @@
 //! - `wasapi` owns COM, the endpoint or process-loopback client and the bounded
 //!   reopen on a device change or removal.
 //! - `mix` is the multi-process monitor mixer core: one bounded queue per planned
-//!   process root, one common 10 ms grid and one stereo output block. It is not
-//!   wired into the publisher engine yet.
+//!   process root, one common 10 ms grid and one stereo output block.
+//! - `wire` resolves the monitor plan and the explicit window/device routes for
+//!   the publisher and its preflight. A monitor attempt starts the mixer; a
+//!   window stays a process-loopback INCLUDE; `Device` is only the explicit
+//!   compatibility choice. A failed or unconfirmed plan never falls back.
 
 use std::{
     collections::VecDeque,
@@ -86,7 +89,10 @@ pub enum AudioScope {
     Device,
     /// The process tree of the selected window. Requires a window source.
     WindowApplication,
-    /// The whole endpoint except this client's process tree.
+    /// The whole endpoint except this client's process tree. Publication
+    /// resolves this to the original-session [`plan::CapturePlan`] and mixes
+    /// those roots; the legacy exclude-self scope in [`AudioScope::resolve`] is
+    /// kept only for compatibility and is not opened by the publisher.
     EverythingExceptSelf,
 }
 
@@ -94,6 +100,11 @@ impl AudioScope {
     /// Resolve the user's choice against the source of the same attempt. A
     /// window scope without a window source is an explicit error instead of a
     /// whole-device capture.
+    ///
+    /// The publication path uses [`wire::route_for_with`] instead: the monitor
+    /// choice becomes a [`plan::CapturePlan`] there, while this method keeps
+    /// the legacy exclude-self result for compatibility and its tests. A
+    /// publication must never use that result as a silent mixer fallback.
     pub fn resolve(self, source: &ScreenSource) -> Result<CaptureScope, String> {
         self.resolve_with(source, platform::window_process_id)
     }
@@ -384,8 +395,13 @@ pub mod mix;
 /// Pure common clock shared by every mixer source.
 pub mod timeline;
 
-// Engine/preflight wiring is a later slice. Keep the enumerator crate-private
-// and allow the not-yet-called adapter surface until that slice lands.
+/// Publication wiring: monitor plan resolution and the explicit window/device
+/// routes. This is the only place that turns an `AudioScope` into an opened
+/// producer for the publisher and its preflight.
+pub(crate) mod wire;
+
+// The enumerator is crate-private; the plan/wiring surface exposes only what
+// the publisher and its preflight need.
 #[allow(dead_code)]
 pub(crate) mod enumerator;
 

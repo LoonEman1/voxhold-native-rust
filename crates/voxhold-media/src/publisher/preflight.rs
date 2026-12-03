@@ -20,7 +20,7 @@ use std::{
 use crate::{
     publisher::PublishRequest,
     screen_capture::{CaptureFailure, LatestImage, PreviewDemand, ScreenCapture, ScreenSource},
-    system_audio::SystemAudio,
+    system_audio::wire::{self, AudioPlatform, SystemPlatform},
 };
 
 /// The whole preflight is bounded; a capture or loopback call that never
@@ -98,6 +98,25 @@ where
         Arc<LatestImage>,
     ) -> Result<Box<dyn PreflightCapture>, String>,
 {
+    run_with_platform(request, cancelled, budget, start_capture, &SystemPlatform)
+}
+
+/// The preflight body with both the capture and the audio platform injectable.
+fn run_with_platform<F>(
+    request: &PublishRequest,
+    cancelled: &AtomicBool,
+    budget: Duration,
+    start_capture: F,
+    platform: &dyn AudioPlatform,
+) -> Result<PreflightReport, String>
+where
+    F: FnOnce(
+        ScreenSource,
+        (u32, u32),
+        u32,
+        Arc<LatestImage>,
+    ) -> Result<Box<dyn PreflightCapture>, String>,
+{
     if cancelled.load(Ordering::SeqCst) {
         return Err(PREFLIGHT_CANCELLED.into());
     }
@@ -148,17 +167,17 @@ where
     }
     let mut audio_scope = None;
     if request.audio {
-        let scope = request
-            .audio_scope
-            .resolve(&request.source)
-            .map_err(|error| format!("Системный звук недоступен: {error}"))?;
-        // `SystemAudio::start` is itself bounded and waits for the endpoint to
-        // report readiness. The temporary capture is released immediately
-        // after; the live loopback keeps running untouched.
-        let audio = SystemAudio::start(scope)
-            .map_err(|error| format!("Системный звук недоступен: {error}"))?;
-        drop(audio);
-        audio_scope = Some(scope.describe());
+        // The same route the engine will start: a window stays an INCLUDE
+        // process scope and the monitor opens the original-session plan. A
+        // failed or unconfirmed plan returns here, before any restart.
+        let opened =
+            wire::open_request_audio(true, request.audio_scope, &request.source, platform)?;
+        if let Some(opened) = opened {
+            audio_scope = Some(opened.label.clone());
+            // `SystemAudio` joins its worker with its bounded timeout; the
+            // temporary mixer is retired on drop. Both are off the UI thread.
+            drop(opened);
+        }
     }
     if cancelled.load(Ordering::SeqCst) {
         return Err(PREFLIGHT_CANCELLED.into());
@@ -274,6 +293,56 @@ mod tests {
         let error = run(&request(), &cancelled, PREFLIGHT_BUDGET)
             .expect_err("a cancelled preflight must not open a device");
         assert!(error.contains("отменена"), "{error}");
+    }
+
+    struct UnconfirmedMonitor;
+
+    impl AudioPlatform for UnconfirmedMonitor {
+        fn open_scope(
+            &self,
+            _scope: crate::system_audio::CaptureScope,
+        ) -> Result<Box<dyn crate::system_audio::AudioProducer>, String> {
+            panic!("the monitor must not fall back to a single scope");
+        }
+
+        fn open_monitor(&self) -> Result<wire::MonitorPlanProducer, String> {
+            Err("Происхождение звука процесса PID 100 не подтверждено. Показ без звука.".into())
+        }
+    }
+
+    #[test]
+    fn an_unconfirmed_monitor_plan_fails_before_the_restart() {
+        use crate::screen_capture::CapturedImage;
+        use libwebrtc::video_frame::I420Buffer;
+
+        let mut request = request();
+        request.audio = true;
+        request.audio_scope = AudioScope::EverythingExceptSelf;
+        let cancelled = AtomicBool::new(false);
+        let error = run_with_platform(
+            &request,
+            &cancelled,
+            PREFLIGHT_BUDGET,
+            |_source, _target, _fps, latest| {
+                latest.publish(CapturedImage {
+                    width: 1920,
+                    height: 1080,
+                    i420: I420Buffer::new_black(1920, 1080),
+                    preview: None,
+                });
+                Ok(Box::new(TestCapture {
+                    latest: latest.clone(),
+                }) as Box<dyn PreflightCapture>)
+            },
+            &UnconfirmedMonitor,
+        )
+        .expect_err("an unconfirmed monitor plan must fail the preflight");
+        assert!(error.contains("Происхождение звука"), "{error}");
+        assert!(error.contains("без звука"), "{error}");
+        assert!(
+            !error.contains("Всё устройство"),
+            "the failure must not describe a device capture: {error}"
+        );
     }
 
     #[test]

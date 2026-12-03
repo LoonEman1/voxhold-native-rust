@@ -59,9 +59,10 @@ impl Retirer {
 impl Drop for Retirer {
     fn drop(&mut self) {
         // Dropping the sender closes the queue; the stopper thread drains it
-        // and exits. Sources only reach `fallback` if the thread could not be
-        // created or has gone away, in which case this drop is still off the
-        // audio tick.
+        // and exits. Sources only reach `fallback` if that thread could not be
+        // created or has gone away. `clear` then drops them on whichever thread
+        // drops the producer, which is not guaranteed to be off the UI or audio
+        // thread; this is the rare fallback path, not the tick path.
         self.fallback.clear();
     }
 }

@@ -28,9 +28,10 @@ impl PreparedRoot {
     /// the UI or audio thread.
     pub fn discard(self) {
         let PreparedRoot { source, .. } = self;
-        // If the OS refuses a thread, `source` is dropped by the failed spawn
-        // path; this is still the rare failure case, and callers must not use
-        // `discard` on the audio thread.
+        // The source normally stops on the new thread. If the OS refuses to
+        // create that thread, the failed spawn drops the closure on the caller,
+        // and the closure drops `source` there. That rare path can therefore
+        // block the caller; callers must not use `discard` on the audio thread.
         let _ = thread::Builder::new()
             .name("voxhold-mixer-discard".into())
             .spawn(move || {
@@ -163,5 +164,72 @@ impl RootOpener {
             source,
             epoch,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::system_audio::{
+        mix::{CaptureSource, CaptureSourceFactory, MixErrorKind, OpenFailure, SourceOpenError},
+        timeline::BlockClock,
+    };
+
+    struct UnusedFactory;
+
+    impl CaptureSourceFactory for UnusedFactory {
+        fn open(
+            &mut self,
+            _root: u32,
+            _clock: BlockClock,
+            _session: Option<&AudioSessionSnapshot>,
+        ) -> Result<Box<dyn CaptureSource>, SourceOpenError> {
+            panic!("an exhausted epoch must fail before the factory");
+        }
+    }
+
+    fn opener(epochs: SharedEpochs) -> RootOpener {
+        RootOpener {
+            factory: Arc::new(Mutex::new(Box::new(UnusedFactory))),
+            epochs,
+            clock: BlockClock::new(0, 48_000),
+        }
+    }
+
+    #[test]
+    fn an_exhausted_epoch_fails_closed_before_the_factory() {
+        let epochs = Arc::new(Mutex::new(RequestEpochs {
+            global: u64::MAX,
+            roots: Default::default(),
+        }));
+        assert_eq!(current_epoch(&epochs, 1), u64::MAX);
+
+        let failure = opener(epochs.clone())
+            .open(1, None)
+            .expect_err("the exhausted counter must reject every request");
+        assert_eq!(
+            failure.error().kind,
+            MixErrorKind::SourceOpen(OpenFailure::Capture)
+        );
+        assert!(failure.error().detail.contains("исчерпан"));
+        assert_eq!(failure.error().root, 1);
+        assert_eq!(current_epoch(&epochs, 1), u64::MAX);
+    }
+
+    #[test]
+    fn a_poisoned_epoch_fails_closed_before_the_factory() {
+        let epochs = Arc::new(Mutex::new(RequestEpochs::default()));
+        let poison = epochs.clone();
+        let _ = thread::spawn(move || {
+            let _guard = poison.lock().expect("lock");
+            panic!("poison the epoch lock");
+        })
+        .join();
+        assert_eq!(current_epoch(&epochs, 1), u64::MAX);
+
+        let failure = opener(epochs)
+            .open(1, None)
+            .expect_err("a poisoned counter must reject every request");
+        assert!(failure.error().detail.contains("исчерпан"));
     }
 }

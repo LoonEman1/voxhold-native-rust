@@ -140,6 +140,24 @@ impl CapturePlan {
         self.notices.is_empty()
     }
 
+    /// Notices that make automatic publication unsafe. Rejecting a verified
+    /// re-output is the only expected notice: the original sessions remain
+    /// publishable, and the copy is deliberately outside the plan. Every other
+    /// notice means an unknown origin, shared process or unknown ancestry, so
+    /// the caller must fail instead of publishing a guessed mix.
+    pub fn blocking_notices(&self) -> impl Iterator<Item = PlanNotice> + '_ {
+        self.notices
+            .iter()
+            .copied()
+            .filter(|notice| !matches!(notice, PlanNotice::ExcludedReoutput { .. }))
+    }
+
+    /// The plan has at least one root and no boundary that needs a live
+    /// diagnosis. A rejected re-output does not block the original roots.
+    pub fn is_publishable(&self) -> bool {
+        !self.is_empty() && self.blocking_notices().next().is_none()
+    }
+
     /// Active audio existed, but no safe root could be planned.
     pub fn has_missing_audio(&self) -> bool {
         self.notices.contains(&PlanNotice::NoPlannedAudio)
@@ -624,6 +642,11 @@ mod tests {
         assert_eq!(result.excluded_roots, vec![200]);
         assert_eq!(result.excluded_reoutput().collect::<Vec<_>>(), vec![200]);
         assert!(!result.is_confirmed());
+        assert!(
+            result.is_publishable(),
+            "a rejected re-output leaves the original roots publishable"
+        );
+        assert_eq!(result.blocking_notices().count(), 0);
     }
 
     #[test]
@@ -663,6 +686,7 @@ mod tests {
         assert_eq!(result.roots, vec![100]);
         assert!(result.has_unverified_origin(), "{result:?}");
         assert!(!result.is_confirmed());
+        assert!(!result.is_publishable(), "an unknown origin must block");
     }
 
     #[test]
@@ -742,6 +766,7 @@ mod tests {
         );
         assert_eq!(result.roots, vec![100]);
         assert!(result.has_shared_process(), "{result:?}");
+        assert!(!result.is_publishable(), "{result:?}");
         assert!(
             result
                 .notices
@@ -837,6 +862,7 @@ mod tests {
         );
         assert!(result.has_missing_creation_time(), "{result:?}");
         assert!(!result.is_confirmed(), "{result:?}");
+        assert!(!result.is_publishable(), "{result:?}");
     }
 
     #[test]

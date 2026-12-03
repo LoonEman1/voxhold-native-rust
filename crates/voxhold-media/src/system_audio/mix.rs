@@ -2,8 +2,8 @@
 //!
 //! The monitor scope captures one process-loopback client per safe root from a
 //! [`CapturePlan`](super::plan::CapturePlan) and mixes them into the one stereo
-//! 48 kHz track the publisher engine already consumes. This module is the
-//! mixer core only: it is not wired into `publisher::engine.rs`, and it never
+//! 48 kHz track the publisher engine already consumes. The publication wiring
+//! in [`super::wire`] resolves and starts this mixer; this module itself never
 //! falls back to a whole-device capture.
 //!
 //! Contract:
@@ -607,11 +607,20 @@ impl MultiSourceProducer {
 
     /// Stop one root, drop its queue and continue with the rest. Returns false
     /// when the root had no active capture. A previously failed root is removed
-    /// from the owned set even then, so the terminal/all-failed state can clear.
+    /// from the owned set even then, so the terminal/all-failed state can clear;
+    /// its status becomes `Closed` and no longer reports the old failure.
     pub fn remove_root(&mut self, root: u32) -> bool {
         self.invalidate_root(root);
         self.owned.remove(&root);
         let Some(track) = self.tracks.remove(&root) else {
+            // A root can be owned without a track after its open failed. An
+            // explicit removal closes that history instead of leaving it as a
+            // terminal failure the user already dismissed.
+            if let Some(status) = self.statuses.get_mut(&root) {
+                status.state = RootState::Closed;
+                status.failure = None;
+                status.failure_kind = None;
+            }
             if self.tracks.is_empty() {
                 self.clear_owned_if_empty();
             }

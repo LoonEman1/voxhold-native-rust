@@ -86,6 +86,30 @@ fn a_late_open_error_does_not_rearm_terminal_after_the_mix_is_empty() {
 }
 
 #[test]
+fn removing_a_failed_root_without_a_track_closes_its_status() {
+    let config = SharedConfig::default();
+    let opened = Log::default();
+    let stopped = Log::default();
+    {
+        let mut config = config.lock().expect("config");
+        config.failures.insert(2, "процесс недоступен".into());
+        config
+            .scripts
+            .insert(1, constant_packets(0, 6, 1_000, 1_000));
+    }
+    let mut producer = start(&[1], &config, &opened, &stopped).expect("start");
+    producer.add_root(2).expect_err("root 2 cannot open");
+    assert_eq!(producer.status(2).expect("root 2").state, RootState::Failed);
+
+    assert!(!producer.remove_root(2), "a failed root has no track");
+    let status = producer.status(2).expect("the closed status is kept");
+    assert_eq!(status.state, RootState::Closed);
+    assert!(status.failure.is_none(), "the dismissed failure is cleared");
+    assert!(status.failure_kind.is_none());
+    assert!(producer.failure().is_none(), "root 1 is still healthy");
+}
+
+#[test]
 fn record_open_error_marks_a_fresh_failure_once() {
     let config = SharedConfig::default();
     let opened = Log::default();

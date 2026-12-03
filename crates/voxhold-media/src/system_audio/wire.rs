@@ -8,9 +8,10 @@
 //! failed, empty or unconfirmed plan is an error, never a silent whole-device
 //! fallback.
 //!
-//! This slice resolves the plan when an attempt starts, and a restart starts a
-//! new attempt: it re-enumerates and rebuilds the plan. It does not refresh
-//! sessions during one live publication; live add/remove is the next slice.
+//! A monitor attempt resolves the plan when it starts, then keeps it live: the
+//! bounded [`super::refresh`] worker re-enumerates sessions and applies a root
+//! diff to the one mixer without blocking the UI or audio thread. Window and
+//! device scopes stay single captures, and a restart still re-enumerates.
 
 use super::{
     AudioProducer, AudioScope, CaptureScope, SystemAudio,
@@ -62,9 +63,11 @@ pub(crate) trait AudioPlatform {
     fn open_monitor(&self) -> Result<MonitorPlanProducer, String>;
 }
 
-/// An opened monitor mix together with the plan that produced it.
+/// An opened monitor mix together with the plan that produced it. Production
+/// wraps the mixer in [`RefreshProducer`](super::refresh::RefreshProducer); the
+/// fakes used by the route tests can hand the bare mixer.
 pub(crate) struct MonitorPlanProducer {
-    pub producer: MultiSourceProducer,
+    pub producer: Box<dyn AudioProducer>,
     pub plan: CapturePlan,
 }
 
@@ -235,7 +238,7 @@ pub(crate) fn open_route(
                 .map_err(|error| format!("Системный звук недоступен: {error}"))?;
             let label = plan_label(&opened.plan);
             Ok(OpenedAudio {
-                producer: Box::new(opened.producer),
+                producer: opened.producer,
                 label,
                 kind: AudioKind::MonitorPlan(opened.plan),
             })
@@ -262,7 +265,8 @@ fn open_monitor_plan() -> Result<MonitorPlanProducer, String> {
     let source = SystemSessionSource;
     let snapshot = source.capture_snapshot()?;
     let local_image = super::enumerator::local_image_name();
-    let resolved = resolve_plan(&snapshot, std::process::id(), local_image.as_deref())?;
+    let local_pid = std::process::id();
+    let resolved = resolve_plan(&snapshot, local_pid, local_image.as_deref())?;
 
     let mut factory = ProcessLoopbackFactory::new()
         .with_process_tree_provider(super::enumerator::fresh_process_tree);
@@ -270,8 +274,18 @@ fn open_monitor_plan() -> Result<MonitorPlanProducer, String> {
         factory.expect(session.clone());
     }
     let producer = start_plan(&resolved, Box::new(factory))?;
+    let active = producer.roots().collect();
+    let (refresh, commands) = super::refresh::MonitorRefresh::spawn(
+        Box::new(source),
+        local_pid,
+        local_image,
+        producer.opener(),
+        active,
+        super::refresh::REFRESH_INTERVAL,
+    );
+    let producer = super::refresh::RefreshProducer::new(producer, refresh, commands);
     Ok(MonitorPlanProducer {
-        producer,
+        producer: Box::new(producer),
         plan: resolved.plan,
     })
 }

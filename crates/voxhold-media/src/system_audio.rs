@@ -167,6 +167,14 @@ pub trait AudioProducer: Send {
     fn next_block(&mut self) -> Option<Vec<i16>>;
     fn failure(&self) -> Option<String>;
     fn dropped(&self) -> u64;
+
+    /// One non-terminal, user-visible notice gathered since the previous call.
+    /// A monitor refresh uses it when it cannot confirm a new source; the
+    /// already confirmed sources keep playing. The default producer has no
+    /// such notice, so existing scopes and fakes stay unchanged.
+    fn take_notice(&mut self) -> Option<String> {
+        None
+    }
 }
 
 struct Shared {
@@ -394,6 +402,10 @@ pub mod process_tree;
 pub mod mix;
 /// Pure common clock shared by every mixer source.
 pub mod timeline;
+
+/// Live refresh of the monitor plan: a bounded worker re-enumerates sessions,
+/// rebuilds the plan and hands only confirmed root changes to the one mixer.
+pub(crate) mod refresh;
 
 /// Publication wiring: monitor plan resolution and the explicit window/device
 /// routes. This is the only place that turns an `AudioScope` into an opened

@@ -157,7 +157,7 @@ impl AudioPlatform for FakePlatform {
         )
         .expect("the fake plan opens");
         Ok(MonitorPlanProducer {
-            producer,
+            producer: Box::new(producer),
             plan: self.plan.clone(),
         })
     }

@@ -539,6 +539,20 @@ impl Live {
                     error: error.map(str::to_owned),
                 });
             }
+            if let Event::Output {
+                applied,
+                audible,
+                working,
+                error,
+            } = &event
+            {
+                self.updates.push(VoiceUpdate::Output {
+                    applied: applied.clone(),
+                    audible: *audible,
+                    working: *working,
+                    error: error.map(str::to_owned),
+                });
+            }
             let speaking = controller.speaking.clone();
             let tracks = controller.connections_with_audio();
             let applied = controller.applied_audio.clone();

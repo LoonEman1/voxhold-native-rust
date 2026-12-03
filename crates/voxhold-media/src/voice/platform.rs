@@ -24,6 +24,8 @@ pub(super) fn unique_name_match(
 
 /// Legacy render ids (`index:name`) carry a WinMM label, which is usually the
 /// same as the ADM name. Prefer an exact name and only then a unique prefix.
+/// Only the stored prefix is accepted: a WinMM label can be truncated, while a
+/// longer saved name may not select a shorter current device by accident.
 /// Two matches are ambiguous: never open the first one.
 pub(super) fn unique_output_name_match(
     saved: &str,
@@ -89,10 +91,11 @@ impl PlatformAudio {
             }
         };
         if id.is_empty() {
-            let default = default_endpoint_guid(input);
-            return default
-                .and_then(|default| (0..count.max(0) as u16).find(|&index| guid(index) == default))
-                .or_else(|| (count > 0).then_some(0));
+            // The Windows default is resolved to its current GUID. If that
+            // query fails, do not guess index 0: the caller keeps the previous
+            // working path rather than opening a different device.
+            let default = default_endpoint_guid(input)?;
+            return (0..count.max(0) as u16).find(|&index| guid(index) == default);
         }
         // New settings store the Core Audio endpoint id from
         // `DRV_QUERYFUNCTIONINSTANCEID`; match it exactly before falling back

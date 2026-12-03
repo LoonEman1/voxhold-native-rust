@@ -33,7 +33,8 @@ use tokio_stream::StreamExt;
 use super::*;
 use crate::mixer::{BLOCK_SAMPLES, Bus, Mixer, PlayoutPhase, PlayoutStats, Source, SourcePool};
 use winmm_out::{
-    ChosenOutput, OpenSink, OutputDevice, Sink, WAVE_MAPPER, choose_output, output_devices,
+    ChosenOutput, OpenSink, OutputDevice, Sink, SwitchFailure, WAVE_MAPPER, choose_output,
+    output_devices,
 };
 
 /// 48 kHz mono, the same rate as the software capture and the tone.
@@ -431,8 +432,8 @@ pub(crate) struct Playout {
     /// default. This differs from the request when a legacy id was migrated or
     /// a removed selection fell back to the default.
     applied: Option<String>,
-    /// The saved non-empty id did not resolve, so the default was opened.
-    selected_missing: bool,
+    /// Why a saved non-empty id was replaced by the default, if it was.
+    selection_error: Option<&'static str>,
     /// Enumerates output devices. Injectable so switching and resolution can
     /// be driven with fake hardware in tests.
     devices: Arc<DeviceList>,
@@ -556,11 +557,16 @@ impl Playout {
         // A saved device that no longer resolves keeps the room audible on the
         // Windows default; the actual applied id is exposed to the caller so
         // the UI is not told the saved device is running.
-        let chosen = choose_output(device, &devices()).unwrap_or(ChosenOutput {
-            index: WAVE_MAPPER,
-            applied: None,
-        });
-        let selected_missing = device.is_some_and(|id| !id.is_empty()) && chosen.applied.is_none();
+        let (chosen, selection_error) = match choose_output(device, &devices()) {
+            Ok(chosen) => (chosen, None),
+            Err(reason) => (
+                ChosenOutput {
+                    index: WAVE_MAPPER,
+                    applied: None,
+                },
+                Some(reason),
+            ),
+        };
         let sink = open(chosen.index, PLAYOUT_RATE)?;
         let (sender, receiver) = sync_channel(SOURCE_CHANNEL * 8);
         let metrics = Arc::new(Metrics::default());
@@ -606,7 +612,7 @@ impl Playout {
                 blocks: 0,
             })),
             applied: chosen.applied,
-            selected_missing,
+            selection_error,
             devices,
         })
     }
@@ -616,10 +622,14 @@ impl Playout {
         self.applied.clone()
     }
 
-    /// True when the requested saved id did not resolve and the default was
-    /// opened instead.
-    pub(crate) fn selected_missing(&self) -> bool {
-        self.selected_missing
+    /// Why the requested saved id was replaced by the default, if it was.
+    pub(crate) fn selection_error(&self) -> Option<&'static str> {
+        self.selection_error
+    }
+
+    /// Resolve a request against the current device list without opening it.
+    pub(crate) fn resolve(&self, device: Option<&str>) -> Result<Option<String>, &'static str> {
+        choose_output(device, &(self.devices)()).map(|chosen| chosen.applied)
     }
 
     /// Switch the sink. The new device is opened on the media worker first, so
@@ -627,14 +637,20 @@ impl Playout {
     /// sink. Returns the stable id that was actually opened (`None` for the
     /// default); an unresolvable or ambiguous id is an error and leaves the old
     /// sink untouched.
-    pub(crate) fn switch_sink(&self, device: Option<&str>) -> Result<Option<String>, String> {
-        let chosen = choose_output(device, &(self.devices)())?;
-        let sink = (self.open)(chosen.index, PLAYOUT_RATE)?;
+    pub(crate) fn switch_sink(
+        &mut self,
+        device: Option<&str>,
+    ) -> Result<Option<String>, SwitchFailure> {
+        let chosen = choose_output(device, &(self.devices)()).map_err(SwitchFailure::Resolve)?;
+        let sink = (self.open)(chosen.index, PLAYOUT_RATE).map_err(SwitchFailure::Open)?;
         self.sender
             .try_send(Msg::Sink(sink))
-            .map_err(|_| "Микшер воспроизведения недоступен.".to_owned())?;
+            .map_err(|_| SwitchFailure::Open("Микшер воспроизведения недоступен.".to_owned()))?;
         // The new device has to prove itself from scratch; the old sink's age
-        // and written blocks must not carry over.
+        // and written blocks must not carry over. These fields describe the
+        // sink that is current now, so every later comparison sees the switch.
+        self.applied = chosen.applied.clone();
+        self.selection_error = None;
         if let Ok(mut stability) = self.stability.lock() {
             *stability = Stability {
                 since: Instant::now(),

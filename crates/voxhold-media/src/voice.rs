@@ -638,10 +638,14 @@ impl Session {
                 }
                 let error = if result.switched {
                     None
-                } else if result.audible {
-                    Some("Не удалось переключить устройство воспроизведения, прежнее работает.")
                 } else {
-                    Some("Не удалось переключить звук и восстановить прежнее устройство.")
+                    result.reason.or_else(|| {
+                        Some(if result.audible {
+                            "Не удалось переключить устройство воспроизведения, прежнее работает."
+                        } else {
+                            "Не удалось переключить звук и восстановить прежнее устройство."
+                        })
+                    })
                 };
                 events.push(Event::Output {
                     applied: result.applied,
@@ -739,11 +743,11 @@ impl Session {
             }
             if !result.switched {
                 events.push(Event::DeviceError {
-                    message: if result.audible {
+                    message: result.reason.unwrap_or(if result.audible {
                         "Не удалось переключить устройство воспроизведения, прежнее работает."
                     } else {
                         "Не удалось переключить звук и восстановить прежнее устройство."
-                    },
+                    }),
                 });
             }
         }
@@ -766,6 +770,7 @@ impl Session {
                 switched: false,
                 audible: self.audio.running(input),
                 applied: opened_id,
+                reason: None,
             };
         };
         let previous = if input {
@@ -791,6 +796,7 @@ impl Session {
                 switched: true,
                 audible: running,
                 applied: opened_id,
+                reason: None,
             };
         }
         if self.audio.apply(index, input, running) {
@@ -813,6 +819,7 @@ impl Session {
                 switched: true,
                 audible: running,
                 applied,
+                reason: None,
             };
         }
         // Restore the previous device by its GUID/name, not the saved numeric
@@ -835,6 +842,7 @@ impl Session {
             switched: false,
             audible,
             applied: audible.then_some(opened_id.clone()).flatten(),
+            reason: None,
         }
     }
 

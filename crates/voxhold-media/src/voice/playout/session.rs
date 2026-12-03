@@ -39,28 +39,38 @@ impl Session {
     /// a manual field write in the test.
     pub(crate) fn adopt_initial_playout(mut self, playout: Option<Playout>) -> Self {
         if let Some(playout) = playout {
-            let selected_missing = playout.selected_missing();
+            let selection_error = playout.selection_error();
             let applied = playout.applied();
             self.playout = Some(playout);
             self.software_playout = true;
             self.playout_mode = PlayoutMode::Software;
             self.playout_attempts.opened();
             self.last_playout_report = std::time::Instant::now() - Duration::from_secs(1);
-            if selected_missing {
+            let events = self.events.clone();
+            if let Some(message) = selection_error {
                 // The saved endpoint is gone or ambiguous: the default is
                 // audible, but the preference and the report must no longer
-                // claim the saved device.
+                // claim the saved device. The resolver's specific reason is
+                // preserved so duplicate names ask for a re-selection.
                 self.output.request(applied.clone());
                 self.output.confirmed(applied.clone());
                 self.controls.output = applied.clone();
-                let message = "Выбранное устройство воспроизведения недоступно, используется системное; выберите устройство повторно.";
-                let events = self.events.clone();
                 events.push(Event::DeviceError { message });
                 events.push(Event::Output {
                     applied,
                     audible: true,
                     working: true,
                     error: Some(message),
+                });
+            } else {
+                // Even a clean join reports the endpoint that is actually
+                // playing, so a legacy saved id can be replaced in the UI.
+                self.controls.output = applied.clone();
+                events.push(Event::Output {
+                    applied,
+                    audible: true,
+                    working: true,
+                    error: None,
                 });
             }
             self.attach_all_tracks();
@@ -116,11 +126,40 @@ impl Session {
                 switched: false,
                 audible: false,
                 applied: self.output.applied.clone(),
+                reason: None,
             };
         };
         let target = (!id.is_empty()).then(|| id.to_owned());
         let opened = self.output.applied.clone();
-        let switched = playout.switch_sink(target.as_deref());
+        if self.output.working {
+            // Every PTT/mute/settings `State` carries the saved string. A
+            // legacy `index:name` resolves to the endpoint already playing;
+            // that must not reopen and reset the same sink.
+            match playout.resolve(target.as_deref()) {
+                Ok(applied) if applied == self.output.applied => {
+                    return SwitchResult {
+                        switched: true,
+                        audible: playout.running(),
+                        applied,
+                        reason: None,
+                    };
+                }
+                Ok(_) => {}
+                Err(reason) => {
+                    return SwitchResult {
+                        switched: false,
+                        audible: playout.running(),
+                        applied: opened,
+                        reason: Some(reason),
+                    };
+                }
+            }
+        }
+        let switched = self
+            .playout
+            .as_mut()
+            .expect("the playout was checked above")
+            .switch_sink(target.as_deref());
         match switched {
             Ok(applied) => {
                 // The old sink's age and written blocks must not carry over to
@@ -137,12 +176,20 @@ impl Session {
                     switched: true,
                     audible: true,
                     applied,
+                    reason: None,
                 }
             }
-            Err(_) => SwitchResult {
+            Err(winmm_out::SwitchFailure::Resolve(reason)) => SwitchResult {
                 switched: false,
                 audible: self.playout.as_ref().is_some_and(Playout::running),
                 applied: opened,
+                reason: Some(reason),
+            },
+            Err(winmm_out::SwitchFailure::Open(_)) => SwitchResult {
+                switched: false,
+                audible: self.playout.as_ref().is_some_and(Playout::running),
+                applied: opened,
+                reason: None,
             },
         }
     }
@@ -335,11 +382,11 @@ impl Session {
         ) {
             Ok(playout) => {
                 let applied = playout.applied();
-                let selected_missing = playout.selected_missing();
+                let selection_error = playout.selection_error();
                 self.playout = Some(playout);
                 self.playout_mode = PlayoutMode::Software;
                 self.playout_reconnects = self.playout_reconnects.saturating_add(1);
-                if selected_missing {
+                if let Some(message) = selection_error {
                     // The saved endpoint is gone or ambiguous. Keep the default
                     // audible, but stop claiming the old device: persist the
                     // applied choice so the next resume does not retry it.
@@ -350,9 +397,15 @@ impl Session {
                         applied,
                         audible: true,
                         working: true,
-                        error: Some(
-                            "Выбранное устройство воспроизведения недоступно, используется системное; выберите устройство повторно.",
-                        ),
+                        error: Some(message),
+                    });
+                } else {
+                    self.controls.output = applied.clone();
+                    events.push(Event::Output {
+                        applied,
+                        audible: true,
+                        working: true,
+                        error: None,
                     });
                 }
                 self.attach_all_tracks();
@@ -397,12 +450,44 @@ impl Session {
         self.playout_attempts.to_adm();
         self.playout = None;
         self.detach_playout_tracks();
+        // The ADM fallback must play the selected output when it still exists;
+        // otherwise it plays the Windows default and reports that honestly.
+        let selected = self
+            .output
+            .selected
+            .clone()
+            .or_else(|| self.controls.output.clone())
+            .filter(|id| !id.is_empty());
+        let (index, applied) = crate::voice::output::adm_fallback_output(
+            selected.as_deref(),
+            |id| self.audio.resolve(id, false),
+            |index| self.audio.device_id(index, false),
+        );
         let started = if self.adm_calls_allowed() {
             self.audio.set_playout(true);
-            self.audio.start(false)
+            let selected_started = index.is_some_and(|index| {
+                self.audio.apply(index, false, false) && self.audio.start(false)
+            });
+            if selected_started {
+                true
+            } else {
+                // A failed selected endpoint must not silence the room: retry
+                // the default and report it as such.
+                if index.is_some() && self.audio.running(false) {
+                    let _ = self.audio.stop(false);
+                }
+                if let Some(default) = self.audio.resolve("", false) {
+                    let _ = self.audio.apply(default, false, false);
+                }
+                self.audio.start(false)
+            }
         } else {
             false
         };
+        let applied = started.then_some(applied).flatten();
+        self.output.request(applied.clone());
+        self.output.confirmed(applied.clone());
+        self.controls.output = applied.clone();
         let now = std::time::Instant::now();
         self.adm_retry.schedule(now, ADM_RETRY);
         self.adm_playout_started_at = now;
@@ -418,6 +503,14 @@ impl Session {
             reconnects: self.playout_reconnects,
             ..PlayoutStats::default()
         })));
+        events.push(Event::Output {
+            applied: applied.clone(),
+            audible: started,
+            working: started,
+            error: (!started).then_some(
+                "Микшер и системное воспроизведение не восстановились; звук комнаты недоступен.",
+            ),
+        });
         events.push(Event::DeviceError {
             message: match (cause, started) {
                 (_, false) => {

@@ -525,6 +525,46 @@ fn platform_adm_resolves_a_saved_endpoint_id() {
 }
 
 #[test]
+#[cfg(windows)]
+#[ignore = "opens the Windows audio device; run manually"]
+fn winmm_output_endpoint_ids_match_the_adm_playout_guids() {
+    let outputs: Vec<_> = crate::devices::list_devices()
+        .into_iter()
+        .filter(|device| !device.input)
+        .collect();
+    assert!(!outputs.is_empty(), "a render device is required");
+    let audio = PlatformAudio::new(false).expect("platform ADM");
+    for device in outputs {
+        assert!(
+            audio.resolve(&device.id, false).is_some(),
+            "the WinMM render endpoint must map to a Core Audio playout: {}",
+            device.id
+        );
+    }
+}
+
+#[test]
+fn the_adm_fallback_applies_the_saved_output_or_reports_the_default() {
+    let (index, applied) = output::adm_fallback_output(
+        Some("3:Speakers"),
+        |_| Some(2),
+        |index| (index == 2).then(|| "spk-guid".to_owned()),
+    );
+    assert_eq!(index, Some(2));
+    assert_eq!(applied.as_deref(), Some("spk-guid"));
+    assert_eq!(
+        output::adm_fallback_output(Some("3:Gone"), |_| None, |_| None),
+        (None, None),
+        "a missing selected endpoint must not be claimed as applied"
+    );
+    assert_eq!(
+        output::adm_fallback_output(None, |_| Some(0), |_| Some("x".into())),
+        (None, None),
+        "the system default is resolved at ADM start, not fixed here"
+    );
+}
+
+#[test]
 fn a_failed_rollback_keeps_the_output_request_pending() {
     let mut output = OutputState::new(Some("A".into()));
     assert!(!output.needs_switch(&Some("A".into())));

@@ -81,14 +81,32 @@ pub(super) struct OutputDevice {
 }
 
 impl OutputDevice {
-    /// The id new preferences store. It is also what an applied output event
-    /// reports, so the UI never claims a transient numeric index.
+    /// The id preferences store: the stable endpoint when the driver exposes
+    /// it, otherwise the legacy `index:name` pair. The legacy form is only a
+    /// resolution hint; its numeric part is never trusted on its own.
     pub(super) fn id(&self) -> String {
         self.endpoint
             .clone()
             .unwrap_or_else(|| format!("{}:{}", self.index, self.name))
     }
 }
+
+/// A switch that failed before a sink could be opened or queued. Resolution
+/// failures carry the user-facing reason so the session can report it instead
+/// of a generic "unavailable" notice.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SwitchFailure {
+    Resolve(&'static str),
+    Open(String),
+}
+
+pub(super) const OUTPUT_NAME_AMBIGUOUS: &str =
+    "Несколько устройств воспроизведения с одинаковым именем; выберите устройство повторно.";
+pub(super) const OUTPUT_PREFIX_AMBIGUOUS: &str =
+    "Не удалось однозначно определить устройство воспроизведения; выберите его повторно.";
+pub(super) const OUTPUT_NAME_MISSING: &str =
+    "В сохранённых настройках нет имени устройства воспроизведения; выберите его повторно.";
+pub(super) const OUTPUT_UNAVAILABLE: &str = "Выбранное устройство воспроизведения недоступно.";
 
 /// A resolved output. `applied` is the stable device id, or `None` for the
 /// Windows default. It is not necessarily the requested string: a legacy
@@ -107,7 +125,7 @@ pub(super) struct ChosenOutput {
 pub(super) fn choose_output(
     saved: Option<&str>,
     devices: &[OutputDevice],
-) -> Result<ChosenOutput, String> {
+) -> Result<ChosenOutput, &'static str> {
     let Some(saved) = saved.filter(|id| !id.is_empty()) else {
         return Ok(ChosenOutput {
             index: WAVE_MAPPER,
@@ -128,10 +146,7 @@ pub(super) fn choose_output(
         _ => saved,
     };
     if name.is_empty() {
-        return Err(
-            "В сохранённых настройках нет имени устройства воспроизведения; выберите его повторно."
-                .into(),
-        );
+        return Err(OUTPUT_NAME_MISSING);
     }
     let exact: Vec<_> = devices
         .iter()
@@ -145,12 +160,7 @@ pub(super) fn choose_output(
             });
         }
         [] => {}
-        _ => {
-            return Err(
-                "Несколько устройств воспроизведения с одинаковым именем; выберите устройство повторно."
-                    .into(),
-            );
-        }
+        _ => return Err(OUTPUT_NAME_AMBIGUOUS),
     }
     let prefix: Vec<_> = devices
         .iter()
@@ -161,11 +171,8 @@ pub(super) fn choose_output(
             index: device.index,
             applied: Some(device.id()),
         }),
-        [] => Err("Выбранное устройство воспроизведения недоступно.".into()),
-        _ => Err(
-            "Не удалось однозначно определить устройство воспроизведения; выберите его повторно."
-                .into(),
-        ),
+        [] => Err(OUTPUT_UNAVAILABLE),
+        _ => Err(OUTPUT_PREFIX_AMBIGUOUS),
     }
 }
 
@@ -455,9 +462,11 @@ mod tests {
             device(1, "Speakers", Some("endpoint-b")),
         ];
         for saved in ["0:Speakers", "Speakers", "Speak"] {
+            let error = choose_output(Some(saved), &devices)
+                .expect_err("two identical names must not pick one");
             assert!(
-                choose_output(Some(saved), &devices).is_err(),
-                "{saved} must not pick one of two identical names"
+                error == OUTPUT_NAME_AMBIGUOUS || error == OUTPUT_PREFIX_AMBIGUOUS,
+                "{saved} must report the duplicate-name cause"
             );
         }
     }
@@ -487,6 +496,16 @@ mod tests {
             device(1, "USB Headset B", None),
         ];
         assert!(choose_output(Some("9:USB Headset"), &ambiguous).is_err());
+    }
+
+    #[test]
+    fn an_empty_legacy_name_is_refused() {
+        let devices = [device(0, "Speakers", Some("endpoint-speakers"))];
+        assert_eq!(
+            choose_output(Some("0:"), &devices),
+            Err(OUTPUT_NAME_MISSING),
+            "an empty name cannot select the first row"
+        );
     }
 
     #[test]

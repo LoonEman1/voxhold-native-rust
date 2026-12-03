@@ -37,6 +37,12 @@ impl VoicePanel {
         }
     }
 
+    /// The room output endpoint the engine reported as applied. `None` is the
+    /// Windows default.
+    pub fn applied_output(&self) -> Option<String> {
+        self.controls.output.clone()
+    }
+
     /// Microphone DSP from the settings tab. Ranges match the web sliders and
     /// are clamped again in the media crate. The live settings path sends all
     /// values in one `apply_voice_prefs` snapshot; this helper keeps the

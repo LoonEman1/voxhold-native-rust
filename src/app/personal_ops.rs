@@ -522,14 +522,19 @@ impl Voxhold {
                     if s.active_settings == Some(SettingsKind::Personal)
                         && s.personal.as_ref().map(|panel| panel.dialog.generation) == generation
                     {
-                        let migrated = crate::voice_settings::migrate_saved_input(
+                        let migrated_input = crate::voice_settings::migrate_saved_input(
                             &s.voice_settings.prefs.input,
                             &devices,
                         );
+                        let migrated_output = crate::voice_settings::migrate_saved_output(
+                            &s.voice_settings.prefs.output,
+                            &devices,
+                        );
                         s.voice_settings.devices = devices;
-                        if let Some(id) = migrated {
+                        let mut changed = false;
+                        if let Some(id) = migrated_input {
                             s.voice_settings.prefs.input = id.clone();
-                            s.persist_voice(cx);
+                            changed = true;
                             // The live panel and the tab preview must follow
                             // the canonical endpoint id immediately.
                             #[cfg(feature = "voxhold-media")]
@@ -537,6 +542,17 @@ impl Voxhold {
                                 voice.update(cx, |panel, _| panel.select_input(Some(id)));
                             }
                             s.start_voice_preview(cx);
+                        }
+                        if let Some(id) = migrated_output {
+                            s.voice_settings.prefs.output = id.clone();
+                            changed = true;
+                            #[cfg(feature = "voxhold-media")]
+                            if let Some(voice) = &s.voice {
+                                voice.update(cx, |panel, _| panel.select_output(Some(id)));
+                            }
+                        }
+                        if changed {
+                            s.persist_voice(cx);
                         }
                     }
                     cx.notify();

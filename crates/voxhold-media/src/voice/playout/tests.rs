@@ -729,8 +729,16 @@ async fn the_fifth_failure_emits_one_message_and_a_final_report() {
 async fn switching_the_device_reports_an_unstable_sink() {
     let writes = Arc::new(Mutex::new(Vec::new()));
     let (open, _calls) = failing_then_open(0, writes);
-    let playout = Playout::start_with(None, open.clone()).expect("the first sink opens");
+    let devices: Arc<DeviceList> = Arc::new(|| {
+        vec![
+            output_device(0, "First", Some("endpoint-first")),
+            output_device(1, "Second", Some("endpoint-second")),
+        ]
+    });
+    let playout = Playout::start_with_devices(Some("endpoint-first"), devices, open.clone())
+        .expect("the first sink opens");
     let mut session = Session::test_headless(open).adopt_initial_playout(Some(playout));
+    session.output = OutputState::new(Some("endpoint-first".into()));
     let events = session.events.clone();
     wait_for_blocks(session.playout.as_ref().unwrap(), STABLE_BLOCKS);
     session
@@ -742,8 +750,8 @@ async fn switching_the_device_reports_an_unstable_sink() {
     assert_eq!(session.playout_attempts.phase(), PlayoutPhase::Stable);
     let _ = drain(&events);
 
-    let result = session.switch_playout("", &events);
-    assert!(result.switched, "the system device opens");
+    let result = session.switch_playout("endpoint-second", &events);
+    assert!(result.switched, "the second device opens");
     assert_eq!(
         session.playout_attempts.phase(),
         PlayoutPhase::Unstable,
@@ -762,7 +770,7 @@ async fn switching_the_device_reports_an_unstable_sink() {
 fn switching_the_sink_restarts_the_stability_window() {
     let writes = Arc::new(Mutex::new(Vec::new()));
     let (open, _) = failing_then_open(0, writes);
-    let playout = Playout::start_with(None, open).expect("opens");
+    let mut playout = Playout::start_with(None, open).expect("opens");
     wait_for_blocks(&playout, STABLE_BLOCKS);
     playout.test_rewind_start(STABLE_AFTER + Duration::from_millis(10));
     assert!(playout.stable(Instant::now()));
@@ -802,6 +810,63 @@ fn recording_factory(
         }
     });
     (Arc::new(open), calls)
+}
+
+#[tokio::test]
+async fn a_successful_switch_updates_the_reported_applied_endpoint() {
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let (open, _calls) = recording_factory(writes, None);
+    let devices: Arc<DeviceList> = Arc::new(|| {
+        vec![
+            output_device(0, "Old", Some("endpoint-old")),
+            output_device(1, "New", Some("endpoint-new")),
+        ]
+    });
+    let playout = Playout::start_with_devices(Some("endpoint-old"), devices, open.clone())
+        .expect("the old device opens");
+    let mut session = Session::test_headless(open).adopt_initial_playout(Some(playout));
+    session.output = OutputState::new(Some("endpoint-old".into()));
+    let events = session.events.clone();
+
+    let result = session.switch_playout("endpoint-new", &events);
+
+    assert!(result.switched);
+    assert_eq!(result.applied.as_deref(), Some("endpoint-new"));
+    assert_eq!(
+        session.playout.as_ref().unwrap().applied().as_deref(),
+        Some("endpoint-new"),
+        "the mixer reports the sink that is current after the switch"
+    );
+}
+
+#[tokio::test]
+async fn a_duplicate_legacy_switch_reports_the_reason_without_reopening() {
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let (open, calls) = recording_factory(writes, None);
+    let devices: Arc<DeviceList> = Arc::new(|| {
+        vec![
+            output_device(0, "Speakers", Some("endpoint-a")),
+            output_device(1, "Speakers", Some("endpoint-b")),
+        ]
+    });
+    let playout = Playout::start_with_devices(Some("endpoint-a"), devices, open.clone())
+        .expect("the exact endpoint opens");
+    let mut session = Session::test_headless(open).adopt_initial_playout(Some(playout));
+    session.output = OutputState::new(Some("endpoint-a".into()));
+    let events = session.events.clone();
+    let opened = calls.lock().unwrap().len();
+
+    let result = session.switch_playout("0:Speakers", &events);
+
+    assert!(!result.switched, "two devices still own the short name");
+    assert!(result.audible, "the old output keeps playing");
+    assert_eq!(result.applied.as_deref(), Some("endpoint-a"));
+    assert_eq!(
+        result.reason,
+        Some(crate::voice::winmm_out::OUTPUT_NAME_AMBIGUOUS),
+        "the duplicate-name cause reaches the notice"
+    );
+    assert_eq!(calls.lock().unwrap().len(), opened);
 }
 
 #[tokio::test]
@@ -846,7 +911,7 @@ fn a_removed_selection_opens_the_default_instead_of_a_guessed_index() {
     let playout = Playout::start_with_devices(Some("endpoint-gone"), devices, open)
         .expect("the default opens");
     assert_eq!(playout.applied(), None);
-    assert!(playout.selected_missing());
+    assert!(playout.selection_error().is_some());
     assert_eq!(
         &*calls.lock().unwrap(),
         &[WAVE_MAPPER],
@@ -862,8 +927,38 @@ fn an_empty_selection_resolves_the_windows_default() {
     let playout =
         Playout::start_with_devices(Some(""), devices, open).expect("the Windows default opens");
     assert_eq!(playout.applied(), None);
-    assert!(!playout.selected_missing());
+    assert!(playout.selection_error().is_none());
     assert_eq!(&*calls.lock().unwrap(), &[WAVE_MAPPER]);
+}
+
+#[tokio::test]
+async fn repeated_legacy_states_do_not_reopen_the_already_applied_output() {
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let (open, calls) = recording_factory(writes, None);
+    let devices: Arc<DeviceList> =
+        Arc::new(|| vec![output_device(0, "Speakers", Some("spk-guid"))]);
+    let playout = Playout::start_with_devices(Some("0:Speakers"), devices, open.clone())
+        .expect("the legacy id migrates and opens");
+    assert_eq!(playout.applied().as_deref(), Some("spk-guid"));
+    let serial = playout.serial();
+    let mut session = Session::test_headless(open).adopt_initial_playout(Some(playout));
+    session.output = OutputState::new(Some("spk-guid".into()));
+    let events = session.events.clone();
+    let opened = calls.lock().unwrap().len();
+
+    // A PTT/mute/settings State carries the saved legacy string every time.
+    for _ in 0..3 {
+        let result = session.switch_playout("0:Speakers", &events);
+        assert!(result.switched, "the endpoint is already applied");
+        assert_eq!(result.applied.as_deref(), Some("spk-guid"));
+    }
+
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        opened,
+        "the same sink must not be reopened or reset by a repeated State"
+    );
+    assert_eq!(session.playout.as_ref().unwrap().serial(), serial);
 }
 
 #[tokio::test]
@@ -948,6 +1043,28 @@ async fn the_adm_fallback_and_a_resume_never_reopen_a_removed_selection() {
     wait_until_dead(session.playout.as_ref().unwrap());
     session.tick_playout(&events);
     assert_eq!(session.playout_attempts.phase(), PlayoutPhase::AdmFallback);
+    assert_eq!(
+        session.controls.output, None,
+        "the ADM fallback did not keep the missing device as applied"
+    );
+    assert_eq!(session.output.applied, None);
+    let mut last_output = None;
+    while let Some(event) = events.poll(Duration::ZERO) {
+        if let Event::Output {
+            applied,
+            audible,
+            working,
+            ..
+        } = event
+        {
+            last_output = Some((applied, audible, working));
+        }
+    }
+    assert_eq!(
+        last_output,
+        Some((None, false, false)),
+        "the fallback reports the default instead of the missing device"
+    );
     let opened = calls.load(Ordering::SeqCst);
     session.resume_playout(&events);
     assert_eq!(

@@ -10,6 +10,9 @@ pub(super) struct SwitchResult {
     /// Device id that is actually open after the attempt. `None` means the
     /// Windows default endpoint. This is the applied value, not the request.
     pub(super) applied: Option<String>,
+    /// Specific resolution failure (duplicate name, missing device) so the
+    /// notice can ask for a re-selection instead of saying "unavailable".
+    pub(super) reason: Option<&'static str>,
 }
 
 /// Selected output, confirmed endpoint and whether playout is actually known
@@ -87,6 +90,27 @@ pub(super) fn activate_saved_output(
             None
         }
     }
+}
+
+/// Pick the ADM target for a software-to-ADM fallback. The saved output is
+/// applied when it still resolves; a missing or ambiguous selection falls back
+/// to the Windows default and is reported as `None` so the UI does not keep
+/// claiming the old device.
+pub(super) fn adm_fallback_output(
+    selected: Option<&str>,
+    resolve: impl FnOnce(&str) -> Option<u16>,
+    device_id: impl FnOnce(u16) -> Option<String>,
+) -> (Option<u16>, Option<String>) {
+    let Some(selected) = selected.filter(|id| !id.is_empty()) else {
+        return (None, None);
+    };
+    let Some(index) = resolve(selected) else {
+        return (None, None);
+    };
+    (
+        Some(index),
+        device_id(index).or_else(|| Some(selected.to_owned())),
+    )
 }
 
 /// The platform ADM is stale when it is no longer initialized, when its

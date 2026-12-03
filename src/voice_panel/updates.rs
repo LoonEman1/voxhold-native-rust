@@ -164,6 +164,20 @@ impl VoicePanel {
                 // an earlier hot-unplug notice is stale now.
                 self.device_error = error.unwrap_or_default();
             }
+            VoiceUpdate::Output {
+                applied,
+                audible,
+                working,
+                error,
+            } => {
+                // The room path reports the endpoint it actually opened. Keep
+                // the live controls on that value so the next PTT/mute State
+                // does not send an obsolete `index:name` back.
+                if audible || working {
+                    self.controls.output = applied;
+                }
+                self.device_error = error.unwrap_or_default();
+            }
             VoiceUpdate::AudioMode(applied) => {
                 self.applied_audio = Some(applied);
                 // ADM has no numeric room gain: clear it while that path plays

@@ -53,7 +53,7 @@ use crate::{
         },
     },
     screen_capture::{LatestImage, PreviewDemand, PreviewStore, ScreenCapture},
-    system_audio::{AudioProducer, CHANNELS, SAMPLE_RATE, SystemAudio},
+    system_audio::{AudioProducer, CHANNELS, SAMPLE_RATE},
     video_encoder::{GpuEncoder, HardwareEncoderIdentity, open_gpu_encoder},
 };
 
@@ -281,6 +281,25 @@ pub enum BitrateSend {
     Closed,
 }
 
+/// Open the audio route of one attempt on the preparing thread. A failed,
+/// unconfirmed or empty monitor plan is returned here, before any whole-device
+/// capture or `stream.start`.
+fn prepare_audio(
+    request: &PublishRequest,
+    platform: &dyn crate::system_audio::wire::AudioPlatform,
+) -> Result<(Option<Box<dyn AudioProducer>>, Option<String>), String> {
+    let Some(opened) = crate::system_audio::wire::open_request_audio(
+        request.audio,
+        request.effective_audio_scope(),
+        &request.source,
+        platform,
+    )?
+    else {
+        return Ok((None, None));
+    };
+    Ok((Some(opened.producer), Some(opened.label)))
+}
+
 /// Non-blocking handle of one publishing engine. Dropping it releases the
 /// capture and closes the peer.
 pub struct PublisherEngine {
@@ -332,30 +351,13 @@ impl PublisherEngine {
         }
         // The loopback is opened before the engine reports itself ready, so
         // `stream.start` can carry the real `has_audio`. A missing endpoint is
-        // an explicit capability error, never a silent video-only stream. The
-        // effective scope is resolved here, on the preparation thread: a window
-        // becomes its process id and the whole-screen choice becomes an
-        // exclude-self process loopback. A legacy stored `Device` value is
-        // normalized by the same source-kind rule `change_to` uses. No failure
-        // falls back to the device.
-        let mut audio_scope = None;
-        let audio: Option<Box<dyn AudioProducer>> = if request.audio {
-            let scope = request
-                .effective_audio_scope()
-                .resolve(&request.source)
-                .map_err(|error| format!("Системный звук недоступен: {error}"))?;
-            match SystemAudio::start(scope) {
-                Ok(capture) => {
-                    audio_scope = Some(scope.describe());
-                    Some(Box::new(capture))
-                }
-                Err(error) => {
-                    return Err(format!("Системный звук недоступен: {error}"));
-                }
-            }
-        } else {
-            None
-        };
+        // an explicit capability error, never a silent video-only stream.
+        // The effective scope is normalized by source kind (legacy `Device`
+        // cannot widen a monitor or window request): a window becomes an
+        // INCLUDE process scope, and the monitor resolves and opens the
+        // original-session plan. No failure falls back to the device.
+        let (audio, audio_scope) =
+            prepare_audio(&request, &crate::system_audio::wire::SystemPlatform)?;
         if cancelled.load(Ordering::SeqCst) {
             return Err(PREP_CANCELLED.into());
         }
@@ -439,6 +441,28 @@ impl PublisherEngine {
             Box::new(SyntheticProducer::new(frame_size.0, frame_size.1, preview)),
             audio,
             None,
+            Arc::new(PreviewStore::default()),
+            true,
+            None,
+        )
+    }
+
+    /// Test entry point: the same synthetic publication with the audio platform
+    /// injectable. `prepare_audio` still runs the production route selection.
+    #[cfg(test)]
+    pub(crate) fn start_synthetic_with_audio_platform(
+        request: PublishRequest,
+        frame_size: (u32, u32),
+        platform: &dyn crate::system_audio::wire::AudioPlatform,
+    ) -> Result<Self, String> {
+        let (audio, audio_scope) = prepare_audio(&request, platform)?;
+        Self::spawn(
+            request,
+            Vec::new(),
+            "all".into(),
+            Box::new(SyntheticProducer::new(frame_size.0, frame_size.1, false)),
+            audio,
+            audio_scope,
             Arc::new(PreviewStore::default()),
             true,
             None,
@@ -1154,7 +1178,10 @@ mod loopback;
 mod bitrate_tests;
 
 #[cfg(test)]
-mod audio_tests;
+pub(crate) mod audio_tests;
+
+#[cfg(test)]
+mod audio_plan_tests;
 
 #[cfg(test)]
 mod capture_tests;

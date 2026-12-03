@@ -30,6 +30,12 @@
 //!   into interleaved 48 kHz i16 stereo without a new dependency.
 //! - `wasapi` owns COM, the endpoint or process-loopback client and the bounded
 //!   reopen on a device change or removal.
+//! - `mix` is the multi-process monitor mixer core: one bounded queue per planned
+//!   process root, one common 10 ms grid and one stereo output block.
+//! - `wire` resolves the monitor plan and the explicit window/device routes for
+//!   the publisher and its preflight. A monitor attempt starts the mixer; a
+//!   window stays a process-loopback INCLUDE; `Device` is only the explicit
+//!   compatibility choice. A failed or unconfirmed plan never falls back.
 
 use std::{
     collections::VecDeque,
@@ -83,7 +89,10 @@ pub enum AudioScope {
     Device,
     /// The process tree of the selected window. Requires a window source.
     WindowApplication,
-    /// The whole endpoint except this client's process tree.
+    /// The whole endpoint except this client's process tree. Publication
+    /// resolves this to the original-session [`plan::CapturePlan`] and mixes
+    /// those roots; the legacy exclude-self scope in [`AudioScope::resolve`] is
+    /// kept only for compatibility and is not opened by the publisher.
     EverythingExceptSelf,
 }
 
@@ -102,6 +111,11 @@ impl AudioScope {
     /// Resolve the user's choice against the source of the same attempt. A
     /// window scope without a window source is an explicit error instead of a
     /// whole-device capture.
+    ///
+    /// The publication path uses [`wire::route_for_with`] instead: the monitor
+    /// choice becomes a [`plan::CapturePlan`] there, while this method keeps
+    /// the legacy exclude-self result for compatibility and its tests. A
+    /// publication must never use that result as a silent mixer fallback.
     pub fn resolve(self, source: &ScreenSource) -> Result<CaptureScope, String> {
         self.resolve_with(source, platform::window_process_id)
     }
@@ -164,6 +178,14 @@ pub trait AudioProducer: Send {
     fn next_block(&mut self) -> Option<Vec<i16>>;
     fn failure(&self) -> Option<String>;
     fn dropped(&self) -> u64;
+
+    /// One non-terminal, user-visible notice gathered since the previous call.
+    /// A monitor refresh uses it when it cannot confirm a new source; the
+    /// already confirmed sources keep playing. The default producer has no
+    /// such notice, so existing scopes and fakes stay unchanged.
+    fn take_notice(&mut self) -> Option<String> {
+        None
+    }
 }
 
 struct Shared {
@@ -380,6 +402,31 @@ fn join_bounded(thread: JoinHandle<()>, timeout: Duration) {
 }
 
 mod format;
+
+/// Pure planning model for the monitor capture. Nothing here opens a device;
+/// the enumerator, mixer and `wire` module supply the runtime parts.
+pub mod plan;
+pub mod process_tree;
+
+/// Multi-process monitor mixer core. It consumes a `CapturePlan` and is started
+/// by `wire` for the publisher engine.
+pub mod mix;
+/// Pure common clock shared by every mixer source.
+pub mod timeline;
+
+/// Live refresh of the monitor plan: a bounded worker re-enumerates sessions,
+/// rebuilds the plan and hands only confirmed root changes to the one mixer.
+pub(crate) mod refresh;
+
+/// Publication wiring: monitor plan resolution and the explicit window/device
+/// routes. This is the only place that turns an `AudioScope` into an opened
+/// producer for the publisher and its preflight.
+pub(crate) mod wire;
+
+// The enumerator is crate-private; the plan/wiring surface exposes only what
+// the publisher and its preflight need.
+#[allow(dead_code)]
+pub(crate) mod enumerator;
 
 #[cfg(windows)]
 mod wasapi;

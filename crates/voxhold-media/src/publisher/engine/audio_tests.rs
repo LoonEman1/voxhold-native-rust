@@ -38,7 +38,7 @@ use crate::publisher::{Codec, PublishRequest, Quality, Resolution};
 use crate::screen_capture::{ScreenSource, SourceKind};
 use crate::system_audio::{AudioProducer, BLOCK_FRAMES, BLOCK_SAMPLES, CHANNELS, SAMPLE_RATE};
 
-mod audio_marker;
+pub(crate) mod audio_marker;
 mod decoded_copies;
 use audio_marker::{Burst, MarkerProducer, count_bursts};
 

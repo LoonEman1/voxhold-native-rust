@@ -671,6 +671,19 @@ impl Publisher {
                 cpu_available,
             } => self.on_encoder_lost(&message, cpu_available, now),
             EngineEvent::EncoderOpened(identity) => self.on_encoder_opened(identity, now),
+            EngineEvent::AudioNotice(message) => {
+                if message.is_empty() {
+                    return Vec::new();
+                }
+                // A local audio boundary is not an attempt failure: keep the
+                // track and the phase, show the one line while live.
+                self.status = message;
+                if self.phase == Phase::Live {
+                    vec![Outcome::State(self.sharing())]
+                } else {
+                    Vec::new()
+                }
+            }
             EngineEvent::Error(message) => self.fail_local(&message, now),
             EngineEvent::Closed => self.fail_local("Соединение трансляции закрыто.", now),
         }
@@ -1095,6 +1108,9 @@ mod live_change;
 pub mod preflight;
 mod reason;
 mod recovery;
+
+#[cfg(test)]
+mod plan_audio_test_support;
 
 #[cfg(test)]
 mod tests;

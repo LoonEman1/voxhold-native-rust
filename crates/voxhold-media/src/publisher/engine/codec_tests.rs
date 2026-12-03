@@ -366,6 +366,7 @@ async fn run(codec: Codec, with_audio: bool, change: Option<Quality>) -> Run {
                 }
                 EngineEvent::EncoderFailed { message, .. } => errors.push(message),
                 EngineEvent::EncoderOpened(_) => {}
+                EngineEvent::AudioNotice(_) => {}
                 EngineEvent::Error(message) => errors.push(message),
                 EngineEvent::Closed => errors.push("engine closed".into()),
             }

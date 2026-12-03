@@ -75,6 +75,16 @@ pub(crate) struct MarkerProducer {
 }
 
 impl MarkerProducer {
+    /// Create an immediately active producer for synchronous mixer tests.
+    pub(crate) fn new(bursts: Vec<Burst>, max_ms: u32) -> Self {
+        Self {
+            bursts,
+            frame: 0,
+            max_ms,
+            gate: None,
+        }
+    }
+
     /// Create a producer that starts only after the returned gate is set by
     /// the decoder reader. The script stays silent and its timeline stays at
     /// zero until then.

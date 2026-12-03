@@ -374,6 +374,54 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_monitor_plan_preflight_keeps_the_live_stream() {
+        let now = Instant::now();
+        let mut publisher = live_publisher(now);
+        let binding = binding(&publisher);
+        let attempt = publisher.sharing().attempt;
+        let confirmed = publisher.sharing().confirmed.clone();
+        let mut next = codec_request(changed(), Codec::Vp8);
+        next.audio = true;
+        next.audio_scope = AudioScope::EverythingExceptSelf;
+        publisher.preflight_started(1);
+        let mut pending = PendingRestart::start_with(binding.clone(), now, 1, next.clone(), |_| {
+            Err("Системный звук недоступен: Происхождение звука процесса PID 100 не подтверждено. Показ без звука.".into())
+        })
+        .expect("the preflight thread starts");
+        let event = poll_ready(&mut pending);
+        let outcomes = finish_preflight(
+            &mut publisher,
+            &binding,
+            &binding,
+            allowed(),
+            event,
+            1,
+            next,
+            now,
+        );
+        assert!(
+            !outcomes.iter().any(|outcome| matches!(
+                outcome,
+                PublisherOutcome::Send(_)
+                    | PublisherOutcome::StartEngine { .. }
+                    | PublisherOutcome::StopEngine
+            )),
+            "a failed monitor plan must not stop or replace the live attempt: {outcomes:?}"
+        );
+        let sharing = publisher.sharing();
+        assert_eq!(sharing.phase, Phase::Live);
+        assert_eq!(sharing.attempt, attempt);
+        assert_eq!(sharing.confirmed, confirmed);
+        assert!(
+            sharing
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("Происхождение звука")),
+            "the monitor-plan reason reaches the dialog: {sharing:?}"
+        );
+    }
+
+    #[test]
     fn a_restart_whose_confirmed_display_is_missing_never_stops_the_live_stream() {
         use crate::screen_capture::{
             CapturerMonitor, MonitorIdentity, MonitorRect, ResolveError, resolve_monitor,

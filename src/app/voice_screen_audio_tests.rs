@@ -86,7 +86,10 @@ async fn the_monitor_scope_is_fixed_and_audio_is_off_by_default(cx: &mut TestApp
         assert!(
             panel
                 .test_audio_scope_sentence()
-                .contains("кроме процессов Voxhold"),
+                .contains("исходные звуковые сессии приложений")
+                && panel
+                    .test_audio_scope_sentence()
+                    .contains("FxSound/Voicemeeter"),
             "{}",
             panel.test_audio_scope_sentence()
         );

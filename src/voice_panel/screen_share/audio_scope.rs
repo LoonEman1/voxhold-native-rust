@@ -2,21 +2,22 @@
 //!
 //! The scope follows the source kind; it is not a separate user choice in the
 //! normal picker. A window captures the process tree of that window, a monitor
-//! captures the default endpoint except this client. Both are process loopback
-//! scopes (`Windows 10 build 20348+` or Windows 11); the endpoint fallback is
-//! not offered because it would publish the room voice and the player back to
-//! the viewers.
+//! captures the original application sessions selected by the monitor capture
+//! plan (with live refresh during the share). Both use process loopback
+//! (`Windows 10 build 20348+` or Windows 11); the endpoint fallback is not
+//! offered because it would publish the room voice and the player back to the
+//! viewers.
 
 use super::*;
 use voxhold_media::system_audio::AudioScope;
 
 pub(super) const WINDOW_LABEL: &str = "Звук этого приложения";
-pub(super) const EXCLUDE_LABEL: &str = "Системный звук без Voxhold";
+pub(super) const EXCLUDE_LABEL: &str = "Звук приложений без Voxhold";
 
 pub(super) const WINDOW_SENTENCE: &str =
     "Захватываются процессы выбранного окна через Windows process loopback. Дочерние процессы входят в дерево; если приложение выводит звук в общем процессе браузера, отделить одну вкладку этим способом нельзя. Если Windows не поддерживает process loopback, запуск завершится ошибкой.";
 pub(super) const EXCLUDE_SENTENCE: &str =
-    "Захватывается весь звук устройства вывода, кроме процессов Voxhold. Внешний микшер может снова вывести голос комнаты или плеер в системный звук; для отдельной игры выберите её окно. Если Windows не поддерживает process loopback, запуск завершится ошибкой, а не переходом на весь звук устройства.";
+    "Захватываются исходные звуковые сессии приложений (включая новые во время эфира): голос комнаты и плеер Voxhold не попадут, известный повторный вывод FxSound/Voicemeeter исключается. Если Windows не поддерживает process loopback, запуск завершится ошибкой, а не переходом на весь звук устройства.";
 
 /// The only scope of one source kind. A legacy saved `Device` value is read
 /// compatibly and recalculated to this value before a request is built.

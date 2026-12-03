@@ -176,6 +176,11 @@ pub(super) async fn audio_loop(
             return;
         }
         let captured = producer.next_block();
+        if let Some(notice) = producer.take_notice() {
+            // A monitor refresh boundary is a local notice, never a terminal
+            // audio failure: the confirmed sources keep playing.
+            events.push(EngineEvent::AudioNotice(notice));
+        }
         let dropped = producer.dropped();
         counters.dropped.store(dropped, Ordering::Relaxed);
         block = program.next(captured, dropped, &counters);

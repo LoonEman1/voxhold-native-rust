@@ -325,6 +325,7 @@ mod tests {
             "FxSound.exe",
             "C:\\Program Files\\Voicemeeter\\voicemeeter.exe",
             "VOICEMEETER8X64.EXE",
+            "VOICEMEETER8.EXE",
             "voicemeeter_x64.exe",
             "voicemeeterpro.exe",
             "voicemeeterpro_x64.exe",

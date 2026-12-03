@@ -172,6 +172,7 @@ fn the_monitor_plan_keeps_game_and_music_and_drops_known_mixers() {
         node(300, 0, Some("fxsound.exe"), Some(300)),
         node(400, 0, Some("voicemeeter_x64.exe"), Some(400)),
         node(500, 0, Some("voicemeeterpro_x64.exe"), Some(500)),
+        node(600, 0, Some("voicemeeter8.exe"), Some(600)),
     ]);
     let raws = [
         raw(1, 100, Some("C:\\Games\\game.exe")),
@@ -187,13 +188,18 @@ fn the_monitor_plan_keeps_game_and_music_and_drops_known_mixers() {
             500,
             Some("C:\\Program Files\\VB\\Voicemeeter\\voicemeeterpro_x64.exe"),
         ),
+        raw(
+            6,
+            600,
+            Some("C:\\Program Files\\VB\\Voicemeeter\\voicemeeter8.exe"),
+        ),
     ];
     let snapshot = snapshot_of(&raws, tree);
 
     let resolved = resolve_plan(&snapshot, 999, Some("voxhold-native-rust.exe"))
         .expect("a known mixer copy is a supported configuration");
     assert_eq!(resolved.plan.roots, vec![100, 200]);
-    assert_eq!(resolved.plan.excluded_roots, vec![300, 400, 500]);
+    assert_eq!(resolved.plan.excluded_roots, vec![300, 400, 500, 600]);
     assert_eq!(resolved.plan.blocking_notices().count(), 0);
     assert_eq!(
         resolved

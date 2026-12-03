@@ -14,7 +14,7 @@ use super::*;
 use voxhold_media::system_audio::AudioScope;
 
 pub(super) const WINDOW_LABEL: &str = "Звук этого приложения";
-pub(super) const EXCLUDE_LABEL: &str = "Системный звук без Voxhold";
+pub(super) const EXCLUDE_LABEL: &str = "Звук приложений без Voxhold";
 pub(super) const DEVICE_LABEL: &str = "Всё устройство вывода";
 
 pub(super) const WINDOW_SENTENCE: &str =

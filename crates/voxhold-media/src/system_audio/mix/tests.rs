@@ -925,3 +925,4 @@ fn a_source_read_failure_drops_only_that_root_and_is_reported() {
 mod factory;
 mod lifecycle;
 mod markers;
+mod runtime;

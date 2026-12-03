@@ -35,8 +35,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fmt,
-    sync::{Arc, Mutex, mpsc},
-    thread,
+    sync::{Arc, Mutex},
 };
 
 use super::{
@@ -47,6 +46,12 @@ use super::{
         BlockClock, StampPolicy, TimedBlock, Timeline, align_block, monotonic_clock, monotonic_now,
     },
 };
+
+mod open;
+pub use open::{PreparedRoot, RootOpenFailure, RootOpener};
+use open::{RequestEpochs, SharedEpochs, current_epoch};
+mod retire;
+pub(crate) use retire::Retirer;
 
 /// A short 2.5 ms ramp. It is applied per source, not across the whole mix, so
 /// a start or stop cannot hide a duplicate from another source.
@@ -61,7 +66,8 @@ const MAX_PENDING_ERRORS: usize = 16;
 pub enum OpenFailure {
     /// The process-loopback client failed to open.
     Capture,
-    /// The planned process identity no longer matches its creation time.
+    /// The planned process identity no longer matches its creation time, or no
+    /// expected session was supplied.
     IdentityChanged,
     /// A fresh process snapshot could not be produced, so PID reuse cannot be
     /// ruled out.
@@ -195,9 +201,10 @@ pub trait CaptureSource: Send {
 /// production adapter is [`ProcessLoopbackFactory`].
 ///
 /// `session` is the identity proven for a runtime add. When it is `None`, the
-/// factory uses its pre-registered identity for the root. Either way the
-/// factory must only request that root and must never substitute a whole-device
-/// capture.
+/// factory uses its pre-registered identity for the root. A root with no proven
+/// session in either place is `IdentityChanged`; a missing or failing fresh
+/// snapshot provider is `SnapshotUnavailable`. The factory must only request
+/// that root and must never substitute a whole-device capture.
 pub trait CaptureSourceFactory: Send {
     fn open(
         &mut self,
@@ -205,48 +212,6 @@ pub trait CaptureSourceFactory: Send {
         clock: BlockClock,
         session: Option<&AudioSessionSnapshot>,
     ) -> Result<Box<dyn CaptureSource>, SourceOpenError>;
-}
-
-/// A capture that has already been opened but is not yet mixed. It owns the source, so it can be produced on a worker thread and inserted later.
-pub struct PreparedRoot {
-    root: u32,
-    source: Box<dyn CaptureSource>,
-}
-
-impl PreparedRoot {
-    pub fn root(&self) -> u32 {
-        self.root
-    }
-}
-
-/// Cloneable handle for opening roots away from the producer and audio thread; `open` may block for the adapter timeout.
-#[derive(Clone)]
-pub struct RootOpener {
-    factory: Arc<Mutex<Box<dyn CaptureSourceFactory>>>,
-    clock: BlockClock,
-}
-
-impl RootOpener {
-    /// Open one root; call on a worker thread and hand the result to [`MultiSourceProducer::insert_root`].
-    pub fn open(
-        &self,
-        root: u32,
-        session: Option<&AudioSessionSnapshot>,
-    ) -> Result<PreparedRoot, MixError> {
-        let mut factory = self.factory.lock().map_err(|_| MixError {
-            kind: MixErrorKind::SourceOpen(OpenFailure::Capture),
-            root,
-            detail: "Фабрика захвата недоступна.".into(),
-        })?;
-        let source = factory
-            .open(root, self.clock, session)
-            .map_err(|error| MixError {
-                kind: MixErrorKind::SourceOpen(error.kind),
-                root,
-                detail: error.detail,
-            })?;
-        Ok(PreparedRoot { root, source })
-    }
 }
 
 struct Track {
@@ -431,54 +396,10 @@ impl FadeOut {
     }
 }
 
-/// Stops retired sources on a dedicated thread. Sending is non-blocking, so
-/// `next_block` and `remove_root` never wait for a WASAPI join.
-struct Retirer {
-    sender: Option<mpsc::Sender<Box<dyn CaptureSource>>>,
-    fallback: Vec<Box<dyn CaptureSource>>,
-}
-
-impl Retirer {
-    fn new() -> Self {
-        let (sender, receiver) = mpsc::channel::<Box<dyn CaptureSource>>();
-        let spawned = thread::Builder::new()
-            .name("voxhold-mixer-retire".into())
-            .spawn(move || {
-                while let Ok(mut source) = receiver.recv() {
-                    source.stop();
-                }
-            });
-        // If the OS refuses a thread, keep the source in the fallback list and
-        // release it when the producer itself is dropped, never on the tick.
-        Self {
-            sender: spawned.ok().map(|_| sender),
-            fallback: Vec::new(),
-        }
-    }
-
-    fn retire(&mut self, mut source: Box<dyn CaptureSource>) {
-        if let Some(sender) = &self.sender {
-            match sender.send(source) {
-                Ok(()) => return,
-                Err(error) => source = error.0,
-            }
-        }
-        self.fallback.push(source);
-    }
-}
-
-impl Drop for Retirer {
-    fn drop(&mut self) {
-        // Dropping the sender closes the queue; the stopper thread drains it
-        // and exits. Sources only reach `fallback` if the thread could not be
-        // created, in which case this drop is still off the audio tick.
-        self.fallback.clear();
-    }
-}
-
 /// One `AudioProducer` for the whole monitor mix.
 pub struct MultiSourceProducer {
     factory: Arc<Mutex<Box<dyn CaptureSourceFactory>>>,
+    epochs: SharedEpochs,
     clock: BlockClock,
     timeline: Timeline,
     tracks: BTreeMap<u32, Track>,
@@ -498,7 +419,10 @@ impl MultiSourceProducer {
     /// silently different route.
     ///
     /// Roots are opened sequentially, and a process-loopback open can wait for
-    /// its bounded readiness timeout. Call this off the UI and audio threads.
+    /// its bounded readiness timeout (about three seconds per root). An identity
+    /// mismatch can additionally stop an already opened capture for up to about
+    /// two seconds, so one root can take roughly five seconds. Call this off the
+    /// UI and audio threads.
     pub fn start(
         plan: &CapturePlan,
         factory: Box<dyn CaptureSourceFactory>,
@@ -522,6 +446,7 @@ impl MultiSourceProducer {
     ) -> Result<Self, MixError> {
         let mut producer = Self {
             factory: Arc::new(Mutex::new(factory)),
+            epochs: Arc::new(Mutex::new(RequestEpochs::default())),
             clock,
             timeline: Timeline::new(start_frame),
             tracks: BTreeMap::new(),
@@ -546,22 +471,31 @@ impl MultiSourceProducer {
     ///
     /// This is the synchronous convenience path: it opens a process-loopback
     /// client and may block for the adapter's bounded readiness timeout (about
-    /// three seconds). Use [`Self::opener`] plus [`Self::insert_root`] to do the
-    /// open on a worker thread. Never call either open path from the UI thread or
+    /// three seconds), plus up to about two seconds if an identity mismatch
+    /// stops an already opened capture — roughly five seconds worst case. Use
+    /// [`Self::opener`] plus [`Self::insert_root`] to do the open on a worker
+    /// thread. Never call either open path from the UI thread or
     /// [`AudioProducer::next_block`].
     pub fn add_root(&mut self, root: u32) -> Result<(), MixError> {
+        if self.tracks.contains_key(&root) {
+            return Ok(());
+        }
         self.open_and_insert(root, None)
     }
 
     /// Identity-aware synchronous add for a root that was not present in the
     /// initial plan. The session lets the production factory prove a fresh PID
-    /// without pre-registering it. Still blocks during capture open; use the
+    /// without pre-registering it. Still blocks during capture open and possible
+    /// stop on identity mismatch (roughly five seconds worst case); use the
     /// opener/insert split from a worker when that matters.
     pub fn add_root_with_session(
         &mut self,
         root: u32,
         session: AudioSessionSnapshot,
     ) -> Result<(), MixError> {
+        if self.tracks.contains_key(&root) {
+            return Ok(());
+        }
         self.open_and_insert(root, Some(&session))
     }
 
@@ -573,14 +507,25 @@ impl MultiSourceProducer {
     pub fn opener(&self) -> RootOpener {
         RootOpener {
             factory: self.factory.clone(),
+            epochs: self.epochs.clone(),
             clock: self.clock,
         }
     }
 
     /// Insert an already opened root. This never calls the factory and never
-    /// blocks on COM or a device; it is safe on the owner/audio thread.
+    /// blocks on COM or a device; it is safe on the owner/audio thread. A
+    /// prepared root whose request epoch was invalidated by a removal is
+    /// discarded off-thread and ignored.
     pub fn insert_root(&mut self, prepared: PreparedRoot) -> Result<(), MixError> {
-        let PreparedRoot { root, source } = prepared;
+        let PreparedRoot {
+            root,
+            source,
+            epoch,
+        } = prepared;
+        if epoch != current_epoch(&self.epochs, root) {
+            self.retirer.retire(source);
+            return Ok(());
+        }
         if self.tracks.contains_key(&root) {
             // The root started through another path first. Do not leak the
             // prepared capture; retire it off the tick.
@@ -609,10 +554,22 @@ impl MultiSourceProducer {
         Ok(())
     }
 
+    /// Discard a prepared capture without opening anything and without blocking
+    /// the caller. Use this when a worker result is not wanted or its request
+    /// became stale.
+    pub fn discard_prepared(&mut self, prepared: PreparedRoot) {
+        self.retirer.retire(prepared.source);
+    }
+
     /// Record an open failure produced by a worker-side [`RootOpener::open`].
-    /// The root stays owned so `failure()` can become terminal if it was the
-    /// only root.
-    pub fn record_open_error(&mut self, error: MixError) {
+    /// A failure whose request epoch was invalidated by a removal is ignored,
+    /// so a late worker error cannot re-arm terminal failure. Otherwise the root
+    /// stays owned so `failure()` can become terminal if it was the only root.
+    pub fn record_open_error(&mut self, failure: RootOpenFailure) {
+        let error = failure.error;
+        if failure.epoch != current_epoch(&self.epochs, error.root) {
+            return;
+        }
         if self.tracks.contains_key(&error.root) {
             self.push_error(error);
             return;
@@ -641,8 +598,12 @@ impl MultiSourceProducer {
     /// when the root had no active capture. A previously failed root is removed
     /// from the owned set even then, so the terminal/all-failed state can clear.
     pub fn remove_root(&mut self, root: u32) -> bool {
+        self.invalidate_root(root);
         self.owned.remove(&root);
         let Some(track) = self.tracks.remove(&root) else {
+            if self.tracks.is_empty() {
+                self.clear_owned_if_empty();
+            }
             return false;
         };
         let (dropped, late) = self.retire_track(track);
@@ -656,10 +617,23 @@ impl MultiSourceProducer {
         if self.tracks.is_empty() {
             // Removing the last healthy root is an intentional empty mix, even
             // if a failed root is still recorded in `statuses`. Do not turn
-            // that into a terminal failure.
-            self.owned.clear();
+            // that into a terminal failure, and invalidate every in-flight add.
+            self.clear_owned_if_empty();
         }
         true
+    }
+
+    fn invalidate_root(&mut self, root: u32) {
+        if let Ok(mut epochs) = self.epochs.lock() {
+            epochs.invalidate(root);
+        }
+    }
+
+    fn clear_owned_if_empty(&mut self) {
+        self.owned.clear();
+        if let Ok(mut epochs) = self.epochs.lock() {
+            epochs.clear_all();
+        }
     }
 
     pub fn status(&self, root: u32) -> Option<&RootStatus> {
@@ -736,10 +710,14 @@ impl MultiSourceProducer {
         root: u32,
         session: Option<&AudioSessionSnapshot>,
     ) -> Result<(), MixError> {
+        if self.tracks.contains_key(&root) {
+            return Ok(());
+        }
         match self.opener().open(root, session) {
             Ok(prepared) => self.insert_root(prepared),
-            Err(error) => {
-                self.record_open_error(error.clone());
+            Err(failure) => {
+                let error = failure.error.clone();
+                self.record_open_error(failure);
                 Err(error)
             }
         }

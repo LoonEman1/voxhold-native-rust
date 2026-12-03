@@ -1,0 +1,182 @@
+//! Runtime add/removal contracts: request epochs, stale prepared audits, and
+//! non-blocking discard.
+
+use std::sync::mpsc;
+
+use super::*;
+
+#[test]
+fn add_root_does_not_open_a_second_capture_for_an_active_root() {
+    let config = SharedConfig::default();
+    let opened = Log::default();
+    let stopped = Log::default();
+    {
+        let mut config = config.lock().expect("config");
+        config
+            .scripts
+            .insert(1, constant_packets(0, 6, 1_000, 1_000));
+    }
+    let mut producer = start(&[1], &config, &opened, &stopped).expect("start");
+    assert_eq!(*opened.lock().expect("open log"), vec![1]);
+
+    producer.add_root(1).expect("already active is a no-op");
+    assert_eq!(
+        *opened.lock().expect("open log"),
+        vec![1],
+        "an active root must not trigger another capture open"
+    );
+}
+
+#[test]
+fn a_stale_prepared_root_is_ignored_after_the_mix_becomes_empty() {
+    let config = SharedConfig::default();
+    let opened = Log::default();
+    let stopped = Log::default();
+    let (stop_tx, stop_rx) = mpsc::channel();
+    {
+        let mut config = config.lock().expect("config");
+        config.stop_events = Some(stop_tx);
+        config
+            .scripts
+            .insert(1, constant_packets(0, 6, 1_000, 1_000));
+        config.scripts.insert(2, constant_packets(0, 6, 0, 500));
+    }
+    let mut producer = start(&[1], &config, &opened, &stopped).expect("start");
+    let opener = producer.opener();
+    let prepared = opener.open(2, None).expect("worker opens root 2");
+
+    assert!(producer.remove_root(1));
+    producer
+        .insert_root(prepared)
+        .expect("stale insert is ignored");
+    assert_eq!(producer.roots().count(), 0);
+    assert!(producer.status(2).is_none());
+    wait_for_stop(&stop_rx, 2);
+}
+
+#[test]
+fn a_late_open_error_does_not_rearm_terminal_after_the_mix_is_empty() {
+    let config = SharedConfig::default();
+    let opened = Log::default();
+    let stopped = Log::default();
+    {
+        let mut config = config.lock().expect("config");
+        config
+            .scripts
+            .insert(1, constant_packets(0, 6, 1_000, 1_000));
+        config.failures.insert(3, "поздний отказ".into());
+    }
+    let mut producer = start(&[1], &config, &opened, &stopped).expect("start");
+    let failure = producer
+        .opener()
+        .open(3, None)
+        .expect_err("the configured open fails");
+    assert!(producer.remove_root(1));
+    assert!(producer.failure().is_none());
+    producer.record_open_error(failure);
+    assert!(
+        producer.failure().is_none(),
+        "a late error for a removed root must not re-arm terminal failure"
+    );
+    assert!(producer.status(3).is_none());
+    assert!(producer.take_error().is_none());
+}
+
+#[test]
+fn record_open_error_marks_a_fresh_failure_once() {
+    let config = SharedConfig::default();
+    let opened = Log::default();
+    let stopped = Log::default();
+    {
+        let mut config = config.lock().expect("config");
+        config
+            .scripts
+            .insert(1, constant_packets(0, 6, 1_000, 1_000));
+        config.failures.insert(3, "свежий отказ".into());
+    }
+    let mut producer = start(&[1], &config, &opened, &stopped).expect("start");
+    let failure = producer
+        .opener()
+        .open(3, None)
+        .expect_err("the configured open fails");
+    producer.record_open_error(failure);
+    let status = producer.status(3).expect("root 3 status");
+    assert_eq!(status.state, RootState::Failed);
+    assert_eq!(
+        status.failure_kind,
+        Some(MixErrorKind::SourceOpen(OpenFailure::Capture))
+    );
+    assert_eq!(producer.take_error().map(|error| error.root), Some(3));
+    assert!(producer.failure().is_none(), "root 1 is still healthy");
+}
+
+#[test]
+fn a_read_failure_after_audio_fades_from_the_first_frame() {
+    let config = SharedConfig::default();
+    let opened = Log::default();
+    let stopped = Log::default();
+    {
+        let mut config = config.lock().expect("config");
+        config
+            .scripts
+            .insert(1, constant_packets(0, 4, 1_000, -1_000));
+        config.read_failures.insert(
+            1,
+            ReadFailure {
+                after_polls: 1,
+                detail: "обрыв после первого блока".into(),
+            },
+        );
+    }
+    let mut producer = start(&[1], &config, &opened, &stopped).expect("start");
+    producer.next_block().expect("tick 0");
+    let fade = producer.next_block().expect("fade after the read failure");
+    assert!(
+        fade[0] > 0,
+        "the fade starts on the first frame instead of clicking"
+    );
+    assert_eq!(fade[RAMP_FRAMES * 2], 0);
+    assert!(producer.failure().is_some());
+}
+
+#[test]
+fn prepared_root_discard_stops_outside_the_caller() {
+    let config = SharedConfig::default();
+    let opened = Log::default();
+    let stopped = Log::default();
+    let (stop_tx, stop_rx) = mpsc::channel();
+    {
+        let mut config = config.lock().expect("config");
+        config.stop_events = Some(stop_tx);
+        config
+            .scripts
+            .insert(1, constant_packets(0, 6, 1_000, 1_000));
+        config.scripts.insert(2, constant_packets(0, 6, 0, 500));
+    }
+    let producer = start(&[1], &config, &opened, &stopped).expect("start");
+    let prepared = producer.opener().open(2, None).expect("open root 2");
+    prepared.discard();
+    wait_for_stop(&stop_rx, 2);
+    assert_eq!(producer.roots().collect::<Vec<_>>(), vec![1]);
+}
+
+#[test]
+fn discard_prepared_retires_without_inserting() {
+    let config = SharedConfig::default();
+    let opened = Log::default();
+    let stopped = Log::default();
+    let (stop_tx, stop_rx) = mpsc::channel();
+    {
+        let mut config = config.lock().expect("config");
+        config.stop_events = Some(stop_tx);
+        config
+            .scripts
+            .insert(1, constant_packets(0, 6, 1_000, 1_000));
+        config.scripts.insert(2, constant_packets(0, 6, 0, 500));
+    }
+    let mut producer = start(&[1], &config, &opened, &stopped).expect("start");
+    let prepared = producer.opener().open(2, None).expect("open root 2");
+    producer.discard_prepared(prepared);
+    wait_for_stop(&stop_rx, 2);
+    assert_eq!(producer.roots().collect::<Vec<_>>(), vec![1]);
+}

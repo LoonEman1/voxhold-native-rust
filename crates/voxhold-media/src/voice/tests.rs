@@ -487,6 +487,48 @@ fn platform_device_names_are_matched_only_when_unique() {
 }
 
 #[test]
+fn a_missing_default_guid_does_not_select_adm_index_zero() {
+    assert_eq!(
+        platform::default_index(None, ["guid-0".into()].into_iter()),
+        None
+    );
+    assert_eq!(
+        platform::default_index(Some("gone"), ["guid-0".into()].into_iter()),
+        None,
+        "an unknown default must not fall back to index zero"
+    );
+    assert_eq!(
+        platform::default_index(
+            Some("guid-1"),
+            ["guid-0".into(), "guid-1".into()].into_iter()
+        ),
+        Some(1)
+    );
+}
+
+#[test]
+fn a_legacy_output_name_uses_an_exact_match_before_a_prefix() {
+    let exact = platform::unique_output_name_match(
+        "Speakers",
+        [(0, "Speakers".into()), (1, "Speakers 2".into())].into_iter(),
+    );
+    assert_eq!(exact, Some(0), "the exact name is not a prefix ambiguity");
+    let prefix = platform::unique_output_name_match(
+        "USB Head",
+        [(0, "USB Headset".into()), (1, "Speakers".into())].into_iter(),
+    );
+    assert_eq!(prefix, Some(0), "one unique prefix migrates");
+    let duplicate = platform::unique_output_name_match(
+        "Speakers",
+        [(0, "Speakers".into()), (1, "Speakers".into())].into_iter(),
+    );
+    assert_eq!(
+        duplicate, None,
+        "duplicate render names must never pick the first one"
+    );
+}
+
+#[test]
 #[cfg(windows)]
 #[ignore = "opens the Windows audio device; run manually"]
 fn platform_adm_resolves_a_saved_endpoint_id() {
@@ -499,6 +541,72 @@ fn platform_adm_resolves_a_saved_endpoint_id() {
         audio.resolve(&device.id, true).is_some(),
         "the selected WinMM endpoint must map to a Core Audio input: {}",
         device.id
+    );
+}
+
+#[test]
+#[cfg(windows)]
+#[ignore = "opens the Windows audio device; run manually"]
+fn winmm_output_endpoint_ids_match_the_adm_playout_guids() {
+    let outputs: Vec<_> = crate::devices::list_devices()
+        .into_iter()
+        .filter(|device| !device.input)
+        .collect();
+    if outputs.is_empty() {
+        return;
+    }
+    let audio = PlatformAudio::new(false).expect("platform ADM");
+    for device in outputs {
+        let Some(index) = audio.resolve(&device.id, false) else {
+            panic!(
+                "the WinMM render endpoint must map to a Core Audio playout: {}",
+                device.id
+            );
+        };
+        assert_eq!(
+            audio.device_id(index, false).as_deref(),
+            Some(device.id.as_str()),
+            "the resolved ADM index must name the same endpoint id"
+        );
+    }
+}
+
+#[test]
+fn an_explicit_adm_system_default_reports_no_specific_endpoint() {
+    assert_eq!(
+        output::output_applied_id("", Some("default-guid".into())),
+        None,
+        "system default is not claimed as a specific GUID"
+    );
+    assert_eq!(
+        output::output_applied_id("0:Speakers", Some("spk-guid".into())),
+        Some("spk-guid".into())
+    );
+    assert_eq!(
+        output::output_applied_id("0:Speakers", None),
+        Some("0:Speakers".into()),
+        "an endpoint-less driver keeps the legacy id"
+    );
+}
+
+#[test]
+fn the_adm_fallback_applies_the_saved_output_or_reports_the_default() {
+    let (index, applied) = output::adm_fallback_output(
+        Some("3:Speakers"),
+        |_| Some(2),
+        |index| (index == 2).then(|| "spk-guid".to_owned()),
+    );
+    assert_eq!(index, Some(2));
+    assert_eq!(applied.as_deref(), Some("spk-guid"));
+    assert_eq!(
+        output::adm_fallback_output(Some("3:Gone"), |_| None, |_| None),
+        (None, None),
+        "a missing selected endpoint must not be claimed as applied"
+    );
+    assert_eq!(
+        output::adm_fallback_output(None, |_| Some(0), |_| Some("x".into())),
+        (None, None),
+        "the system default is resolved at ADM start, not fixed here"
     );
 }
 

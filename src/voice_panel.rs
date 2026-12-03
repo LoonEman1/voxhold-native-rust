@@ -109,6 +109,8 @@ pub struct VoicePanel {
     status: String,
     error: String,
     controls: Controls,
+    /// Applied endpoint report: outer `None` = no report, inner `None` = default.
+    applied_output: Option<Option<String>>,
     /// Saved room output percentage. The ADM path sends `None`; the software
     /// mixer and an unknown path keep the stored value.
     saved_output_gain: Option<f64>,
@@ -351,6 +353,7 @@ impl VoicePanel {
             error: String::new(),
             saved_output_gain: controls.output_gain,
             controls,
+            applied_output: None,
             applied_audio: None,
             self_muted: false,
             server_muted: false,

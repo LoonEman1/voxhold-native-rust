@@ -1,4 +1,4 @@
-use super::*;
+﻿use super::*;
 
 use std::sync::atomic::AtomicUsize;
 
@@ -37,14 +37,14 @@ impl Sink for FakeSink {
     fn close(&mut self) {}
 }
 
-fn good_sink(writes: Arc<Mutex<Vec<Vec<i16>>>>) -> Box<dyn Sink> {
+pub(super) fn good_sink(writes: Arc<Mutex<Vec<Vec<i16>>>>) -> Box<dyn Sink> {
     Box::new(FakeSink {
         writes,
         failed: false,
     })
 }
 
-fn failing_then_open(
+pub(super) fn failing_then_open(
     failures: usize,
     writes: Arc<Mutex<Vec<Vec<i16>>>>,
 ) -> (Arc<OpenSink>, Arc<AtomicUsize>) {
@@ -62,7 +62,7 @@ fn failing_then_open(
 
 /// A factory that always opens and whose sink reports failure immediately: it
 /// simulates a driver that accepts the handle and then dies.
-fn always_open_broken_sink() -> (Arc<OpenSink>, Arc<AtomicUsize>) {
+pub(super) fn always_open_broken_sink() -> (Arc<OpenSink>, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let worker_calls = calls.clone();
     let open: OpenSink = Box::new(move |_index, _rate| {
@@ -472,7 +472,7 @@ fn a_closed_tap_is_distinguishable_from_an_empty_one() {
     assert!(matches!(receiver.try_recv(), TapRead::Closed));
 }
 
-fn wait_for_blocks(playout: &Playout, min: u64) {
+pub(super) fn wait_for_blocks(playout: &Playout, min: u64) {
     let deadline = Instant::now() + Duration::from_secs(2);
     while playout.written_blocks() < min && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(2));
@@ -483,7 +483,7 @@ fn wait_for_blocks(playout: &Playout, min: u64) {
     );
 }
 
-fn wait_until_dead(playout: &Playout) {
+pub(super) fn wait_until_dead(playout: &Playout) {
     let deadline = Instant::now() + Duration::from_secs(2);
     while playout.running() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(2));
@@ -491,7 +491,7 @@ fn wait_until_dead(playout: &Playout) {
     assert!(!playout.running(), "the sink thread must stop");
 }
 
-fn drain(events: &Events) -> (u32, Option<PlayoutStats>) {
+pub(super) fn drain(events: &Events) -> (u32, Option<PlayoutStats>) {
     let mut errors = 0;
     let mut last = None;
     while let Some(event) = events.poll(Duration::ZERO) {
@@ -517,80 +517,18 @@ fn synthetic_track(id: &str) -> RtcAudioTrack {
     factory.create_audio_track(id, source)
 }
 
-/// Populate the headless peer's receiver inventory the way the server's offer
-/// does: a second peer advertises audio send tracks plus one video track, so
-/// `peer.receivers()` contains real receivers without ICE or a network. The
-/// video receiver exists so the diagnostics tests can prove `receivers` counts
-/// only audio, matching `has_inbound_audio`.
-async fn add_remote_audio_receivers(session: &Session, count: usize) {
-    use libwebrtc::{
-        media_stream_track::MediaStreamTrack,
-        peer_connection::{AnswerOptions, OfferOptions},
-        video_source::{VideoResolution, native::NativeVideoSource},
-    };
-
-    let factory = PeerConnectionFactory::default();
-    let remote = factory
-        .create_peer_connection(Default::default())
-        .expect("a remote offerer");
-    for index in 0..count {
-        let source = libwebrtc::audio_source::native::NativeAudioSource::new(
-            capture::source_options(),
-            capture::SAMPLE_RATE,
-            capture::CHANNELS,
-            0,
-        );
-        let track = factory.create_audio_track(&format!("remote-{index}"), source);
-        remote
-            .add_track(MediaStreamTrack::Audio(track), &["voxhold-voice"])
-            .expect("a remote audio track");
-    }
-    let video_source = NativeVideoSource::new(
-        VideoResolution {
-            width: 64,
-            height: 64,
-        },
-        true,
-    );
-    let video = factory.create_video_track("remote-video", video_source);
-    remote
-        .add_track(MediaStreamTrack::Video(video), &["voxhold-screen"])
-        .expect("a remote video track");
-    let offer = remote
-        .create_offer(OfferOptions::default())
-        .await
-        .expect("a remote offer");
-    remote
-        .set_local_description(offer.clone())
-        .await
-        .expect("a remote local description");
-    session
-        .peer
-        .set_remote_description(offer)
-        .await
-        .expect("the session applies the offer");
-    let answer = session
-        .peer
-        .create_answer(AnswerOptions::default())
-        .await
-        .expect("a session answer");
-    session
-        .peer
-        .set_local_description(answer)
-        .await
-        .expect("a session local description");
-}
-
-/// Attach the peer's audio receivers to the current mixer exactly as the
-/// production reattach path does, so the diagnostic counters can be checked.
-fn attach_remote_receivers(session: &mut Session) {
-    session.test_attach_all_tracks();
-}
-
 /// Builds a headless session whose first mixer uses the fake sink factory.
-fn session_with_mixer(open: Arc<OpenSink>) -> Session {
+pub(super) fn session_with_mixer(open: Arc<OpenSink>) -> Session {
     let playout = Playout::start_with(None, open.clone()).expect("the fake mixer opens");
     Session::test_headless(open).adopt_initial_playout(Some(playout))
+}
+
+pub(super) fn output_device(index: u32, name: &str, endpoint: Option<&str>) -> OutputDevice {
+    OutputDevice {
+        index,
+        name: name.to_owned(),
+        endpoint: endpoint.map(str::to_owned),
+    }
 }
 
 /// Aborted tasks finish on the runtime; a dropped-but-not-aborted handle would
@@ -799,8 +737,16 @@ async fn the_fifth_failure_emits_one_message_and_a_final_report() {
 async fn switching_the_device_reports_an_unstable_sink() {
     let writes = Arc::new(Mutex::new(Vec::new()));
     let (open, _calls) = failing_then_open(0, writes);
-    let playout = Playout::start_with(None, open.clone()).expect("the first sink opens");
+    let devices: Arc<DeviceList> = Arc::new(|| {
+        vec![
+            output_device(0, "First", Some("endpoint-first")),
+            output_device(1, "Second", Some("endpoint-second")),
+        ]
+    });
+    let playout = Playout::start_with_devices(Some("endpoint-first"), devices, open.clone())
+        .expect("the first sink opens");
     let mut session = Session::test_headless(open).adopt_initial_playout(Some(playout));
+    session.output = OutputState::new(Some("endpoint-first".into()));
     let events = session.events.clone();
     wait_for_blocks(session.playout.as_ref().unwrap(), STABLE_BLOCKS);
     session
@@ -812,8 +758,8 @@ async fn switching_the_device_reports_an_unstable_sink() {
     assert_eq!(session.playout_attempts.phase(), PlayoutPhase::Stable);
     let _ = drain(&events);
 
-    let result = session.switch_playout("", &events);
-    assert!(result.switched, "the system device opens");
+    let result = session.switch_playout("endpoint-second", &events);
+    assert!(result.switched, "the second device opens");
     assert_eq!(
         session.playout_attempts.phase(),
         PlayoutPhase::Unstable,
@@ -832,7 +778,7 @@ async fn switching_the_device_reports_an_unstable_sink() {
 fn switching_the_sink_restarts_the_stability_window() {
     let writes = Arc::new(Mutex::new(Vec::new()));
     let (open, _) = failing_then_open(0, writes);
-    let playout = Playout::start_with(None, open).expect("opens");
+    let mut playout = Playout::start_with(None, open).expect("opens");
     wait_for_blocks(&playout, STABLE_BLOCKS);
     playout.test_rewind_start(STABLE_AFTER + Duration::from_millis(10));
     assert!(playout.stable(Instant::now()));
@@ -855,119 +801,4 @@ fn switching_the_sink_restarts_the_stability_window() {
     wait_for_blocks(&playout, STABLE_BLOCKS);
     playout.test_rewind_start(STABLE_AFTER + Duration::from_millis(10));
     assert!(playout.stable(Instant::now()));
-}
-
-/// One sink switch reports the live peer receivers and attachment tasks. The
-/// immediate report already shows `blocks_written = 0` for the device that was
-/// just installed, and the worker reset keeps it per-sink afterwards.
-#[tokio::test]
-async fn a_switch_reports_live_path_counters_and_restarts_written_blocks() {
-    let writes = Arc::new(Mutex::new(Vec::new()));
-    let (open, _) = failing_then_open(0, writes);
-    let mut session = session_with_mixer(open);
-    add_remote_audio_receivers(&session, 2).await;
-    attach_remote_receivers(&mut session);
-    let events = session.events.clone();
-
-    let playout = session.playout.as_ref().unwrap();
-    wait_for_blocks(playout, STABLE_BLOCKS);
-    let before = playout.written_blocks();
-    let _ = drain(&events);
-
-    let result = session.switch_playout("", &events);
-    assert!(result.switched, "the system device opens");
-    let (_, last) = drain(&events);
-    let report = last.expect("the switch reports the new sink");
-    assert_eq!(report.receivers, 2, "both audio receivers are reported");
-    assert_eq!(
-        report.attachments, 2,
-        "each live receiver owns one attachment on a switch"
-    );
-    assert_eq!(
-        session.peer.receivers().len(),
-        3,
-        "the offer carries two audio receivers and one video receiver"
-    );
-    assert_eq!(
-        report.receivers, 2,
-        "the video receiver must not be counted as an audio path"
-    );
-    assert_eq!(
-        report.blocks_written, 0,
-        "the immediate switch report must not carry the old sink's proof"
-    );
-
-    let playout = session.playout.as_ref().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(1);
-    while playout.written_blocks() >= before && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    assert!(
-        playout.written_blocks() < before,
-        "a switch restarts blocks_written for the new sink"
-    );
-    wait_for_blocks(playout, STABLE_BLOCKS);
-}
-
-/// A resume opens a fresh mixer; the report must still name the current audio
-/// receivers and the reattached tasks instead of default zeros.
-#[tokio::test]
-async fn a_resume_reports_live_path_counters() {
-    let writes = Arc::new(Mutex::new(Vec::new()));
-    let (open, _) = failing_then_open(0, writes);
-    let mut session = session_with_mixer(open);
-    add_remote_audio_receivers(&session, 2).await;
-    attach_remote_receivers(&mut session);
-    let events = session.events.clone();
-    let _ = drain(&events);
-
-    assert!(
-        session.attempt_software_playout(&events, RecoveryCause::Resume),
-        "the fake factory opens a replacement mixer"
-    );
-    let (_, last) = drain(&events);
-    let report = last.expect("the resume reports the mixer");
-    assert_eq!(
-        report.receivers, 2,
-        "the audio receivers are still reported"
-    );
-    assert_eq!(
-        report.attachments, 2,
-        "a resume reattaches each live receiver once"
-    );
-    let playout = session.playout.as_ref().unwrap();
-    wait_for_blocks(playout, STABLE_BLOCKS);
-}
-
-/// The ADM fallback detaches the software tasks, so the final report must show
-/// zero attachments and a fresh (zero) sink counter while the peer still
-/// exposes its audio receivers.
-#[tokio::test]
-async fn an_adm_fallback_clears_attachments_and_blocks() {
-    let writes = Arc::new(Mutex::new(Vec::new()));
-    let (open, _) = failing_then_open(0, writes);
-    let mut session = session_with_mixer(open);
-    add_remote_audio_receivers(&session, 2).await;
-    attach_remote_receivers(&mut session);
-    let events = session.events.clone();
-    wait_for_blocks(session.playout.as_ref().unwrap(), STABLE_BLOCKS);
-    let _ = drain(&events);
-
-    let now = Instant::now();
-    for _ in 0..4 {
-        session.playout_attempts.record_failure(now);
-    }
-    session.playout.as_ref().unwrap().test_stop();
-    wait_until_dead(session.playout.as_ref().unwrap());
-    session.tick_playout(&events);
-    let (_, last) = drain(&events);
-    let report = last.expect("the fallback reports the dead mixer");
-    assert_eq!(report.phase, PlayoutPhase::AdmFallback);
-    assert!(!report.running);
-    assert_eq!(
-        report.receivers, 2,
-        "the peer still exposes audio receivers"
-    );
-    assert_eq!(report.attachments, 0, "the fallback detaches every task");
-    assert_eq!(report.blocks_written, 0, "no software sink is installed");
 }

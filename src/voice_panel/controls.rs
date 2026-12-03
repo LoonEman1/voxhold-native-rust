@@ -31,10 +31,18 @@ impl VoicePanel {
     /// moved the engine to a fallback endpoint before its notice was applied.
     pub fn select_output(&mut self, output: Option<String>) {
         self.controls.output = output.clone();
+        // The request is not an applied endpoint until the engine reports it.
+        self.applied_output = None;
         self.device_error.clear();
         if let Some(handle) = &self.handle {
             handle.select_output(output);
         }
+    }
+
+    /// The room output endpoint the engine reported as applied. The outer
+    /// `None` means no report yet; the inner `None` is the Windows default.
+    pub fn applied_output(&self) -> Option<Option<String>> {
+        self.applied_output.clone()
     }
 
     /// Microphone DSP from the settings tab. Ranges match the web sliders and

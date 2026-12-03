@@ -58,6 +58,15 @@ pub enum VoiceUpdate {
         input: Option<String>,
         error: Option<String>,
     },
+    /// The room output device actually applied after a switch, migration or
+    /// fallback. `applied` is `None` for the Windows default. The settings row
+    /// follows this value instead of the legacy saved string.
+    Output {
+        applied: Option<String>,
+        audible: bool,
+        working: bool,
+        error: Option<String>,
+    },
     /// The connection id this client was given on join. The roster can contain
     /// two connections of the same user, so the server-mute row must be found
     /// by this id, not by user id.
@@ -104,6 +113,7 @@ impl VoiceUpdate {
                     | (Self::Tracks(_), Self::Tracks(_))
                     | (Self::Streams(_), Self::Streams(_))
                     | (Self::InputApplied { .. }, Self::InputApplied { .. })
+                    | (Self::Output { .. }, Self::Output { .. })
                     | (Self::SelfConnection(_), Self::SelfConnection(_))
                     | (Self::AudioMode(_), Self::AudioMode(_))
                     | (Self::Playout(_), Self::Playout(_))

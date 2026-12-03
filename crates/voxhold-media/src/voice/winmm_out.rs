@@ -3,6 +3,12 @@
 //! Four 10 ms buffers at 48 kHz mono 16-bit; a buffer is only refilled after
 //! the driver reports `WHDR_DONE`, so the device clock paces the mixer. The
 //! same polling style is used by `capture::winmm` for the microphone.
+//!
+//! Live risk: resolution enumerates the device list, and `waveOutOpen` runs
+//! afterwards. Windows may reuse or reorder WinMM indexes between those two
+//! calls; a fake device list cannot reproduce that race. A post-open identity
+//! check is not available here, so live acceptance must cover a USB change
+//! between switching and opening.
 
 use std::{mem::size_of, ptr, thread::sleep, time::Duration};
 
@@ -66,31 +72,128 @@ unsafe extern "system" {
     fn waveOutGetDevCapsW(id: usize, caps: *mut WaveOutCaps, size: u32) -> u32;
 }
 
-/// `None` if the id names no current WinMM output. An empty id is the Windows
-/// default endpoint (`WAVE_MAPPER`), which Windows resolves at open time.
+/// Windows default endpoint. It is resolved by Windows at open time, so a
+/// changed default is followed without rewriting the saved preference.
 pub(super) const WAVE_MAPPER: u32 = 0xFFFF_FFFF;
 
+/// One current WinMM render endpoint. `endpoint` is the stable Core Audio id
+/// queried through `waveOutMessage`; `None` is the fallback for older drivers
+/// that do not answer the query.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct OutputDevice {
+    pub(super) index: u32,
+    pub(super) name: String,
+    pub(super) endpoint: Option<String>,
+}
+
+impl OutputDevice {
+    /// The id preferences store: the stable endpoint when the driver exposes
+    /// it, otherwise the legacy `index:name` pair. The legacy form is only a
+    /// resolution hint; its numeric part is never trusted on its own.
+    pub(super) fn id(&self) -> String {
+        self.endpoint
+            .clone()
+            .unwrap_or_else(|| format!("{}:{}", self.index, self.name))
+    }
+}
+
+/// A switch that failed before a sink could be opened or queued. Resolution
+/// failures carry the user-facing reason so the session can report it instead
+/// of a generic "unavailable" notice.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum SwitchFailure {
+    Resolve(&'static str),
+    Open(String),
+}
+
+pub(super) const OUTPUT_NAME_AMBIGUOUS: &str =
+    "Несколько устройств воспроизведения с одинаковым именем; выберите устройство повторно.";
+pub(super) const OUTPUT_PREFIX_AMBIGUOUS: &str =
+    "Не удалось однозначно определить устройство воспроизведения; выберите его повторно.";
+pub(super) const OUTPUT_NAME_MISSING: &str =
+    "В сохранённых настройках нет имени устройства воспроизведения; выберите его повторно.";
+pub(super) const OUTPUT_UNAVAILABLE: &str = "Выбранное устройство воспроизведения недоступно.";
+
+/// A resolved output. `applied` is the stable device id, or `None` for the
+/// Windows default. It is not necessarily the requested string: a legacy
+/// `index:name` is migrated to the current endpoint id when unambiguous.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ChosenOutput {
+    pub(super) index: u32,
+    pub(super) applied: Option<String>,
+}
+
+/// Resolve a saved output preference against a device list. New preferences
+/// store the endpoint id and match exactly. A legacy `index:name` (or a bare
+/// name) is matched by exact name and then by a unique prefix; the numeric
+/// index is never trusted because WinMM reuses and reorders it. Two identical
+/// names are ambiguous and must never silently open the first one.
+pub(super) fn choose_output(
+    saved: Option<&str>,
+    devices: &[OutputDevice],
+) -> Result<ChosenOutput, &'static str> {
+    let Some(saved) = saved.filter(|id| !id.is_empty()) else {
+        return Ok(ChosenOutput {
+            index: WAVE_MAPPER,
+            applied: None,
+        });
+    };
+    if let Some(device) = devices
+        .iter()
+        .find(|device| device.endpoint.as_deref() == Some(saved))
+    {
+        return Ok(ChosenOutput {
+            index: device.index,
+            applied: Some(device.id()),
+        });
+    }
+    let name = match saved.split_once(':') {
+        Some((index, name)) if index.parse::<u32>().is_ok() => name,
+        _ => saved,
+    };
+    if name.is_empty() {
+        return Err(OUTPUT_NAME_MISSING);
+    }
+    let exact: Vec<_> = devices
+        .iter()
+        .filter(|device| device.name == name)
+        .collect();
+    match exact.as_slice() {
+        [device] => {
+            return Ok(ChosenOutput {
+                index: device.index,
+                applied: Some(device.id()),
+            });
+        }
+        [] => {}
+        _ => return Err(OUTPUT_NAME_AMBIGUOUS),
+    }
+    let prefix: Vec<_> = devices
+        .iter()
+        .filter(|device| device.name.starts_with(name))
+        .collect();
+    match prefix.as_slice() {
+        [device] => Ok(ChosenOutput {
+            index: device.index,
+            applied: Some(device.id()),
+        }),
+        [] => Err(OUTPUT_UNAVAILABLE),
+        _ => Err(OUTPUT_PREFIX_AMBIGUOUS),
+    }
+}
+
+/// Resolve against the live WinMM list. `None` means the saved id names no
+/// current device (or is ambiguous), never a guessed numeric index.
 pub(super) fn resolve_output(id: &str) -> Option<u32> {
     if id.is_empty() {
         return Some(WAVE_MAPPER);
     }
-    let devices = output_devices();
-    if let Some((index, _)) = devices
-        .iter()
-        .find(|(index, name)| format!("{index}:{name}") == id)
-    {
-        return Some(*index);
-    }
-    let wanted = id.split_once(':').map(|(_, name)| name).unwrap_or(id);
-    let mut matches = devices
-        .iter()
-        .filter(|(_, name)| name == wanted)
-        .map(|(index, _)| *index);
-    let first = matches.next()?;
-    matches.next().is_none().then_some(first)
+    choose_output(Some(id), &output_devices())
+        .ok()
+        .map(|chosen| chosen.index)
 }
 
-fn output_devices() -> Vec<(u32, String)> {
+pub(super) fn output_devices() -> Vec<OutputDevice> {
     let mut devices = Vec::new();
     for index in 0..unsafe { waveOutGetNumDevs() } {
         let mut caps: WaveOutCaps = unsafe { std::mem::zeroed() };
@@ -102,7 +205,11 @@ fn output_devices() -> Vec<(u32, String)> {
                 .iter()
                 .position(|value| *value == 0)
                 .unwrap_or(caps.name.len());
-            devices.push((index, String::from_utf16_lossy(&caps.name[..end])));
+            devices.push(OutputDevice {
+                index,
+                name: String::from_utf16_lossy(&caps.name[..end]),
+                endpoint: crate::devices::output_endpoint_id(index),
+            });
         }
     }
     devices
@@ -329,5 +436,110 @@ impl Drop for WinOut {
             std::mem::forget(std::mem::take(&mut self.buffers));
             std::mem::forget(std::mem::take(&mut self.headers));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn device(index: u32, name: &str, endpoint: Option<&str>) -> OutputDevice {
+        OutputDevice {
+            index,
+            name: name.to_owned(),
+            endpoint: endpoint.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn an_empty_saved_output_is_the_windows_default() {
+        let chosen = choose_output(None, &[]).expect("the default needs no device");
+        assert_eq!(chosen.index, WAVE_MAPPER);
+        assert_eq!(chosen.applied, None);
+        let chosen = choose_output(Some(""), &[]).expect("an empty id is the default");
+        assert_eq!(chosen.index, WAVE_MAPPER);
+        assert_eq!(chosen.applied, None);
+    }
+
+    #[test]
+    fn two_identical_short_names_are_ambiguous_and_never_open_the_first() {
+        let devices = [
+            device(0, "Speakers", Some("endpoint-a")),
+            device(1, "Speakers", Some("endpoint-b")),
+        ];
+        for saved in ["0:Speakers", "Speakers", "Speak"] {
+            let error = choose_output(Some(saved), &devices)
+                .expect_err("two identical names must not pick one");
+            assert!(
+                error == OUTPUT_NAME_AMBIGUOUS || error == OUTPUT_PREFIX_AMBIGUOUS,
+                "{saved} must report the duplicate-name cause"
+            );
+        }
+    }
+
+    #[test]
+    fn a_legacy_index_permutation_resolves_by_its_unique_name() {
+        let devices = [
+            device(0, "Headset", Some("endpoint-headset")),
+            device(5, "Speakers", Some("endpoint-speakers")),
+        ];
+        let chosen = choose_output(Some("0:Speakers"), &devices).expect("unique name");
+        assert_eq!(chosen.index, 5, "the saved index is not trusted");
+        assert_eq!(chosen.applied.as_deref(), Some("endpoint-speakers"));
+        let chosen = choose_output(Some("Speakers"), &devices).expect("bare unique name");
+        assert_eq!(chosen.index, 5);
+    }
+
+    #[test]
+    fn a_unique_prefix_migrates_but_a_shared_prefix_does_not() {
+        let devices = [device(2, "USB Headset", Some("endpoint-usb"))];
+        let chosen = choose_output(Some("1:USB Head"), &devices).expect("unique prefix");
+        assert_eq!(chosen.index, 2);
+        assert_eq!(chosen.applied.as_deref(), Some("endpoint-usb"));
+
+        let ambiguous = [
+            device(0, "USB Headset A", None),
+            device(1, "USB Headset B", None),
+        ];
+        assert!(choose_output(Some("9:USB Headset"), &ambiguous).is_err());
+    }
+
+    #[test]
+    fn an_empty_legacy_name_is_refused() {
+        let devices = [device(0, "Speakers", Some("endpoint-speakers"))];
+        assert_eq!(
+            choose_output(Some("0:"), &devices),
+            Err(OUTPUT_NAME_MISSING),
+            "an empty name cannot select the first row"
+        );
+    }
+
+    #[test]
+    fn a_removed_selected_device_does_not_fall_back_to_its_numeric_index() {
+        let devices = [device(0, "Speakers", Some("endpoint-speakers"))];
+        assert!(
+            choose_output(Some("7:USB DAC"), &devices).is_err(),
+            "a missing device is a reason to report, not another device to open"
+        );
+        assert!(choose_output(Some("7"), &devices).is_err());
+    }
+
+    #[test]
+    fn an_exact_endpoint_id_wins_over_a_duplicate_name() {
+        let devices = [
+            device(0, "Speakers", Some("endpoint-a")),
+            device(1, "Speakers", Some("endpoint-b")),
+        ];
+        let chosen = choose_output(Some("endpoint-b"), &devices).expect("exact endpoint");
+        assert_eq!(chosen.index, 1);
+        assert_eq!(chosen.applied.as_deref(), Some("endpoint-b"));
+    }
+
+    #[test]
+    fn a_driver_without_endpoint_ids_keeps_the_legacy_id() {
+        let devices = [device(4, "Speakers", None)];
+        let chosen = choose_output(Some("0:Speakers"), &devices).expect("legacy name");
+        assert_eq!(chosen.index, 4);
+        assert_eq!(chosen.applied.as_deref(), Some("4:Speakers"));
     }
 }

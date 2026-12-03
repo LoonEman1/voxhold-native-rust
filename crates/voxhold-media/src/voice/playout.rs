@@ -32,7 +32,10 @@ use tokio_stream::StreamExt;
 
 use super::*;
 use crate::mixer::{BLOCK_SAMPLES, Bus, Mixer, PlayoutPhase, PlayoutStats, Source, SourcePool};
-use winmm_out::{OpenSink, Sink, WAVE_MAPPER, resolve_output};
+use winmm_out::{
+    ChosenOutput, OpenSink, OutputDevice, Sink, SwitchFailure, WAVE_MAPPER, choose_output,
+    output_devices,
+};
 
 /// 48 kHz mono, the same rate as the software capture and the tone.
 pub(crate) const PLAYOUT_RATE: u32 = 48_000;
@@ -426,7 +429,19 @@ pub(crate) struct Playout {
     /// counter when it installs a new device, so replacing the sink restarts the
     /// window and a new (possibly dead) device cannot inherit the old proof.
     stability: Arc<Mutex<Stability>>,
+    /// Stable id of the device that was actually opened; `None` is the Windows
+    /// default. This differs from the request when a legacy id was migrated or
+    /// a removed selection fell back to the default.
+    applied: Option<String>,
+    /// Why a saved non-empty id was replaced by the default, if it was.
+    selection_error: Option<&'static str>,
+    /// Enumerates output devices. Injectable so switching and resolution can
+    /// be driven with fake hardware in tests.
+    devices: Arc<DeviceList>,
 }
+
+/// Render-device enumeration seam shared by the initial open and later switches.
+pub(super) type DeviceList = dyn Fn() -> Vec<OutputDevice> + Send + Sync;
 
 #[derive(Clone, Copy, Debug)]
 struct Stability {
@@ -520,11 +535,39 @@ impl Playout {
     /// endpoint falls back to the Windows default so the room stays audible;
     /// the caller reports the applied choice through its normal output event.
     pub(crate) fn start_with(device: Option<&str>, open: Arc<OpenSink>) -> Result<Self, String> {
-        let index = device
-            .filter(|id| !id.is_empty())
-            .and_then(resolve_output)
-            .unwrap_or(WAVE_MAPPER);
-        let sink = open(index, PLAYOUT_RATE)?;
+        Self::start_with_list(device, Arc::new(output_devices), open)
+    }
+
+    /// Test-only constructor with a fake device list, so a removed selection or
+    /// a duplicate name is exercised without real hardware.
+    #[cfg(test)]
+    pub(crate) fn start_with_devices(
+        device: Option<&str>,
+        devices: Arc<DeviceList>,
+        open: Arc<OpenSink>,
+    ) -> Result<Self, String> {
+        Self::start_with_list(device, devices, open)
+    }
+
+    fn start_with_list(
+        device: Option<&str>,
+        devices: Arc<DeviceList>,
+        open: Arc<OpenSink>,
+    ) -> Result<Self, String> {
+        // A saved device that no longer resolves keeps the room audible on the
+        // Windows default; the actual applied id is exposed to the caller so
+        // the UI is not told the saved device is running.
+        let (chosen, selection_error) = match choose_output(device, &devices()) {
+            Ok(chosen) => (chosen, None),
+            Err(reason) => (
+                ChosenOutput {
+                    index: WAVE_MAPPER,
+                    applied: None,
+                },
+                Some(reason),
+            ),
+        };
+        let sink = open(chosen.index, PLAYOUT_RATE)?;
         let (sender, receiver) = sync_channel(SOURCE_CHANNEL * 8);
         let metrics = Arc::new(Metrics::default());
         // A freshly opened sink is running until the thread proves otherwise;
@@ -567,32 +610,54 @@ impl Playout {
             stability: Arc::new(Mutex::new(Stability {
                 since: Instant::now(),
             })),
+            applied: chosen.applied,
+            selection_error,
+            devices,
         })
+    }
+
+    /// Stable id of the device this sink opened, or `None` for the default.
+    pub(crate) fn applied(&self) -> Option<String> {
+        self.applied.clone()
+    }
+
+    /// Why the requested saved id was replaced by the default, if it was.
+    pub(crate) fn selection_error(&self) -> Option<&'static str> {
+        self.selection_error
+    }
+
+    /// Resolve a request against the current device list without opening it.
+    pub(crate) fn resolve(&self, device: Option<&str>) -> Result<Option<String>, &'static str> {
+        choose_output(device, &(self.devices)()).map(|chosen| chosen.applied)
     }
 
     /// Switch the sink. The new device is opened on the media worker first, so
     /// a failure can be rolled back by the caller without touching the old
-    /// sink. Returns whether the request was queued.
-    pub(crate) fn switch_sink(&self, device: Option<&str>) -> Result<(), String> {
-        let index = match device.filter(|id| !id.is_empty()) {
-            Some(id) => {
-                resolve_output(id).ok_or("Выбранное устройство воспроизведения недоступно.")?
-            }
-            None => WAVE_MAPPER,
-        };
-        let sink = (self.open)(index, PLAYOUT_RATE)?;
+    /// sink. Returns the stable id that was actually opened (`None` for the
+    /// default); an unresolvable or ambiguous id is an error and leaves the old
+    /// sink untouched.
+    pub(crate) fn switch_sink(
+        &mut self,
+        device: Option<&str>,
+    ) -> Result<Option<String>, SwitchFailure> {
+        let chosen = choose_output(device, &(self.devices)()).map_err(SwitchFailure::Resolve)?;
+        let sink = (self.open)(chosen.index, PLAYOUT_RATE).map_err(SwitchFailure::Open)?;
         self.sender
             .try_send(Msg::Sink(sink))
-            .map_err(|_| "Микшер воспроизведения недоступен.".to_owned())?;
+            .map_err(|_| SwitchFailure::Open("Микшер воспроизведения недоступен.".to_owned()))?;
         // The new device has to prove itself from scratch. Its per-sink block
         // counter is reset by the worker when the swap is installed, so the old
-        // sink's writes can never count toward the new proof.
+        // sink's writes can never count toward the new proof. These fields
+        // describe the sink that is current now, so every later comparison sees
+        // the switch.
+        self.applied = chosen.applied.clone();
+        self.selection_error = None;
         if let Ok(mut stability) = self.stability.lock() {
             *stability = Stability {
                 since: Instant::now(),
             };
         }
-        Ok(())
+        Ok(chosen.applied)
     }
 
     pub(crate) fn set_state(&self, mut state: MixState) {
@@ -770,5 +835,9 @@ fn run(
 
 mod session;
 
+#[cfg(test)]
+mod observability_tests;
+#[cfg(test)]
+mod output_tests;
 #[cfg(test)]
 mod tests;

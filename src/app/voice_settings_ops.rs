@@ -384,6 +384,21 @@ impl Voxhold {
         }
     }
 
+    /// The room endpoint the engine actually applied, if this build has media.
+    fn voice_applied_output(&self, cx: &Context<Self>) -> Option<Option<String>> {
+        #[cfg(feature = "voxhold-media")]
+        {
+            self.voice
+                .as_ref()
+                .and_then(|panel| panel.read(cx).applied_output())
+        }
+        #[cfg(not(feature = "voxhold-media"))]
+        {
+            let _ = cx;
+            None
+        }
+    }
+
     /// Start the WinMM level preview for the visible voice tab outside a call.
     /// The preview lives only as long as the tab. Endpoint resolution and WinMM
     /// enumeration run on the background executor: a slow device stack must not
@@ -583,6 +598,22 @@ impl Voxhold {
             self.voice_settings.device_error_shown.clear();
             self.load_voice_devices(cx);
             changed = true;
+        }
+        // The engine reports the endpoint it actually opened. Follow it while
+        // in a call so the settings row never keeps a legacy `index:name` (or a
+        // removed device) that the engine has already migrated or replaced.
+        // This correction runs on the voice meter tick, which only exists while
+        // the voice settings tab is open: with the tab closed, the persisted
+        // value is corrected when the tab is next opened, not at the event.
+        if in_call {
+            if let Some(applied) = self.voice_applied_output(cx) {
+                let applied = applied.unwrap_or_default();
+                if applied != self.voice_settings.prefs.output {
+                    self.voice_settings.prefs.output = applied;
+                    self.persist_voice(cx);
+                    changed = true;
+                }
+            }
         }
         if changed {
             cx.notify();

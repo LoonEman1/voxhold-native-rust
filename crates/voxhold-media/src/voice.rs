@@ -202,6 +202,9 @@ struct Session {
     /// Test-only guard: the headless session must never touch platform audio.
     #[cfg(test)]
     test_no_adm: bool,
+    /// Test-only injectable ADM playout for fallback/resume tests.
+    #[cfg(test)]
+    test_adm: Option<Arc<dyn platform::AdmPlayout>>,
     /// Suspend released the sink; only an explicit resume reopens it.
     playout_suspended: bool,
     /// Successful software-sink reopens in this session.
@@ -284,6 +287,14 @@ impl Session {
         if room_session {
             match Playout::start_with(controls.output.as_deref(), playout_open.clone()) {
                 Ok(started) => {
+                    // The saved id may be a legacy `index:name` migrated to the
+                    // current endpoint, or a removed device that fell back to
+                    // the Windows default. In both cases the stored preference
+                    // must describe the path that is actually open.
+                    // The missing/ambiguous report is emitted by
+                    // `adopt_initial_playout`, which every initial sink goes
+                    // through (including the headless tests).
+                    controls.output = started.applied();
                     audio.set_playout(false);
                     initial_playout = Some(started);
                     software_playout = true;
@@ -541,6 +552,8 @@ impl Session {
             adm_playout_started_at: std::time::Instant::now(),
             #[cfg(test)]
             test_no_adm: false,
+            #[cfg(test)]
+            test_adm: None,
             playout_suspended: false,
             playout_reconnects: 0,
             playout_open,
@@ -624,12 +637,20 @@ impl Session {
                     self.output.failed();
                     self.output_index = None;
                 }
+                if result.switched {
+                    // A legacy id was migrated to the endpoint actually opened.
+                    self.controls.output = result.applied.clone();
+                }
                 let error = if result.switched {
                     None
-                } else if result.audible {
-                    Some("Не удалось переключить устройство воспроизведения, прежнее работает.")
                 } else {
-                    Some("Не удалось переключить звук и восстановить прежнее устройство.")
+                    result.reason.or_else(|| {
+                        Some(if result.audible {
+                            "Не удалось переключить устройство воспроизведения, прежнее работает."
+                        } else {
+                            "Не удалось переключить звук и восстановить прежнее устройство."
+                        })
+                    })
                 };
                 events.push(Event::Output {
                     applied: result.applied,
@@ -722,13 +743,16 @@ impl Session {
                 self.output.failed();
                 self.output_index = None;
             }
+            if result.switched {
+                self.controls.output = result.applied.clone();
+            }
             if !result.switched {
                 events.push(Event::DeviceError {
-                    message: if result.audible {
+                    message: result.reason.unwrap_or(if result.audible {
                         "Не удалось переключить устройство воспроизведения, прежнее работает."
                     } else {
                         "Не удалось переключить звук и восстановить прежнее устройство."
-                    },
+                    }),
                 });
             }
         }
@@ -751,6 +775,7 @@ impl Session {
                 switched: false,
                 audible: self.audio.running(input),
                 applied: opened_id,
+                reason: None,
             };
         };
         let previous = if input {
@@ -776,10 +801,17 @@ impl Session {
                 switched: true,
                 audible: running,
                 applied: opened_id,
+                reason: None,
             };
         }
         if self.audio.apply(index, input, running) {
-            let applied = (!id.is_empty()).then(|| id.to_owned());
+            // Report the endpoint the ADM really opened, not an obsolete
+            // `index:name` that may point at another device later.
+            let applied = if input {
+                (!id.is_empty()).then(|| id.to_owned())
+            } else {
+                output::output_applied_id(id, self.audio.device_id(index, false))
+            };
             if input {
                 self.input_index = Some(index);
                 self.input_opened = applied.clone();
@@ -790,6 +822,7 @@ impl Session {
                 switched: true,
                 audible: running,
                 applied,
+                reason: None,
             };
         }
         // Restore the previous device by its GUID/name, not the saved numeric
@@ -812,6 +845,7 @@ impl Session {
             switched: false,
             audible,
             applied: audible.then_some(opened_id.clone()).flatten(),
+            reason: None,
         }
     }
 

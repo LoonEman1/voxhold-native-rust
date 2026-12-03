@@ -37,6 +37,8 @@ impl Session {
             adm_playout_started_at: now,
             #[cfg(test)]
             test_no_adm: true,
+            #[cfg(test)]
+            test_adm: None,
             playout_suspended: false,
             playout_reconnects: 0,
             playout_open: open,

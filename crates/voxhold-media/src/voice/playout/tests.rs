@@ -34,6 +34,12 @@ impl Sink for FakeSink {
         0
     }
 
+    fn wait_writable(&mut self, control: &WakeSignal, timeout: Duration) {
+        if !self.failed {
+            control.wait(timeout);
+        }
+    }
+
     fn close(&mut self) {}
 }
 
@@ -83,6 +89,7 @@ pub(super) fn test_clip(capacity: usize) -> (PlayoutClip, Receiver<Msg>, Arc<Met
         metrics: metrics.clone(),
         epochs: EpochTable::default(),
         owner: None,
+        wake: Arc::new(WakeSignal::new()),
     };
     (clip, receiver, metrics)
 }
@@ -239,14 +246,7 @@ fn a_stable_sink_clears_the_budget_so_a_single_later_failure_is_retried() {
     }
     let playout = harness.playout.as_ref().expect("the fourth open succeeded");
     assert_eq!(harness.recovery.failures(), 3);
-    let deadline = Instant::now() + Duration::from_millis(500);
-    while playout.written_blocks() < STABLE_BLOCKS && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(
-        playout.written_blocks() >= STABLE_BLOCKS,
-        "the fake sink accepted real blocks"
-    );
+    wait_for_blocks(playout, STABLE_BLOCKS);
     harness.now += STABLE_AFTER + Duration::from_millis(10);
     assert!(playout.stable(harness.now));
     harness.recovery.mark_stable();

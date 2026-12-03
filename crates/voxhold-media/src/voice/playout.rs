@@ -34,8 +34,8 @@ use tokio_stream::StreamExt;
 use super::*;
 use crate::mixer::{BLOCK_SAMPLES, Bus, Mixer, PlayoutPhase, PlayoutStats, Source, SourcePool};
 use winmm_out::{
-    ChosenOutput, OpenSink, OutputDevice, Sink, SwitchFailure, WAVE_MAPPER, choose_output,
-    output_devices,
+    ChosenOutput, OpenSink, OutputDevice, Sink, SwitchFailure, WAVE_MAPPER, WakeSignal,
+    choose_output, output_devices,
 };
 
 /// 48 kHz mono, the same rate as the software capture and the tone.
@@ -44,6 +44,13 @@ pub(crate) const PLAYOUT_RATE: u32 = 48_000;
 const SOURCE_CHANNEL: usize = 8;
 /// How often the playout thread publishes its counters.
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(250);
+/// Idle silence pacing when the sink is still writable.
+const IDLE_WAIT: Duration = Duration::from_millis(10);
+/// Bounded wait when all sink buffers are in flight with the driver.
+const BLOCKED_WAIT: Duration = Duration::from_millis(50);
+/// Maximum consecutive time the driver may keep buffers in flight without
+/// completing one before the sink is declared stalled for recovery.
+const STALL_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Software-sink reopen budget. Each failed open *and* each sink that opened
 /// but died before proving stability spends one attempt; the fifth failure
 /// switches the session to the ADM fallback instead of retrying forever.
@@ -374,6 +381,7 @@ pub(crate) struct Playout {
     /// Non-blocking shutdown signal; `Drop` sets it instead of sending on a
     /// possibly full channel.
     stop: Arc<AtomicBool>,
+    wake: Arc<WakeSignal>,
     thread: Option<std::thread::JoinHandle<()>>,
     /// Proof window of the current sink. The worker resets the per-sink block
     /// counter and installs the generation when it replaces the device, so
@@ -408,14 +416,19 @@ pub(crate) struct PlayoutClip {
     metrics: Arc<Metrics>,
     epochs: EpochTable,
     owner: Option<PlayoutOwner>,
+    wake: Arc<WakeSignal>,
 }
 
 impl PlayoutClip {
     fn send(&self, message: Msg) -> bool {
         match self.sender.try_send(message) {
-            Ok(()) => true,
+            Ok(()) => {
+                self.wake.signal();
+                true
+            }
             Err(TrySendError::Full(_)) => {
                 self.metrics.queue_dropped.fetch_add(1, Ordering::Relaxed);
+                self.wake.signal();
                 true
             }
             Err(TrySendError::Disconnected(_)) => false,
@@ -439,7 +452,9 @@ impl PlayoutClip {
         // dropped frame: a full channel would otherwise keep the mixer source
         // (and the finished attachment) forever. A closed playout has nothing
         // to remove.
-        let _ = self.sender.send(Msg::Remove(track_id.to_owned(), epoch));
+        if self.sender.send(Msg::Remove(track_id.to_owned(), epoch)).is_ok() {
+            self.wake.signal();
+        }
     }
 
     /// Attach a decoded remote track using a pre-activated generation.
@@ -541,6 +556,8 @@ impl Playout {
         let worker_tap = tap.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
+        let wake = Arc::new(WakeSignal::new());
+        let worker_wake = wake.clone();
         let stability = Arc::new(Mutex::new(Stability {
             since: Instant::now(),
             generation: 1,
@@ -564,6 +581,7 @@ impl Playout {
                     worker_stability,
                     worker_owner,
                     worker_epochs,
+                    worker_wake,
                 )
             })
             .map_err(|error| format!("Не удалось запустить микшер: {error}"))?;
@@ -572,6 +590,7 @@ impl Playout {
             metrics: metrics.clone(),
             epochs: epochs.clone(),
             owner: Some(owner.clone()),
+            wake: wake.clone(),
         };
         Ok(Self {
             sender,
@@ -584,6 +603,7 @@ impl Playout {
             owner,
             epochs,
             stop,
+            wake,
             thread: Some(thread),
             stability,
             sink_gen: 1,
@@ -623,6 +643,7 @@ impl Playout {
         self.sender
             .try_send(Msg::Sink(next_gen, sink))
             .map_err(|_| SwitchFailure::Open("Микшер воспроизведения недоступен.".to_owned()))?;
+        self.wake.signal();
         // The new device has to prove itself from scratch. Its per-sink block
         // counter and installed generation are updated by the worker when the
         // swap is installed, so the old sink's writes and elapsed time can
@@ -642,6 +663,7 @@ impl Playout {
     pub(crate) fn set_state(&self, mut state: MixState) {
         state.sources.sort_by(|a, b| a.0.cmp(&b.0));
         self.state.store(state);
+        self.wake.signal();
     }
 
     pub(crate) fn clip(&self) -> PlayoutClip {
@@ -667,6 +689,7 @@ impl Playout {
     pub(crate) fn revoke_and_stop(&mut self) {
         self.owner.revoke();
         self.stop.store(true, Ordering::SeqCst);
+        self.wake.signal();
         if let Some(thread) = self.thread.take() {
             let deadline = Instant::now() + Duration::from_millis(100);
             while !thread.is_finished() && Instant::now() < deadline {
@@ -732,6 +755,7 @@ impl Playout {
     #[cfg(test)]
     pub(crate) fn test_stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.wake.signal();
     }
 }
 
@@ -741,6 +765,7 @@ impl Drop for Playout {
         // blocking a UI-driven teardown if the driver handle is wedged.
         self.owner.revoke();
         self.stop.store(true, Ordering::SeqCst);
+        self.wake.signal();
         if let Some(thread) = self.thread.take() {
             drop(thread);
         }
@@ -758,11 +783,13 @@ fn run(
     stability: Arc<Mutex<Stability>>,
     owner: PlayoutOwner,
     mut epochs: EpochTable,
+    wake: Arc<WakeSignal>,
 ) {
     let mut mixer = Mixer::default();
     let mut pool = SourcePool::default();
     let mut block = vec![0_i16; BLOCK_SAMPLES];
     let mut last_publish = Instant::now();
+    let mut stalled_since: Option<Instant> = None;
     'outer: loop {
         if stop.load(Ordering::SeqCst) || !owner.is_active() {
             break;
@@ -782,6 +809,7 @@ fn run(
                 Ok(Msg::Sink(next_gen, next)) => {
                     let mut old = std::mem::replace(&mut sink, next);
                     old.close();
+                    stalled_since = None;
                     // The reported proof belongs to the sink that is installed
                     // now; reset the counter and anchor `since` to the actual
                     // installation time before publishing `installed_gen`.
@@ -848,6 +876,7 @@ fn run(
             if !sink.write(&block) {
                 break;
             }
+            stalled_since = None;
             metrics.sink_blocks.fetch_add(1, Ordering::Release);
             filled += 1;
             // Without attached sources, keep the device alive with silence but
@@ -861,7 +890,24 @@ fn run(
             metrics.publish(&mixer, &pool, latency, !sink.failed());
             last_publish = Instant::now();
         }
-        std::thread::sleep(Duration::from_millis(2));
+        if sink.failed() || stop.load(Ordering::SeqCst) || !owner.is_active() {
+            break;
+        }
+        let wait_timeout = if !sink.writable() {
+            if sink.buffered_blocks() > 0 {
+                let started = *stalled_since.get_or_insert_with(Instant::now);
+                if started.elapsed() >= STALL_TIMEOUT {
+                    break;
+                }
+            } else {
+                stalled_since = None;
+            }
+            BLOCKED_WAIT
+        } else {
+            stalled_since = None;
+            IDLE_WAIT
+        };
+        sink.wait_writable(&wake, wait_timeout);
     }
     metrics.publish(&mixer, &pool, 0, false);
     sink.close();
@@ -879,3 +925,5 @@ mod output_tests;
 mod single_path_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wakeup_tests;

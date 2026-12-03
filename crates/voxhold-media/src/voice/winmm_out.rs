@@ -1,8 +1,8 @@
 //! WinMM `waveOut` sink for the software playout mixer.
 //!
-//! Four 10 ms buffers at 48 kHz mono 16-bit; a buffer is only refilled after
-//! the driver reports `WHDR_DONE`, so the device clock paces the mixer. The
-//! same polling style is used by `capture::winmm` for the microphone.
+//! Four 10 ms buffers at 48 kHz PCM 16-bit (mono or stereo); a buffer is only
+//! refilled after the driver reports `WHDR_DONE`, with `CALLBACK_EVENT` waking
+//! the playout thread instead of fixed-interval polling.
 //!
 //! Live risk: resolution enumerates the device list, and `waveOutOpen` runs
 //! afterwards. Windows may reuse or reorder WinMM indexes between those two
@@ -10,12 +10,17 @@
 //! check is not available here, so live acceptance must cover a USB change
 //! between switching and opening.
 
+#[cfg(not(windows))]
+use std::sync::{Condvar, Mutex};
 use std::{mem::size_of, ptr, thread::sleep, time::Duration};
 
 const WAVE_FORMAT_PCM: u16 = 1;
-const CALLBACK_NULL: usize = 0;
+const CALLBACK_EVENT: u32 = 0x0005_0000;
 const WHDR_DONE: u32 = 0x0000_0001;
+#[cfg(windows)]
+const WAIT_FAILED: u32 = 0xFFFF_FFFF;
 const BUFFERS: usize = 4;
+const BLOCK_FRAMES: usize = crate::mixer::BLOCK_SAMPLES;
 const CLOSE_RETRIES: usize = 25;
 
 #[repr(C)]
@@ -70,6 +75,128 @@ unsafe extern "system" {
     fn waveOutReset(handle: usize) -> u32;
     fn waveOutGetNumDevs() -> u32;
     fn waveOutGetDevCapsW(id: usize, caps: *mut WaveOutCaps, size: u32) -> u32;
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateEventW(
+        attributes: *const std::ffi::c_void,
+        manual_reset: i32,
+        initial_state: i32,
+        name: *const u16,
+    ) -> usize;
+    fn SetEvent(handle: usize) -> i32;
+    fn WaitForMultipleObjects(
+        count: u32,
+        handles: *const usize,
+        wait_all: i32,
+        milliseconds: u32,
+    ) -> u32;
+    fn WaitForSingleObject(handle: usize, milliseconds: u32) -> u32;
+    fn CloseHandle(handle: usize) -> i32;
+}
+
+fn wait_millis(timeout: Duration) -> u32 {
+    ((timeout.as_nanos() + 999_999) / 1_000_000).min(u128::from(u32::MAX)) as u32
+}
+
+/// Cross-thread wakeup signal for event-driven playout threads.
+#[cfg(windows)]
+pub(crate) struct WakeSignal {
+    handle: usize,
+}
+
+#[cfg(windows)]
+unsafe impl Send for WakeSignal {}
+#[cfg(windows)]
+unsafe impl Sync for WakeSignal {}
+
+#[cfg(windows)]
+impl WakeSignal {
+    pub(crate) fn new() -> Self {
+        let handle = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
+        Self { handle }
+    }
+
+    pub(crate) fn signal(&self) {
+        if self.handle != 0 {
+            unsafe {
+                SetEvent(self.handle);
+            }
+        }
+    }
+
+    pub(crate) fn wait(&self, timeout: Duration) {
+        if self.handle != 0 {
+            unsafe {
+                WaitForSingleObject(self.handle, wait_millis(timeout));
+            }
+        } else if !timeout.is_zero() {
+            sleep(timeout);
+        }
+    }
+
+    pub(crate) fn raw_handle(&self) -> usize {
+        self.handle
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WakeSignal {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            unsafe {
+                CloseHandle(self.handle);
+            }
+            self.handle = 0;
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) struct WakeSignal {
+    state: (Mutex<bool>, Condvar),
+}
+
+#[cfg(not(windows))]
+impl WakeSignal {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: (Mutex::new(false), Condvar::new()),
+        }
+    }
+
+    pub(crate) fn signal(&self) {
+        if let Ok(mut pending) = self.state.0.lock() {
+            *pending = true;
+            self.state.1.notify_one();
+        }
+    }
+
+    pub(crate) fn wait(&self, timeout: Duration) {
+        let Ok(mut pending) = self.state.0.lock() else {
+            return;
+        };
+        if *pending {
+            *pending = false;
+            return;
+        }
+        if timeout.is_zero() {
+            return;
+        }
+        let (mut guard, _) = self
+            .state
+            .1
+            .wait_timeout_while(pending, timeout, |flag| !*flag)
+            .unwrap_or_else(|err| err.into_inner());
+        *guard = false;
+    }
+}
+
+impl Default for WakeSignal {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Windows default endpoint. It is resolved by Windows at open time, so a
@@ -223,6 +350,11 @@ pub(super) trait Sink: Send {
     fn failed(&self) -> bool;
     /// Whole 10 ms blocks the device still holds (used for the latency report).
     fn buffered_blocks(&self) -> u16;
+    fn wait_writable(&mut self, control: &WakeSignal, timeout: Duration) {
+        if !self.failed() {
+            control.wait(timeout);
+        }
+    }
     fn close(&mut self);
 }
 
@@ -259,6 +391,10 @@ impl Sink for WinOut {
             .count() as u16
     }
 
+    fn wait_writable(&mut self, control: &WakeSignal, timeout: Duration) {
+        WinOut::wait_writable(self, control, timeout);
+    }
+
     fn close(&mut self) {
         WinOut::close(self);
     }
@@ -266,7 +402,8 @@ impl Sink for WinOut {
 
 pub(super) struct WinOut {
     handle: usize,
-    buffers: Vec<Box<[i16; crate::mixer::BLOCK_SAMPLES]>>,
+    done_event: usize,
+    buffers: Vec<Box<[i16]>>,
     headers: Box<[WaveHdr]>,
     /// Header indexes currently owned by the driver.
     in_flight: [bool; BUFFERS],
@@ -280,27 +417,44 @@ unsafe impl Send for WinOut {}
 
 impl WinOut {
     pub(super) fn open(index: u32, rate: u32) -> Result<Self, String> {
-        let format = WaveFormatEx {
-            format_tag: WAVE_FORMAT_PCM,
-            channels: 1,
-            samples_per_sec: rate,
-            avg_bytes_per_sec: rate * 2,
-            block_align: 2,
-            bits_per_sample: 16,
-            cb_size: 0,
-        };
+        Self::open_channels(index, rate, 1)
+    }
+
+    pub(super) fn open_channels(index: u32, rate: u32, channels: u16) -> Result<Self, String> {
+        if channels == 0 {
+            return Err("Некорректное число каналов воспроизведения.".to_owned());
+        }
+        if rate == 0 {
+            return Err("Некорректная частота дискретизации воспроизведения.".to_owned());
+        }
+        let format = Self::pcm_format(rate, channels);
+        let done_event = unsafe { CreateEventW(ptr::null(), 0, 0, ptr::null()) };
+        if done_event == 0 {
+            return Err("Не удалось создать событие устройства воспроизведения.".to_owned());
+        }
         let mut handle = 0_usize;
-        let code = unsafe { waveOutOpen(&mut handle, index, &format, CALLBACK_NULL, 0, 0) };
+        let code = unsafe {
+            waveOutOpen(
+                &mut handle,
+                index,
+                &format,
+                done_event,
+                0,
+                CALLBACK_EVENT,
+            )
+        };
         if code != 0 {
+            unsafe {
+                CloseHandle(done_event);
+            }
             return Err(format!(
                 "Не удалось открыть устройство воспроизведения Windows ({code})."
             ));
         }
         Ok(Self {
             handle,
-            buffers: (0..BUFFERS)
-                .map(|_| Box::new([0_i16; crate::mixer::BLOCK_SAMPLES]))
-                .collect(),
+            done_event,
+            buffers: Self::allocate_buffers(channels),
             headers: (0..BUFFERS)
                 .map(|_| WaveHdr {
                     data: ptr::null_mut(),
@@ -318,6 +472,43 @@ impl WinOut {
             prepared: 0,
             failed: false,
         })
+    }
+
+    fn pcm_format(rate: u32, channels: u16) -> WaveFormatEx {
+        let block_align = channels.saturating_mul(2);
+        let avg_bytes_per_sec = rate.saturating_mul(u32::from(block_align));
+        WaveFormatEx {
+            format_tag: WAVE_FORMAT_PCM,
+            channels,
+            samples_per_sec: rate,
+            avg_bytes_per_sec,
+            block_align,
+            bits_per_sample: 16,
+            cb_size: 0,
+        }
+    }
+
+    fn allocate_buffers(channels: u16) -> Vec<Box<[i16]>> {
+        let samples = BLOCK_FRAMES * usize::from(channels);
+        (0..BUFFERS)
+            .map(|_| vec![0_i16; samples].into_boxed_slice())
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn layout_check(rate: u32, channels: u16) -> LayoutCheck {
+        let format = Self::pcm_format(rate, channels);
+        let buffers = Self::allocate_buffers(channels);
+        LayoutCheck {
+            channels: format.channels,
+            samples_per_sec: format.samples_per_sec,
+            block_align: format.block_align,
+            avg_bytes_per_sec: format.avg_bytes_per_sec,
+            bits_per_sample: format.bits_per_sample,
+            buffer_count: buffers.len(),
+            buffer_samples: buffers[0].len(),
+            buffer_bytes: buffers[0].len() * size_of::<i16>(),
+        }
     }
 
     fn free_slot(&self) -> Option<usize> {
@@ -338,6 +529,28 @@ impl WinOut {
         !self.failed && self.free_slot().is_some()
     }
 
+    pub(super) fn wait_writable(&mut self, control: &WakeSignal, timeout: Duration) {
+        if self.failed || self.handle == 0 || self.done_event == 0 || self.writable() {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            let control_handle = control.raw_handle();
+            let handles = [self.done_event, control_handle];
+            let count = if control_handle != 0 { 2 } else { 1 };
+            let result = unsafe {
+                WaitForMultipleObjects(count, handles.as_ptr(), 0, wait_millis(timeout))
+            };
+            if result == WAIT_FAILED {
+                self.failed = true;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            control.wait(timeout);
+        }
+    }
+
     /// Queue one block. Returns false when every buffer is still in flight or
     /// the device failed; the caller counts that as a dropped block.
     pub(super) fn write(&mut self, block: &[i16]) -> bool {
@@ -352,7 +565,7 @@ impl WinOut {
         if self.prepared <= index {
             unsafe {
                 (*header).data = self.buffers[index].as_mut_ptr().cast();
-                (*header).buffer_length = (crate::mixer::BLOCK_SAMPLES * 2) as u32;
+                (*header).buffer_length = (self.buffers[index].len() * 2) as u32;
                 (*header).bytes_recorded = 0;
                 (*header).flags = 0;
             }
@@ -387,8 +600,18 @@ impl WinOut {
         self.failed
     }
 
+    fn close_done_event(&mut self) {
+        if self.done_event != 0 {
+            unsafe {
+                CloseHandle(self.done_event);
+            }
+            self.done_event = 0;
+        }
+    }
+
     pub(super) fn close(&mut self) {
         if self.handle == 0 {
+            self.close_done_event();
             return;
         }
         let mut reset = 1;
@@ -424,6 +647,7 @@ impl WinOut {
         }
         self.handle = 0;
         self.prepared = 0;
+        self.close_done_event();
     }
 }
 
@@ -431,12 +655,25 @@ impl Drop for WinOut {
     fn drop(&mut self) {
         self.close();
         if self.handle != 0 {
-            // The driver still owns the headers and PCM. Freeing them now
-            // would be a use-after-free inside winmm.
+            // The driver still owns the headers, PCM, and callback event.
+            // Freeing or closing them now would be a use-after-free inside winmm.
             std::mem::forget(std::mem::take(&mut self.buffers));
             std::mem::forget(std::mem::take(&mut self.headers));
+            self.done_event = 0;
         }
     }
+}
+
+#[cfg(test)]
+pub(super) struct LayoutCheck {
+    pub(super) channels: u16,
+    pub(super) samples_per_sec: u32,
+    pub(super) block_align: u16,
+    pub(super) avg_bytes_per_sec: u32,
+    pub(super) bits_per_sample: u16,
+    pub(super) buffer_count: usize,
+    pub(super) buffer_samples: usize,
+    pub(super) buffer_bytes: usize,
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@ use std::{
 };
 
 use super::tests::{
-    drain, failing_then_open, session_with_mixer, wait_for_blocks, wait_until_dead,
+    drain, failing_then_open, output_device, session_with_mixer, wait_for_blocks, wait_until_dead,
 };
 use super::*;
 use crate::voice::Session;
@@ -88,7 +88,15 @@ fn attach_remote_receivers(session: &mut Session) {
 async fn a_switch_reports_live_path_counters_and_restarts_written_blocks() {
     let writes = Arc::new(Mutex::new(Vec::new()));
     let (open, _) = failing_then_open(0, writes);
-    let mut session = session_with_mixer(open);
+    let devices: Arc<DeviceList> = Arc::new(|| {
+        vec![
+            output_device(0, "Speakers", Some("{ep-a}")),
+            output_device(1, "Headphones", Some("{ep-b}")),
+        ]
+    });
+    let playout = Playout::start_with_devices(Some("{ep-a}"), devices, open.clone())
+        .expect("the initial fake mixer opens");
+    let mut session = Session::test_headless(open).adopt_initial_playout(Some(playout));
     add_remote_audio_receivers(&session, 2).await;
     attach_remote_receivers(&mut session);
     let events = session.events.clone();
@@ -98,7 +106,7 @@ async fn a_switch_reports_live_path_counters_and_restarts_written_blocks() {
     let before = playout.written_blocks();
     let _ = drain(&events);
 
-    let result = session.switch_playout("", &events);
+    let result = session.switch_playout("{ep-b}", &events);
     assert!(result.switched, "the system device opens");
     let (_, last) = drain(&events);
     let report = last.expect("the switch reports the new sink");
@@ -194,4 +202,67 @@ async fn an_adm_fallback_clears_attachments_and_blocks() {
     );
     assert_eq!(report.attachments, 0, "the fallback detaches every task");
     assert_eq!(report.blocks_written, 0, "no software sink is installed");
+}
+
+#[test]
+fn a_pending_sink_switch_cannot_inherit_old_stability_or_blocks() {
+    use std::sync::mpsc;
+
+    struct BlockingCloseSink {
+        release: mpsc::Receiver<()>,
+        entered: mpsc::Sender<()>,
+    }
+
+    impl Sink for BlockingCloseSink {
+        fn writable(&self) -> bool {
+            true
+        }
+        fn write(&mut self, _block: &[i16]) -> bool {
+            true
+        }
+        fn failed(&self) -> bool {
+            false
+        }
+        fn buffered_blocks(&self) -> u16 {
+            0
+        }
+        fn close(&mut self) {
+            let _ = self.entered.send(());
+            let _ = self.release.recv();
+        }
+    }
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+    let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let open_calls = Arc::new(AtomicU64::new(0));
+    let worker_calls = open_calls.clone();
+    let open: Arc<OpenSink> = Arc::new(Box::new(move |_index, _rate| {
+        if worker_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            let rx = release_rx.lock().unwrap().take().unwrap();
+            let tx = entered_tx.lock().unwrap().take().unwrap();
+            Ok(Box::new(BlockingCloseSink {
+                release: rx,
+                entered: tx,
+            }) as Box<dyn Sink>)
+        } else {
+            Ok(super::tests::good_sink(writes.clone()))
+        }
+    }));
+
+    let mut playout = Playout::start_with(None, open).expect("initial sink opens");
+    wait_for_blocks(&playout, STABLE_BLOCKS);
+    playout.switch_sink(None).expect("second sink queues");
+    // While the old sink is stalled inside `old.close()`, `installed_gen != sink_gen`:
+    // both `stats().blocks_written` and `stable()` must stay reset/false even if
+    // `since` is older than `STABLE_AFTER`.
+    entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+    playout.test_rewind_start(STABLE_AFTER + Duration::from_secs(1));
+    assert_eq!(playout.stats().blocks_written, 0);
+    assert!(!playout.stable(Instant::now()));
+
+    let _ = release_tx.send(());
+    wait_for_blocks(&playout, STABLE_BLOCKS);
 }

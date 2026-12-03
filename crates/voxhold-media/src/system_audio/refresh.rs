@@ -28,8 +28,11 @@
 //! command channel is closed, so a WASAPI join never runs on the caller thread.
 
 use std::{
-    collections::BTreeSet,
-    sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc, Mutex,
+        mpsc::{self, Receiver, SyncSender, TryRecvError},
+    },
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -40,7 +43,7 @@ use super::{
     AudioProducer,
     enumerator::CaptureSnapshot,
     mix::{MultiSourceProducer, PreparedRoot, RootOpenFailure, RootOpener},
-    plan::{AudioSessionSnapshot, PlanNotice, SessionRole, SessionState, plan_monitor_capture},
+    plan::{AudioSessionSnapshot, SessionRole, SessionState, plan_monitor_capture},
 };
 
 /// How often the worker re-enumerates a live monitor publication.
@@ -104,9 +107,11 @@ impl Drop for PendingRoot {
 /// One result the worker hands to the producer owner tick.
 pub(crate) enum RefreshCommand {
     Insert(PendingRoot),
+    Replace(PendingRoot),
     Remove(u32),
     OpenFailed(RootOpenFailure),
     Notice(String),
+    ClearNotice,
 }
 
 enum Wake {
@@ -120,18 +125,19 @@ enum Wake {
 pub(crate) struct MonitorRefresh {
     wake: mpsc::Sender<Wake>,
     handle: Option<JoinHandle<()>>,
+    rejected: Arc<Mutex<Vec<u32>>>,
 }
 
 impl MonitorRefresh {
     /// Start the worker for the roots that are already open. `active` becomes
-    /// the initial diff baseline, so the first tick cannot add an open root
-    /// again.
+    /// the initial diff baseline `(pid -> creation_time)`, so the first tick
+    /// cannot add an open root again while still catching PID reuse.
     pub(crate) fn spawn(
         source: Box<dyn RefreshSnapshot>,
         local_pid: u32,
         local_image: Option<String>,
         opener: RootOpener,
-        active: BTreeSet<u32>,
+        active: BTreeMap<u32, Option<u64>>,
         interval: Duration,
     ) -> (Self, Receiver<RefreshCommand>) {
         Self::spawn_with(
@@ -154,7 +160,7 @@ impl MonitorRefresh {
         local_pid: u32,
         local_image: Option<String>,
         opener: RootOpener,
-        active: BTreeSet<u32>,
+        active: BTreeMap<u32, Option<u64>>,
         interval: Duration,
         done: mpsc::Sender<()>,
         exited: mpsc::Sender<()>,
@@ -177,13 +183,15 @@ impl MonitorRefresh {
         local_pid: u32,
         local_image: Option<String>,
         opener: RootOpener,
-        active: BTreeSet<u32>,
+        active: BTreeMap<u32, Option<u64>>,
         interval: Duration,
         done: Option<mpsc::Sender<()>>,
         exited: Option<mpsc::Sender<()>>,
     ) -> (Self, Receiver<RefreshCommand>) {
         let (commands, receiver) = mpsc::sync_channel(REFRESH_COMMAND_CAPACITY);
         let (wake, wake_rx) = mpsc::channel();
+        let rejected = Arc::new(Mutex::new(Vec::new()));
+        let worker_rejected = rejected.clone();
         let handle = thread::Builder::new()
             .name("voxhold-monitor-refresh".into())
             .spawn(move || {
@@ -196,12 +204,24 @@ impl MonitorRefresh {
                     wake_rx,
                     interval,
                     active,
+                    worker_rejected,
                     done,
                     exited,
                 );
             })
             .ok();
-        (Self { wake, handle }, receiver)
+        (
+            Self {
+                wake,
+                handle,
+                rejected,
+            },
+            receiver,
+        )
+    }
+
+    fn rejected_queue(&self) -> Arc<Mutex<Vec<u32>>> {
+        self.rejected.clone()
     }
 
     #[cfg(test)]
@@ -233,7 +253,8 @@ fn run_worker(
     commands: &SyncSender<RefreshCommand>,
     wake: Receiver<Wake>,
     interval: Duration,
-    mut known: BTreeSet<u32>,
+    mut known: BTreeMap<u32, Option<u64>>,
+    rejected: Arc<Mutex<Vec<u32>>>,
     done: Option<mpsc::Sender<()>>,
     exited: Option<mpsc::Sender<()>>,
 ) {
@@ -244,6 +265,11 @@ fn run_worker(
             Ok(Wake::Tick) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Ok(Wake::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        if let Ok(mut stale) = rejected.lock() {
+            for root in stale.drain(..) {
+                known.remove(&root);
+            }
         }
         if !refresh_once(
             source,
@@ -274,7 +300,7 @@ fn refresh_once(
     local_image: Option<&str>,
     opener: &RootOpener,
     commands: &SyncSender<RefreshCommand>,
-    known: &mut BTreeSet<u32>,
+    known: &mut BTreeMap<u32, Option<u64>>,
     last_notice: &mut Option<String>,
 ) -> bool {
     // A transient enumeration failure must never stop the running mix.
@@ -283,16 +309,10 @@ fn refresh_once(
     };
     let plan = plan_monitor_capture(&snapshot.sessions, &snapshot.tree, local_pid, local_image);
 
-    // `NoPlannedAudio` and a rejected re-output are not ambiguity: they mean
-    // there is no original application to capture, so the roots of closed
-    // applications are removed and the track becomes silence. Every other
-    // notice is a boundary that must not be guessed around.
-    let ambiguous = plan.notices.iter().any(|notice| {
-        !matches!(
-            notice,
-            PlanNotice::ExcludedReoutput { .. } | PlanNotice::NoPlannedAudio
-        )
-    });
+    // `NoPlannedAudio`, `ExcludedReoutput`, `SharedProcess`, and an excluded
+    // elevated `MissingCreationTime` (when other confirmed roots remain) do
+    // not block confirmed roots or stop live refresh.
+    let ambiguous = plan.blocking_notices().next().is_some();
     if ambiguous {
         // Do not add a guessed root. A root whose session is completely gone is
         // still safely removable; the rest keeps playing.
@@ -302,7 +322,11 @@ fn refresh_once(
             .filter(|session| session.state == SessionState::Active && !session.is_system_sounds)
             .map(|session| session.pid)
             .collect();
-        let removals: Vec<u32> = known.difference(&present).copied().collect();
+        let removals: Vec<u32> = known
+            .keys()
+            .copied()
+            .filter(|root| !present.contains(root))
+            .collect();
         for root in removals {
             if commands.send(RefreshCommand::Remove(root)).is_err() {
                 return false;
@@ -321,46 +345,81 @@ fn refresh_once(
         return true;
     }
 
-    // A confirmed plan clears the dedupe latch, so a later boundary is shown
-    // again instead of staying silent forever.
-    *last_notice = None;
-    let next: BTreeSet<u32> = plan.roots.iter().copied().collect();
-
-    let removals: Vec<u32> = known.difference(&next).copied().collect();
-    for root in removals {
-        if commands.send(RefreshCommand::Remove(root)).is_err() {
-            return false;
-        }
-        known.remove(&root);
+    // A confirmed plan clears the dedupe latch and any stale UI notice.
+    if last_notice.take().is_some()
+        && commands.send(RefreshCommand::ClearNotice).is_err()
+    {
+        return false;
     }
 
-    let additions: Vec<u32> = next.difference(known).copied().collect();
+    let mut next: BTreeMap<u32, Option<u64>> = BTreeMap::new();
+    for root in &plan.roots {
+        let creation_time = session_for(&snapshot.sessions, *root)
+            .and_then(|session| session.creation_time)
+            .or_else(|| snapshot.tree.node(*root).and_then(|node| node.creation_time));
+        next.insert(*root, creation_time);
+    }
+
+    // Detect closed roots AND PIDs reused by a younger process (`creation_time`
+    // changed between ticks).
+    let reused: BTreeSet<u32> = known
+        .iter()
+        .filter(|(root, created)| {
+            next.get(*root)
+                .is_some_and(|next_created| next_created != *created)
+        })
+        .map(|(root, _)| *root)
+        .collect();
+    let removals: Vec<u32> = known
+        .keys()
+        .copied()
+        .filter(|root| !next.contains_key(root))
+        .collect();
+    let additions: Vec<u32> = next
+        .iter()
+        .filter(|(root, created)| known.get(*root) != Some(*created))
+        .map(|(root, _)| *root)
+        .collect();
+
+    // Open additions and reused-PID replacements before removing old roots so
+    // an empty-mix transition never invalidates a valid concurrent add.
     for root in additions {
         let Some(session) = session_for(&snapshot.sessions, root) else {
             // Without a proven identity the root is not opened. It stays out of
             // `known`, so a later confirmed snapshot can still add it.
             continue;
         };
+        let created = session.creation_time;
+        let is_replace = reused.contains(&root);
         match opener.open(root, Some(&session)) {
             Ok(prepared) => {
-                if commands
-                    .send(RefreshCommand::Insert(PendingRoot::new(prepared)))
-                    .is_err()
-                {
+                let cmd = if is_replace {
+                    RefreshCommand::Replace(PendingRoot::new(prepared))
+                } else {
+                    RefreshCommand::Insert(PendingRoot::new(prepared))
+                };
+                if commands.send(cmd).is_err() {
                     return false;
                 }
-                known.insert(root);
+                known.insert(root, created);
             }
             Err(failure) => {
-                // Do not retry the same root on every tick. A failure keeps the
-                // other roots playing; the owner decides whether arming a
-                // terminal failure is safe.
-                known.insert(root);
+                if is_replace {
+                    let _ = commands.send(RefreshCommand::Remove(root));
+                }
+                known.insert(root, created);
                 if commands.send(RefreshCommand::OpenFailed(failure)).is_err() {
                     return false;
                 }
             }
         }
+    }
+
+    for root in removals {
+        if commands.send(RefreshCommand::Remove(root)).is_err() {
+            return false;
+        }
+        known.remove(&root);
     }
     true
 }
@@ -383,8 +442,9 @@ fn session_for(sessions: &[AudioSessionSnapshot], root: u32) -> Option<AudioSess
 /// command receiver and the refresh worker.
 pub(crate) struct RefreshProducer {
     producer: MultiSourceProducer,
-    commands: Receiver<RefreshCommand>,
+    commands: Option<Receiver<RefreshCommand>>,
     refresh: Option<MonitorRefresh>,
+    rejected: Arc<Mutex<Vec<u32>>>,
     notice: Option<String>,
 }
 
@@ -394,10 +454,12 @@ impl RefreshProducer {
         refresh: MonitorRefresh,
         commands: Receiver<RefreshCommand>,
     ) -> Self {
+        let rejected = refresh.rejected_queue();
         Self {
             producer,
-            commands,
+            commands: Some(commands),
             refresh: Some(refresh),
+            rejected,
             notice: None,
         }
     }
@@ -406,18 +468,39 @@ impl RefreshProducer {
     /// remove only move a source or hand it to the retire thread; nothing here
     /// opens, joins or waits.
     fn drain_commands(&mut self) {
+        let Some(commands) = self.commands.take() else {
+            return;
+        };
         for _ in 0..MAX_COMMANDS_PER_TICK {
-            match self.commands.try_recv() {
+            match commands.try_recv() {
                 Ok(command) => self.apply(command),
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
         }
+        self.commands = Some(commands);
     }
 
     fn apply(&mut self, command: RefreshCommand) {
         match command {
             RefreshCommand::Insert(pending) => {
-                let _ = self.producer.insert_root(pending.take());
+                let prepared = pending.take();
+                let root = prepared.root();
+                let _ = self.producer.insert_root(prepared);
+                if !self.producer.roots().any(|active| active == root) {
+                    if let Ok(mut rejected) = self.rejected.lock() {
+                        rejected.push(root);
+                    }
+                }
+            }
+            RefreshCommand::Replace(pending) => {
+                let prepared = pending.take();
+                let root = prepared.root();
+                let _ = self.producer.replace_root(prepared);
+                if !self.producer.roots().any(|active| active == root) {
+                    if let Ok(mut rejected) = self.rejected.lock() {
+                        rejected.push(root);
+                    }
+                }
             }
             RefreshCommand::Remove(root) => {
                 self.producer.remove_root(root);
@@ -433,6 +516,9 @@ impl RefreshProducer {
             }
             RefreshCommand::Notice(text) => {
                 self.notice = Some(text);
+            }
+            RefreshCommand::ClearNotice => {
+                self.notice = Some(String::new());
             }
         }
     }
@@ -466,9 +552,10 @@ impl AudioProducer for RefreshProducer {
 
 impl Drop for RefreshProducer {
     fn drop(&mut self) {
-        // Stop and join the worker before the producer (and its sources) drop.
-        // A command still queued afterwards is a `PendingRoot`, whose own Drop
-        // discards the prepared capture off this thread.
+        // Drop the command receiver FIRST so a worker blocked on a full
+        // bounded channel immediately receives `SendError` and exits instead of
+        // deadlocking `shutdown()` / `join_worker`.
+        drop(self.commands.take());
         if let Some(mut refresh) = self.refresh.take() {
             refresh.shutdown();
         }

@@ -60,6 +60,9 @@ pub(super) fn unique_name_match(
     saved: &str,
     names: impl Iterator<Item = (u16, String)>,
 ) -> Option<u16> {
+    if saved.is_empty() {
+        return None;
+    }
     let matches: Vec<u16> = names
         .filter(|(_, name)| name.starts_with(saved) || saved.starts_with(name))
         .map(|(index, _)| index)
@@ -92,6 +95,9 @@ pub(super) fn unique_output_name_match(
     saved: &str,
     names: impl Iterator<Item = (u16, String)>,
 ) -> Option<u16> {
+    if saved.is_empty() {
+        return None;
+    }
     let names: Vec<(u16, String)> = names.collect();
     let exact: Vec<u16> = names
         .iter()
@@ -183,7 +189,7 @@ impl PlatformAudio {
         }
         if let Some((_, old_name)) = id
             .split_once(':')
-            .filter(|(index, _)| index.parse::<u32>().is_ok())
+            .filter(|(index, name)| !name.is_empty() && index.parse::<u32>().is_ok())
         {
             if input {
                 let mut matches =

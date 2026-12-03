@@ -13,6 +13,8 @@
 //! diff to the one mixer without blocking the UI or audio thread. Window and
 //! device scopes stay single captures, and a restart still re-enumerates.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use super::{
     AudioProducer, AudioScope, CaptureScope, SystemAudio,
     enumerator::CaptureSnapshot,
@@ -61,6 +63,13 @@ pub(crate) enum AudioKind {
 pub(crate) trait AudioPlatform {
     fn open_scope(&self, scope: CaptureScope) -> Result<Box<dyn AudioProducer>, String>;
     fn open_monitor(&self) -> Result<MonitorPlanProducer, String>;
+
+    /// Validate that the monitor route and OS process-loopback capability can
+    /// open before stopping a live publication, without spawning the refresh
+    /// worker.
+    fn preflight_monitor(&self, _cancelled: &AtomicBool) -> Result<String, String> {
+        self.open_monitor().map(|opened| plan_label(&opened.plan))
+    }
 }
 
 /// An opened monitor mix together with the plan that produced it. Production
@@ -83,6 +92,10 @@ impl AudioPlatform for SystemPlatform {
     fn open_monitor(&self) -> Result<MonitorPlanProducer, String> {
         open_monitor_plan()
     }
+
+    fn preflight_monitor(&self, cancelled: &AtomicBool) -> Result<String, String> {
+        preflight_monitor_plan(cancelled)
+    }
 }
 
 /// A plan resolved from one snapshot. Root sessions are kept for the factory's
@@ -95,21 +108,22 @@ pub(crate) struct ResolvedPlan {
 
 /// Resolve the monitor plan and require it to be publishable.
 ///
-/// A rejected known re-output is expected and does not block the original
-/// roots. An unknown origin, unknown ancestry, missing creation time, missing
-/// image, shared process or shared excluded audio is an explicit error: the
-/// caller must fail the attempt instead of publishing a guessed mix.
+/// An empty initial snapshot with no blocking notices (e.g. 0 active apps yet)
+/// is valid: the mixer starts silent and [`super::refresh::MonitorRefresh`]
+/// adds applications as they start playing. A rejected re-output, a
+/// multi-session original app (`SharedProcess`), or an excluded elevated
+/// process alongside confirmed roots does not block publication.
 pub(crate) fn resolve_plan(
     snapshot: &CaptureSnapshot,
     local_pid: u32,
     local_image: Option<&str>,
 ) -> Result<ResolvedPlan, String> {
     let plan = plan_monitor_capture(&snapshot.sessions, &snapshot.tree, local_pid, local_image);
-    if plan.is_empty() {
-        return Err(empty_plan_error(&plan));
-    }
     if let Some(notice) = plan.blocking_notices().next() {
         return Err(notice_error(notice));
+    }
+    if plan.is_empty() && plan.has_missing_creation_time() {
+        return Err(empty_plan_error(&plan));
     }
     let mut sessions = Vec::with_capacity(plan.roots.len());
     for root in &plan.roots {
@@ -133,6 +147,14 @@ pub(crate) fn resolve_plan(
 
 fn empty_plan_error(plan: &CapturePlan) -> String {
     if let Some(notice) = plan.blocking_notices().next() {
+        return notice_error(notice);
+    }
+    if let Some(notice) = plan
+        .notices
+        .iter()
+        .copied()
+        .find(|notice| matches!(notice, PlanNotice::MissingCreationTime { .. }))
+    {
         return notice_error(notice);
     }
     "Не найдено исходных звуковых сессий для показа монитора. Показ без звука.".into()
@@ -198,6 +220,38 @@ fn route_for(scope: AudioScope, source: &ScreenSource) -> Result<AudioRoute, Str
     route_for_with(scope, source, super::platform::window_process_id)
 }
 
+/// Validate the audio route during a live quality-change preflight without
+/// starting a background monitor-refresh worker.
+pub(crate) fn preflight_request_audio(
+    audio: bool,
+    scope: AudioScope,
+    source: &ScreenSource,
+    cancelled: &AtomicBool,
+    platform: &dyn AudioPlatform,
+) -> Result<Option<String>, String> {
+    if !audio {
+        return Ok(None);
+    }
+    if cancelled.load(Ordering::SeqCst) {
+        return Err(crate::publisher::preflight::PREFLIGHT_CANCELLED.into());
+    }
+    let route =
+        route_for(scope, source).map_err(|error| format!("Системный звук недоступен: {error}"))?;
+    match route {
+        AudioRoute::Scope(scope) => {
+            let producer = platform
+                .open_scope(scope)
+                .map_err(|error| format!("Системный звук недоступен: {error}"))?;
+            drop(producer);
+            Ok(Some(scope.describe()))
+        }
+        AudioRoute::MonitorPlan => platform
+            .preflight_monitor(cancelled)
+            .map(Some)
+            .map_err(|error| format!("Системный звук недоступен: {error}")),
+    }
+}
+
 /// Open the audio route of one request. Returns `None` when the user did not
 /// ask for system audio. A monitor failure is returned before any whole-device
 /// capture can be opened.
@@ -259,6 +313,34 @@ fn plan_label(plan: &CapturePlan) -> String {
     label
 }
 
+#[cfg(windows)]
+fn preflight_monitor_plan(cancelled: &AtomicBool) -> Result<String, String> {
+    let source = SystemSessionSource;
+    let snapshot = source.capture_snapshot()?;
+    if cancelled.load(Ordering::SeqCst) {
+        return Err(crate::publisher::preflight::PREFLIGHT_CANCELLED.into());
+    }
+    let local_image = super::enumerator::local_image_name();
+    let local_pid = std::process::id();
+    let resolved = resolve_plan(&snapshot, local_pid, local_image.as_deref())?;
+    if cancelled.load(Ordering::SeqCst) {
+        return Err(crate::publisher::preflight::PREFLIGHT_CANCELLED.into());
+    }
+    let probe_scope = resolved
+        .sessions
+        .first()
+        .map(|session| CaptureScope::Process { pid: session.pid })
+        .unwrap_or(CaptureScope::Process { pid: local_pid });
+    let probe = SystemAudio::start(probe_scope)?;
+    drop(probe);
+    Ok(plan_label(&resolved.plan))
+}
+
+#[cfg(not(windows))]
+fn preflight_monitor_plan(_cancelled: &AtomicBool) -> Result<String, String> {
+    Err("Раздельный захват исходного звука доступен только в Windows.".into())
+}
+
 /// Production monitor path: enumerate now, resolve now, open now.
 #[cfg(windows)]
 fn open_monitor_plan() -> Result<MonitorPlanProducer, String> {
@@ -274,7 +356,11 @@ fn open_monitor_plan() -> Result<MonitorPlanProducer, String> {
         factory.expect(session.clone());
     }
     let producer = start_plan(&resolved, Box::new(factory))?;
-    let active = producer.roots().collect();
+    let active = resolved
+        .sessions
+        .iter()
+        .map(|session| (session.pid, session.creation_time))
+        .collect();
     let (refresh, commands) = super::refresh::MonitorRefresh::spawn(
         Box::new(source),
         local_pid,

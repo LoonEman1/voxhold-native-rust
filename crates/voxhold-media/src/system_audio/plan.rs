@@ -144,19 +144,26 @@ impl CapturePlan {
     }
 
     /// Notices that make automatic publication unsafe. Rejecting a verified
-    /// re-output is the only expected notice: the original sessions remain
-    /// publishable, and the copy is deliberately outside the plan. Every other
-    /// notice means an unknown origin, shared process or unknown ancestry, so
-    /// the caller must fail instead of publishing a guessed mix.
+    /// re-output (`ExcludedReoutput`), noting a multi-session original process
+    /// (`SharedProcess`), excluding an elevated process with unreadable
+    /// creation time (`MissingCreationTime`), or having no non-excluded active
+    /// audio yet (`NoPlannedAudio`) does not invalidate confirmed roots or
+    /// live-refresh silence.
     pub fn blocking_notices(&self) -> impl Iterator<Item = PlanNotice> + '_ {
-        self.notices
-            .iter()
-            .copied()
-            .filter(|notice| !matches!(notice, PlanNotice::ExcludedReoutput { .. }))
+        self.notices.iter().copied().filter(|notice| {
+            !matches!(
+                notice,
+                PlanNotice::ExcludedReoutput { .. }
+                    | PlanNotice::SharedProcess { .. }
+                    | PlanNotice::MissingCreationTime { .. }
+                    | PlanNotice::NoPlannedAudio
+            )
+        })
     }
 
     /// The plan has at least one root and no boundary that needs a live
-    /// diagnosis. A rejected re-output does not block the original roots.
+    /// diagnosis. A rejected re-output, a multi-session original app, or an
+    /// excluded elevated process does not block the confirmed original roots.
     pub fn is_publishable(&self) -> bool {
         !self.is_empty() && self.blocking_notices().next().is_none()
     }
@@ -254,6 +261,7 @@ pub fn plan_monitor_capture(
     // an ambiguity inside a captured subtree.
     let mut wanted: BTreeMap<u32, Vec<&AudioSessionSnapshot>> = BTreeMap::new();
     let mut ignored: BTreeMap<u32, Vec<&AudioSessionSnapshot>> = BTreeMap::new();
+    let mut excluded_roots: BTreeSet<u32> = reoutput_pids.clone();
     let mut active_seen = false;
 
     for session in sessions {
@@ -280,7 +288,13 @@ pub fn plan_monitor_capture(
             notices.insert(PlanNotice::MissingImageName { pid: session.pid });
         }
         if session.creation_time.is_none() {
+            // An elevated/admin process cannot be verified for PID reuse by an
+            // unelevated client; exclude it rather than guessing or blocking
+            // other confirmed applications.
             notices.insert(PlanNotice::MissingCreationTime { pid: session.pid });
+            excluded_roots.insert(session.pid);
+            ignored.entry(session.pid).or_default().push(session);
+            continue;
         }
         if session.role == SessionRole::Unknown {
             notices.insert(PlanNotice::UnverifiedOrigin { pid: session.pid });
@@ -294,7 +308,6 @@ pub fn plan_monitor_capture(
 
     let wanted_pids: BTreeSet<u32> = wanted.keys().copied().collect();
     let mut roots = BTreeSet::new();
-    let mut excluded_roots: BTreeSet<u32> = reoutput_pids.clone();
 
     for pid in &wanted_pids {
         let mut ancestors = Vec::new();

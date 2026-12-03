@@ -50,6 +50,16 @@ const KNOWN_REOUTPUT_IMAGES: &[&str] = &[
     "voicemeeter_x64",
     "voicemeeterpro",
     "voicemeeterpro_x64",
+    "steelseriessonar",
+    "sonar",
+    "steelseriesgg",
+    "wavelink",
+    "wavelinkse",
+    "vbmatrix",
+    "audiorepeater",
+    "audiorepeater_ks",
+    "audiorepeater_mme",
+    "vac",
 ];
 
 /// Normalize an executable path or basename for the known list: only the last
@@ -145,6 +155,7 @@ pub(crate) fn snapshot(
             .image_name
             .as_deref()
             .map(image_name)
+            .filter(|name| !name.is_empty())
             .map(str::to_owned)
             .or_else(|| node.and_then(|node| node.image_name.clone())),
         role: roles.role(raw.instance_id),
@@ -329,6 +340,9 @@ mod tests {
             "voicemeeter_x64.exe",
             "voicemeeterpro.exe",
             "voicemeeterpro_x64.exe",
+            "SteelSeriesSonar.exe",
+            "WaveLink.exe",
+            "audiorepeater_ks.exe",
         ] {
             assert!(is_known_reoutput_image(image), "{image}");
         }

@@ -625,3 +625,16 @@ fn a_failed_rollback_keeps_the_output_request_pending() {
     output.confirmed(Some("A".into()));
     assert!(!output.needs_switch(&Some("A".into())));
 }
+
+#[test]
+fn empty_legacy_name_prefix_does_not_match_any_device() {
+    let devices = vec![(0_u16, "Speakers".to_owned())];
+    assert_eq!(
+        platform::unique_output_name_match("", devices.clone().into_iter()),
+        None
+    );
+    assert_eq!(
+        platform::unique_name_match("", devices.into_iter()),
+        None
+    );
+}

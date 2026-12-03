@@ -5,10 +5,7 @@
 //! Windows audio.
 
 use std::{
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -24,6 +21,7 @@ struct FakeState {
     running: bool,
     selected: Option<u16>,
     set_playout: bool,
+    set_playout_before_select: bool,
     selects: Vec<u16>,
     starts: u32,
     stops: u32,
@@ -80,7 +78,11 @@ impl AdmPlayout for FakeAdm {
     }
 
     fn adm_set_playout(&self, _enabled: bool) {
-        self.state.lock().unwrap().set_playout = true;
+        let mut state = self.state.lock().unwrap();
+        state.set_playout = true;
+        if state.selects.is_empty() {
+            state.set_playout_before_select = true;
+        }
     }
 
     fn adm_select(&self, index: u16) -> bool {
@@ -199,6 +201,10 @@ fn a_selected_adm_output_is_selected_and_started() {
     );
     let state = adm.snapshot();
     assert!(state.set_playout);
+    assert!(
+        !state.set_playout_before_select,
+        "selected endpoint must be configured before SwitchPlayoutMode enables platform ADM"
+    );
     assert_eq!(state.selects, [1]);
     assert_eq!(state.starts, 1);
     assert!(state.running);

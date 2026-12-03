@@ -105,7 +105,9 @@ async fn a_new_call_does_not_persist_a_previous_applied_output(cx: &mut TestAppC
 }
 
 #[gpui::test]
-async fn a_failed_output_keeps_the_request_but_persists_the_default(cx: &mut TestAppContext) {
+async fn a_failed_output_keeps_the_request_and_does_not_wipe_saved_preference(
+    cx: &mut TestAppContext,
+) {
     let (mut visual, view, voice) = super::voice_tests::fixture(cx);
     visual.update(|window, app| {
         view.update(app, |v, cx| {
@@ -138,15 +140,15 @@ async fn a_failed_output_keeps_the_request_but_persists_the_default(cx: &mut Tes
             );
             assert_eq!(
                 voice.read(cx).applied_output(),
-                Some(None),
-                "the applied slot is the default, not the failed request"
+                None,
+                "a total failure does not emit an applied default that overwrites prefs"
             );
             let epoch = v.voice_settings.meter_epoch;
             let session = v.session_generation;
             assert!(v.voice_meter_tick(epoch, session, cx));
             assert_eq!(
-                v.voice_settings.prefs.output, "",
-                "persistence follows the applied default, not the request"
+                v.voice_settings.prefs.output, "req-guid",
+                "a transient playout failure must not wipe the saved output device"
             );
         });
     });

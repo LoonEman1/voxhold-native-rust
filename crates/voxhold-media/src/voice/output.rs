@@ -129,29 +129,34 @@ pub(super) fn apply_adm_fallback(
     audio: &dyn platform::AdmPlayout,
     selected: Option<&str>,
 ) -> AdmFallbackOutcome {
-    audio.adm_set_playout(true);
     let (index, selected_id) = adm_fallback_output(
         selected,
         |id| audio.adm_resolve(id),
         |index| audio.adm_device_id(index),
     );
     if let Some(index) = index {
-        if audio.adm_select(index) && audio.adm_start() {
-            return AdmFallbackOutcome {
-                applied: selected_id,
-                started: true,
-            };
-        }
-        if audio.adm_running() {
-            let _ = audio.adm_stop();
+        if audio.adm_select(index) {
+            audio.adm_set_playout(true);
+            if audio.adm_start() {
+                return AdmFallbackOutcome {
+                    applied: selected_id,
+                    started: true,
+                };
+            }
+            if audio.adm_running() {
+                let _ = audio.adm_stop();
+            }
         }
     }
     let Some(default) = audio.adm_default() else {
+        audio.adm_set_playout(true);
         return AdmFallbackOutcome::default();
     };
     if !audio.adm_select(default) {
+        audio.adm_set_playout(true);
         return AdmFallbackOutcome::default();
     }
+    audio.adm_set_playout(true);
     AdmFallbackOutcome {
         applied: None,
         started: audio.adm_start(),

@@ -42,8 +42,11 @@ pub(crate) struct SystemSessionSource;
 impl SessionSource for SystemSessionSource {
     fn capture_snapshot(&self) -> Result<CaptureSnapshot, String> {
         let _com = wasapi::Com::init()?;
-        let tree = process_snapshot()?;
+        // Read active audio sessions first, then the process snapshot: a
+        // process that began playing just before enumeration is then present
+        // in `tree` instead of causing a false missing-node race.
         let raw = render_sessions()?;
+        let tree = process_snapshot()?;
         let roles = RoleMap::from_raw_sessions(&raw, &tree);
         let sessions = raw
             .iter()
@@ -67,8 +70,10 @@ pub(super) fn process_snapshot() -> Result<ProcessTree, String> {
     match unsafe { Process32FirstW(handle, &mut entry) } {
         Ok(()) => loop {
             let pid = entry.th32ProcessID;
-            if pid != 0 {
-                let name = wasapi::process_name(pid).or_else(|| entry_image_name(&entry));
+            if pid != 0 && pid != 4 {
+                // ToolHelp already provides the redacted executable basename
+                // without opening every process twice.
+                let name = entry_image_name(&entry).or_else(|| wasapi::process_name(pid));
                 nodes.push(ProcessNode {
                     pid,
                     parent: entry.th32ParentProcessID,
@@ -162,10 +167,18 @@ fn render_sessions() -> Result<Vec<RawSession>, String> {
             let Ok(instance) = (unsafe { control.GetSessionInstanceIdentifier() }) else {
                 continue;
             };
-            let session_image = wasapi::process_name(pid).map(|name| image_name(&name).to_owned());
+            let instance_text = take_pwstr(instance);
+            let instance_id = if instance_text.is_empty() {
+                stable_instance_id(&format!("{endpoint_id}:{pid}:{session_index}"))
+            } else {
+                stable_instance_id(&instance_text)
+            };
+            let session_image = wasapi::process_name(pid)
+                .map(|name| image_name(&name).to_owned())
+                .filter(|name| !name.is_empty());
             sessions.push(RawSession {
                 endpoint_id: endpoint_id.clone(),
-                instance_id: stable_instance_id(&take_pwstr(instance)),
+                instance_id,
                 pid,
                 state: map_state(state),
                 is_system_sounds,

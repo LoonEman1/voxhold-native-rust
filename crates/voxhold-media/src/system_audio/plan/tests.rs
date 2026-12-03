@@ -225,11 +225,15 @@ fn a_non_local_voxhold_image_root_is_rejected() {
 }
 
 #[test]
-fn a_root_with_two_active_sessions_is_a_shared_process_notice() {
+fn a_root_with_two_active_sessions_is_a_non_blocking_shared_process_notice() {
     let result = plan(&[session(1, 100), session(2, 100)], &[(100, 0)]);
     assert_eq!(result.roots, vec![100]);
     assert!(result.has_shared_process(), "{result:?}");
-    assert!(!result.is_publishable(), "{result:?}");
+    assert!(!result.is_confirmed(), "{result:?}");
+    assert!(
+        result.is_publishable(),
+        "a multi-session original app is still captured once: {result:?}"
+    );
     assert!(
         result
             .notices
@@ -253,14 +257,18 @@ fn a_root_with_active_system_sounds_is_a_shared_excluded_audio_notice() {
 }
 
 #[test]
-fn a_child_with_two_active_sessions_is_a_shared_process_notice() {
+fn a_child_with_two_active_sessions_is_a_non_blocking_shared_process_notice() {
     let result = plan(
         &[session(1, 100), session(2, 150), session(3, 150)],
         &[(100, 0), (150, 100)],
     );
     assert_eq!(result.roots, vec![100]);
     assert!(result.has_shared_process(), "{result:?}");
-    assert!(!result.is_publishable(), "{result:?}");
+    assert!(!result.is_confirmed(), "{result:?}");
+    assert!(
+        result.is_publishable(),
+        "a child with multiple original sessions does not block the root: {result:?}"
+    );
     assert!(
         result
             .notices
@@ -283,11 +291,24 @@ fn a_child_with_active_system_sounds_is_a_shared_excluded_audio_notice() {
 }
 
 #[test]
-fn a_missing_parent_makes_the_process_unknown_and_excludes_it() {
-    let result = plan(&[session(1, 150)], &[(150, 999)]);
-    assert!(result.roots.is_empty());
-    assert_eq!(result.excluded_roots, vec![150]);
-    assert!(result.has_unknown_ancestry(), "{result:?}");
+fn an_exited_parent_like_userinit_keeps_unrelated_desktop_apps_confirmed() {
+    // Explorer (100) and game (150) often point to exited userinit/launchers
+    // (999/888) on real Windows desktops; that must not mark the plan unknown.
+    let tree = ProcessTree::new([
+        node(LOCAL, 100),
+        node(100, 999),
+        node(150, 888),
+        node(200, 150),
+    ]);
+    let result = plan_monitor_capture(
+        &[session(1, 150), session(2, 200)],
+        &tree,
+        LOCAL,
+        Some(LOCAL_IMAGE),
+    );
+    assert_eq!(result.roots, vec![150]);
+    assert!(result.excluded_roots.is_empty());
+    assert!(result.is_confirmed(), "{result:?}");
 }
 
 #[test]
@@ -344,19 +365,25 @@ fn an_absent_session_image_and_absent_tree_image_is_unconfirmed() {
 }
 
 #[test]
-fn a_missing_creation_time_is_unconfirmed() {
-    let mut session = session(1, 100);
-    session.creation_time = None;
-    let result = plan(&[session], &[(100, 0)]);
-    assert_eq!(result.roots, vec![100]);
+fn a_missing_creation_time_excludes_the_elevated_pid_without_blocking_confirmed_roots() {
+    let mut elevated = session(1, 100);
+    elevated.creation_time = None;
+    let only_elevated = plan(&[elevated.clone()], &[(100, 0)]);
+    assert!(only_elevated.roots.is_empty());
+    assert_eq!(only_elevated.excluded_roots, vec![100]);
     assert!(
-        result
+        only_elevated
             .notices
             .contains(&PlanNotice::MissingCreationTime { pid: 100 })
     );
-    assert!(result.has_missing_creation_time(), "{result:?}");
-    assert!(!result.is_confirmed(), "{result:?}");
-    assert!(!result.is_publishable(), "{result:?}");
+    assert!(only_elevated.has_missing_creation_time(), "{only_elevated:?}");
+    assert!(!only_elevated.is_confirmed(), "{only_elevated:?}");
+    assert!(!only_elevated.is_publishable(), "{only_elevated:?}");
+
+    let with_confirmed = plan(&[elevated, session(2, 200)], &[(100, 0), (200, 0)]);
+    assert_eq!(with_confirmed.roots, vec![200]);
+    assert_eq!(with_confirmed.excluded_roots, vec![100]);
+    assert!(with_confirmed.is_publishable(), "{with_confirmed:?}");
 }
 
 #[test]

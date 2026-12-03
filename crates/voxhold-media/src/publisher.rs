@@ -222,6 +222,7 @@ pub struct Publisher {
     deadline: Option<Instant>,
     stop_deadline: Option<Instant>,
     status: String,
+    audio_notice: Option<String>,
     error: Option<String>,
     stats: Option<engine::PublishStats>,
     /// Picker ids at or below this number belong to a session that already
@@ -269,6 +270,7 @@ impl Publisher {
             deadline: None,
             stop_deadline: None,
             status: String::new(),
+            audio_notice: None,
             error: None,
             stats: None,
             stale_before: 0,
@@ -673,12 +675,18 @@ impl Publisher {
             EngineEvent::EncoderOpened(identity) => self.on_encoder_opened(identity, now),
             EngineEvent::AudioNotice(message) => {
                 if message.is_empty() {
+                    self.audio_notice = None;
+                    if self.phase == Phase::Live {
+                        self.status = "В эфире".into();
+                        return vec![Outcome::State(self.sharing())];
+                    }
                     return Vec::new();
                 }
                 // A local audio boundary is not an attempt failure: keep the
-                // track and the phase, show the one line while live.
-                self.status = message;
+                // track and the phase, and show the notice while live.
+                self.audio_notice = Some(message.clone());
                 if self.phase == Phase::Live {
+                    self.status = message;
                     vec![Outcome::State(self.sharing())]
                 } else {
                     Vec::new()
@@ -935,7 +943,10 @@ impl Publisher {
         }
         self.phase = Phase::Live;
         self.deadline = None;
-        self.status = "В эфире".into();
+        self.status = self
+            .audio_notice
+            .clone()
+            .unwrap_or_else(|| "В эфире".into());
         // Only an attempt that really reached the air becomes the confirmed
         // configuration. A preflight or an in-flight restart never does. The
         // audio flag is the track the engine actually opened, not merely the
@@ -978,6 +989,7 @@ impl Publisher {
         }
         self.phase = Phase::Failed;
         self.status = message.to_owned();
+        self.audio_notice = None;
         self.error = Some(message.to_owned());
         self.cpu_fallback = cpu_fallback;
         self.hardware = None;
@@ -1036,6 +1048,7 @@ impl Publisher {
         self.stop_deadline = None;
         self.stats = None;
         self.error = None;
+        self.audio_notice = None;
         self.restarting = false;
         self.preflighting = false;
         self.pending_bitrate = None;
@@ -1082,6 +1095,7 @@ impl Publisher {
         self.deadline = None;
         self.stop_deadline = None;
         self.status.clear();
+        self.audio_notice = None;
         self.error = None;
         self.stats = None;
         self.cpu_fallback = None;

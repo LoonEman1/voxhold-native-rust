@@ -167,22 +167,15 @@ where
     }
     let mut audio_scope = None;
     if request.audio {
-        // Resolve the same normalized scope and route the engine will start: a
-        // window stays an INCLUDE process scope and the monitor validates the
-        // original-session plan. A legacy `Device` value cannot be preflighted
-        // as a whole-device capture.
-        let opened = wire::open_request_audio(
+        // Validate the same normalized scope and route the engine will start
+        // without spawning a live refresh worker or retiring a whole mixer.
+        audio_scope = wire::preflight_request_audio(
             true,
             request.effective_audio_scope(),
             &request.source,
+            cancelled,
             platform,
         )?;
-        if let Some(opened) = opened {
-            audio_scope = Some(opened.label.clone());
-            // `SystemAudio` joins its worker with its bounded timeout; the
-            // temporary mixer is retired on drop. Both are off the UI thread.
-            drop(opened);
-        }
     }
     if cancelled.load(Ordering::SeqCst) {
         return Err(PREFLIGHT_CANCELLED.into());

@@ -195,7 +195,10 @@ impl Harness {
             0,
         )
         .expect("the initial plan opens");
-        let active = producer.roots().collect();
+        let active: BTreeMap<u32, Option<u64>> = producer
+            .roots()
+            .map(|pid| (pid, Some(u64::from(pid))))
+            .collect();
         let (done_tx, done) = mpsc::channel();
         let (exited_tx, exited) = mpsc::channel();
         let (refresh, commands) = MonitorRefresh::spawn_probed(
@@ -476,5 +479,67 @@ fn the_refresh_is_monitor_only() {
             pid: 4_242
         }),
         "a window keeps its single scope, not the monitor refresh"
+    );
+}
+
+#[test]
+fn swapping_the_last_root_for_a_new_one_in_one_tick_never_drops_the_new_root() {
+    let only_music = snapshot_of(&[music()]);
+    let mut harness = Harness::new(&[100], vec![only_music]);
+
+    harness.block();
+    harness.refresh();
+    let block = harness.block();
+
+    assert_eq!(harness.roots(), vec![200]);
+    assert_eq!(harness.opened(), vec![100, 200]);
+    assert_eq!(left_at(&block, BLOCK_FRAMES as usize - 1), 200);
+}
+
+#[test]
+fn pid_reuse_with_a_new_creation_time_replaces_the_capture() {
+    let reused = snapshot_of(&[(100, Some("newgame.exe"), 9_999)]);
+    let mut harness = Harness::new(&[100], vec![reused]);
+
+    harness.block();
+    harness.refresh();
+    harness.block();
+
+    assert_eq!(harness.roots(), vec![100]);
+    assert_eq!(harness.opened(), vec![100, 100]);
+}
+
+#[test]
+fn dropping_a_refresh_producer_with_a_full_command_channel_never_deadlocks() {
+    let many: Vec<(u32, Option<&'static str>, u64)> = (1_000..1_030)
+        .map(|pid| (pid, Some("app.exe"), u64::from(pid)))
+        .collect();
+    let full = snapshot_of(&many);
+    let harness = Harness::new(&[], vec![full]);
+
+    harness.producer.tick();
+    let exited = harness.exited;
+    drop(harness.producer);
+    exited
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker must exit even if bounded commands channel was full");
+}
+
+#[test]
+fn an_unconfirmed_notice_clears_when_the_next_refresh_confirms() {
+    let risky = snapshot_of(&[game(), (400, None, 400)]);
+    let clean = snapshot_of(&[game()]);
+    let mut harness = Harness::new(&[100], vec![risky, clean]);
+
+    harness.refresh();
+    harness.block();
+    assert!(harness.take_notice().is_some_and(|text| !text.is_empty()));
+
+    harness.refresh();
+    harness.block();
+    assert_eq!(
+        harness.take_notice().as_deref(),
+        Some(""),
+        "a confirmed snapshot emits ClearNotice"
     );
 }

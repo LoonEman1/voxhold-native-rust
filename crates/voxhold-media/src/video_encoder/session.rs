@@ -28,7 +28,10 @@ use std::{
     },
 };
 
-use libwebrtc::{native::yuv_helper::i420_to_nv12, video_frame::I420Buffer};
+use libwebrtc::{
+    native::yuv_helper::i420_to_nv12,
+    video_frame::{I420Buffer, VideoBuffer},
+};
 
 use super::{AdapterInfo, Codec, EncodeQuery};
 use crate::screen_capture::CapturedImage;
@@ -159,6 +162,7 @@ impl Nv12Pool {
         let Ok(mut free) = self.free.lock() else {
             return;
         };
+        free.retain(|buffer| buffer.width == width && buffer.height == height);
         if free.len() < self.limit {
             free.push(PooledNv12 {
                 width,
@@ -216,6 +220,11 @@ fn nv12_from_i420(buffer: &I420Buffer, width: u32, height: u32) -> Vec<u8> {
 fn write_nv12(buffer: &I420Buffer, width: u32, height: u32, data: &mut [u8]) -> bool {
     let (stride_y, stride_u, stride_v) = buffer.strides();
     let (chroma_width, chroma_height) = (buffer.chroma_width(), buffer.chroma_height());
+    let expected_cw = width.div_ceil(2);
+    let expected_ch = height.div_ceil(2);
+    let Some(dst_stride_uv) = chroma_width.checked_mul(2) else {
+        return false;
+    };
     let Some(luma) = (width as usize).checked_mul(height as usize) else {
         return false;
     };
@@ -225,20 +234,38 @@ fn write_nv12(buffer: &I420Buffer, width: u32, height: u32, data: &mut [u8]) -> 
     else {
         return false;
     };
+    let Some(total) = luma.checked_add(uv) else {
+        return false;
+    };
     if width == 0
         || height == 0
-        || data.len() != luma + uv
+        || buffer.width() != width
+        || buffer.height() != height
+        || chroma_width != expected_cw
+        || chroma_height != expected_ch
+        || stride_y < width
+        || stride_u < chroma_width
+        || stride_v < chroma_width
+        || data.len() != total
         || i32::try_from(width).is_err()
         || i32::try_from(height).is_err()
+        || i32::try_from(stride_y).is_err()
+        || i32::try_from(stride_u).is_err()
+        || i32::try_from(stride_v).is_err()
+        || i32::try_from(dst_stride_uv).is_err()
     {
         return false;
     }
     let (data_y, data_u, data_v) = buffer.data();
+    let (Some(y_bytes), Some(u_bytes), Some(v_bytes)) = (
+        (stride_y as usize).checked_mul(height as usize),
+        (stride_u as usize).checked_mul(chroma_height as usize),
+        (stride_v as usize).checked_mul(chroma_height as usize),
+    ) else {
+        return false;
+    };
     // The libyuv wrapper asserts these bounds before crossing the FFI.
-    if data_y.len() < stride_y as usize * height as usize
-        || data_u.len() < stride_u as usize * chroma_height as usize
-        || data_v.len() < stride_v as usize * chroma_height as usize
-    {
+    if data_y.len() < y_bytes || data_u.len() < u_bytes || data_v.len() < v_bytes {
         return false;
     }
     let (dst_y, dst_uv) = data.split_at_mut(luma);
@@ -252,7 +279,7 @@ fn write_nv12(buffer: &I420Buffer, width: u32, height: u32, data: &mut [u8]) -> 
         dst_y,
         width,
         dst_uv,
-        chroma_width * 2,
+        dst_stride_uv,
         width as i32,
         height as i32,
     );
@@ -678,5 +705,30 @@ mod conversion_tests {
                 pool.reused()
             );
         }
+    }
+
+    #[test]
+    fn write_nv12_rejects_mismatched_dimensions_and_pool_evicts_stale_sizes() {
+        let small = synthetic(64, 64, false);
+        let small_len = nv12_length(&small, 64, 64).unwrap();
+        let mut small_buf = vec![0u8; small_len];
+        assert!(write_nv12(&small, 64, 64, &mut small_buf));
+        // Asking `write_nv12` to treat a 64x64 buffer as 128x64 or 64x128 must
+        // fail cleanly before crossing the FFI boundary.
+        let mut large_buf = vec![0u8; 128 * 64 * 3 / 2];
+        assert!(!write_nv12(&small, 128, 64, &mut large_buf));
+        assert!(!write_nv12(&small, 64, 128, &mut large_buf));
+
+        // Pool release at a new resolution evicts full stale buffers first.
+        let pool = Nv12Pool::new(2);
+        let a1 = pool.acquire(64, 64, small_len);
+        let a2 = pool.acquire(64, 64, small_len);
+        pool.release(64, 64, a1);
+        pool.release(64, 64, a2);
+        let b1 = pool.acquire(128, 128, 128 * 128 * 3 / 2);
+        pool.release(128, 128, b1);
+        let reused = pool.acquire(128, 128, 128 * 128 * 3 / 2);
+        assert_eq!(reused.len(), 128 * 128 * 3 / 2);
+        assert_eq!(pool.reused(), 1);
     }
 }

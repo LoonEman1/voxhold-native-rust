@@ -174,13 +174,15 @@ impl VoicePanel {
             } => {
                 // The room path reports the endpoint it actually opened. Keep
                 // the live controls on that value so the next PTT/mute State
-                // does not send an obsolete `index:name` back. A total failure
-                // must not overwrite the requested value, but the applied slot
-                // still records `None` so settings stop claiming it is playing.
+                // does not send an obsolete `index:name` back. On a total
+                // failure (`!audible && !working`), do not clobber the user's
+                // persisted preference via `applied_output`.
                 if audible || working {
                     self.controls.output = applied.clone();
+                    self.applied_output = Some(applied);
+                } else {
+                    self.applied_output = None;
                 }
-                self.applied_output = Some(applied);
                 self.device_error = error.unwrap_or_default();
             }
             VoiceUpdate::AudioMode(applied) => {

@@ -87,7 +87,7 @@ pub(crate) struct MixState {
 enum Msg {
     Remove(String, u64),
     Frame(String, u64, Vec<i16>),
-    Sink(Box<dyn Sink>),
+    Sink(u64, Box<dyn Sink>),
 }
 
 /// Current attachment generation per track id. A re-offered track gets a new
@@ -211,6 +211,10 @@ struct Metrics {
     /// it when a `Msg::Sink` replaces the device, so both the reported value and
     /// the stability proof belong to that device only.
     sink_blocks: AtomicU64,
+    /// Generation of the sink currently installed on the worker thread. Any
+    /// poll before the worker processes `Msg::Sink` sees `installed_gen !=
+    /// sink_gen` and reads `blocks_written = 0` / `stable() == false`.
+    installed_gen: AtomicU64,
     running: AtomicBool,
 }
 
@@ -434,9 +438,11 @@ pub(crate) struct Playout {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
     /// Proof window of the current sink. The worker resets the per-sink block
-    /// counter when it installs a new device, so replacing the sink restarts the
-    /// window and a new (possibly dead) device cannot inherit the old proof.
+    /// counter and installs the generation when it replaces the device, so
+    /// replacing the sink restarts the window and a queued/stalled swap cannot
+    /// inherit the old proof.
     stability: Arc<Mutex<Stability>>,
+    sink_gen: u64,
     /// Stable id of the device that was actually opened; `None` is the Windows
     /// default. This differs from the request when a legacy id was migrated or
     /// a removed selection fell back to the default.
@@ -454,6 +460,7 @@ pub(super) type DeviceList = dyn Fn() -> Vec<OutputDevice> + Send + Sync;
 #[derive(Clone, Copy, Debug)]
 struct Stability {
     since: Instant,
+    generation: u64,
 }
 
 /// A cheap handle a source task uses to push decoded frames.
@@ -581,6 +588,7 @@ impl Playout {
         // A freshly opened sink is running until the thread proves otherwise;
         // the old `started < 250 ms` shortcut hid an immediate failure.
         metrics.running.store(true, Ordering::Relaxed);
+        metrics.installed_gen.store(1, Ordering::Release);
         let worker_metrics = metrics.clone();
         let state = StateSlot::default();
         let worker_state = state.clone();
@@ -588,6 +596,11 @@ impl Playout {
         let worker_tap = tap.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
+        let stability = Arc::new(Mutex::new(Stability {
+            since: Instant::now(),
+            generation: 1,
+        }));
+        let worker_stability = stability.clone();
         let thread = std::thread::Builder::new()
             .name("voxhold-playout".into())
             .spawn(move || {
@@ -598,6 +611,7 @@ impl Playout {
                     worker_state,
                     worker_tap,
                     worker_stop,
+                    worker_stability,
                 )
             })
             .map_err(|error| format!("Не удалось запустить микшер: {error}"))?;
@@ -615,9 +629,8 @@ impl Playout {
             serial: MIXER_SERIAL.fetch_add(1, Ordering::Relaxed) + 1,
             stop,
             thread: Some(thread),
-            stability: Arc::new(Mutex::new(Stability {
-                since: Instant::now(),
-            })),
+            stability,
+            sink_gen: 1,
             applied: chosen.applied,
             selection_error,
             devices,
@@ -650,19 +663,21 @@ impl Playout {
     ) -> Result<Option<String>, SwitchFailure> {
         let chosen = choose_output(device, &(self.devices)()).map_err(SwitchFailure::Resolve)?;
         let sink = (self.open)(chosen.index, PLAYOUT_RATE).map_err(SwitchFailure::Open)?;
+        let next_gen = self.sink_gen.saturating_add(1);
         self.sender
-            .try_send(Msg::Sink(sink))
+            .try_send(Msg::Sink(next_gen, sink))
             .map_err(|_| SwitchFailure::Open("Микшер воспроизведения недоступен.".to_owned()))?;
         // The new device has to prove itself from scratch. Its per-sink block
-        // counter is reset by the worker when the swap is installed, so the old
-        // sink's writes can never count toward the new proof. These fields
-        // describe the sink that is current now, so every later comparison sees
-        // the switch.
+        // counter and installed generation are updated by the worker when the
+        // swap is installed, so the old sink's writes and elapsed time can
+        // never count toward the new proof.
+        self.sink_gen = next_gen;
         self.applied = chosen.applied.clone();
         self.selection_error = None;
         if let Ok(mut stability) = self.stability.lock() {
             *stability = Stability {
                 since: Instant::now(),
+                generation: next_gen,
             };
         }
         Ok(chosen.applied)
@@ -689,7 +704,11 @@ impl Playout {
     }
 
     pub(crate) fn stats(&self) -> PlayoutStats {
-        self.metrics.snapshot()
+        let mut stats = self.metrics.snapshot();
+        if self.metrics.installed_gen.load(Ordering::Acquire) != self.sink_gen {
+            stats.blocks_written = 0;
+        }
+        stats
     }
 
     pub(crate) fn running(&self) -> bool {
@@ -698,18 +717,27 @@ impl Playout {
 
     /// A sink proves stability by living `STABLE_AFTER` and accepting
     /// `STABLE_BLOCKS` whole blocks since the current sink was installed. The
-    /// per-sink counter makes both halves of the proof exact.
+    /// generation check ensures a pending `Msg::Sink` cannot inherit the old
+    /// sink's blocks or elapsed time.
     pub(crate) fn stable(&self, now: Instant) -> bool {
+        if self.metrics.installed_gen.load(Ordering::Acquire) != self.sink_gen {
+            return false;
+        }
         let Ok(stability) = self.stability.lock() else {
             return false;
         };
-        now.duration_since(stability.since) >= STABLE_AFTER
-            && self.metrics.sink_blocks.load(Ordering::Relaxed) >= STABLE_BLOCKS
+        stability.generation == self.sink_gen
+            && now.duration_since(stability.since) >= STABLE_AFTER
+            && self.metrics.sink_blocks.load(Ordering::Acquire) >= STABLE_BLOCKS
     }
 
     #[cfg(test)]
     pub(crate) fn written_blocks(&self) -> u64 {
-        self.metrics.sink_blocks.load(Ordering::Relaxed)
+        if self.metrics.installed_gen.load(Ordering::Acquire) != self.sink_gen {
+            0
+        } else {
+            self.metrics.sink_blocks.load(Ordering::Acquire)
+        }
     }
 
     #[cfg(test)]
@@ -745,6 +773,7 @@ fn run(
     state: StateSlot,
     tap: Tap,
     stop: Arc<AtomicBool>,
+    stability: Arc<Mutex<Stability>>,
 ) {
     let mut mixer = Mixer::default();
     let mut pool = SourcePool::default();
@@ -767,12 +796,20 @@ fn run(
                 Ok(Msg::Frame(id, epoch, frame)) => {
                     apply_frame(&mut epochs, &mut pool, &id, epoch, frame);
                 }
-                Ok(Msg::Sink(next)) => {
+                Ok(Msg::Sink(next_gen, next)) => {
                     let mut old = std::mem::replace(&mut sink, next);
                     old.close();
                     // The reported proof belongs to the sink that is installed
-                    // now; the previous device's blocks must not carry over.
-                    metrics.sink_blocks.store(0, Ordering::Relaxed);
+                    // now; reset the counter and anchor `since` to the actual
+                    // installation time before publishing `installed_gen`.
+                    metrics.sink_blocks.store(0, Ordering::Release);
+                    if let Ok(mut stability) = stability.lock() {
+                        *stability = Stability {
+                            since: Instant::now(),
+                            generation: next_gen,
+                        };
+                    }
+                    metrics.installed_gen.store(next_gen, Ordering::Release);
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     stopped = true;
@@ -822,7 +859,7 @@ fn run(
             if !sink.write(&block) {
                 break;
             }
-            metrics.sink_blocks.fetch_add(1, Ordering::Relaxed);
+            metrics.sink_blocks.fetch_add(1, Ordering::Release);
             filled += 1;
             // Without attached sources, keep the device alive with silence but
             // do not spin through the buffers faster than real time.

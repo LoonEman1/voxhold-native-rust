@@ -288,7 +288,7 @@ fn a_missing_creation_time_is_unconfirmed_and_never_published() {
 }
 
 #[test]
-fn a_shared_process_is_refused_instead_of_mixed_twice() {
+fn a_shared_process_is_reported_without_blocking_capture() {
     let tree = ProcessTree::new([local_node(), node(100, 0, Some("browser.exe"), Some(100))]);
     let snapshot = snapshot_of(
         &[
@@ -298,9 +298,22 @@ fn a_shared_process_is_refused_instead_of_mixed_twice() {
         tree,
     );
 
-    let error = resolve_plan(&snapshot, 999, Some("voxhold-native-rust.exe"))
-        .expect_err("two sessions of one process cannot be split");
-    assert!(error.contains("один процесс"), "{error}");
+    let resolved = resolve_plan(&snapshot, 999, Some("voxhold-native-rust.exe"))
+        .expect("a multi-session original process is still captured once");
+    assert_eq!(resolved.plan.roots, vec![100]);
+    assert!(resolved.plan.has_shared_process());
+    assert!(!resolved.plan.is_confirmed());
+}
+
+#[test]
+fn an_empty_initial_snapshot_resolves_for_live_refresh() {
+    let tree = ProcessTree::new([local_node()]);
+    let snapshot = snapshot_of(&[], tree);
+
+    let resolved = resolve_plan(&snapshot, 999, Some("voxhold-native-rust.exe"))
+        .expect("starting a monitor before any app plays audio stays valid");
+    assert!(resolved.plan.is_empty());
+    assert!(resolved.sessions.is_empty());
 }
 
 #[test]

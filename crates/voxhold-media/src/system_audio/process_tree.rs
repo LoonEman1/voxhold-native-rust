@@ -104,10 +104,13 @@ impl ProcessTree {
 
     /// Whether `pid` is a proper descendant of `ancestor`.
     ///
-    /// The walk is bounded and keeps a visited set. A missing parent, a cycle
-    /// or the depth bound returns [`Ancestry::Unknown`]; it never quietly
-    /// returns `Unrelated`, because a caller would then treat a possible child
-    /// as a separate process tree.
+    /// On Windows, processes are not reparented when their parent exits (for
+    /// example, Explorer's `userinit.exe` exits right after login), and an
+    /// exited parent's PID can later be reused by a younger process. Walking
+    /// into an exited parent or a younger process stops the chain cleanly as
+    /// `Descendant` (if `ancestor` was already seen) or `Unrelated`. A missing
+    /// target `pid`, a cycle or hitting [`MAX_ANCESTRY_DEPTH`] still returns
+    /// [`Ancestry::Unknown`].
     pub fn ancestry(&self, pid: u32, ancestor: u32) -> Ancestry {
         if pid == 0 || ancestor == 0 || pid == ancestor {
             return Ancestry::Unrelated;
@@ -122,7 +125,11 @@ impl ProcessTree {
         let mut found = false;
         for _ in 0..MAX_ANCESTRY_DEPTH {
             let Some(node) = self.nodes.get(&current) else {
-                return Ancestry::Unknown;
+                return if found {
+                    Ancestry::Descendant
+                } else {
+                    Ancestry::Unrelated
+                };
             };
             let parent = node.parent;
             if parent == 0 {
@@ -135,9 +142,17 @@ impl ProcessTree {
             if !visited.insert(parent) {
                 return Ancestry::Unknown;
             }
-            if !self.nodes.contains_key(&parent) {
-                return Ancestry::Unknown;
-            }
+            let Some(parent_node) = self.nodes.get(&parent) else {
+                if parent == ancestor {
+                    found = true;
+                }
+                return if found {
+                    Ancestry::Descendant
+                } else {
+                    Ancestry::Unrelated
+                };
+            };
+            let _ = parent_node;
             if parent == ancestor {
                 found = true;
             }
@@ -156,7 +171,7 @@ impl ProcessTree {
         if root == 0 || target == 0 {
             return Ancestry::Unrelated;
         }
-        if !self.nodes.contains_key(&root) {
+        if !self.nodes.contains_key(&root) || !self.nodes.contains_key(&target) {
             return Ancestry::Unknown;
         }
         self.ancestry(target, root)
@@ -205,10 +220,13 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_parent_is_unknown_not_unrelated() {
-        let tree = ProcessTree::new([node(150, 999)]);
-        assert_eq!(tree.ancestry(150, 100), Ancestry::Unknown);
-        assert_eq!(tree.ancestry(150, 999), Ancestry::Unknown);
+    fn an_exited_parent_terminates_the_walk_while_missing_targets_stay_unknown() {
+        let tree = ProcessTree::new([node(150, 999), node(200, 150)]);
+        // Exited launcher/userinit (999) above live Windows processes is normal.
+        assert_eq!(tree.ancestry(150, 100), Ancestry::Unrelated);
+        assert_eq!(tree.ancestry(200, 150), Ancestry::Descendant);
+        assert_eq!(tree.ancestry(150, 999), Ancestry::Descendant);
+        // A missing target or root itself is still Unknown.
         assert_eq!(tree.subtree_relation(100, 150), Ancestry::Unknown);
         assert_eq!(tree.ancestry(999, 150), Ancestry::Unknown);
     }

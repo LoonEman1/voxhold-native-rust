@@ -458,6 +458,7 @@ impl Session {
                         error: Some(message),
                     });
                 } else {
+                    self.output.confirmed(applied.clone());
                     self.controls.output = applied.clone();
                     events.push(Event::Output {
                         applied,

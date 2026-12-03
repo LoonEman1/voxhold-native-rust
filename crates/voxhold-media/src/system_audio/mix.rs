@@ -7,30 +7,17 @@
 //! falls back to a whole-device capture.
 //!
 //! Contract:
-//! - [`MultiSourceProducer`] implements [`AudioProducer`](super::AudioProducer)
-//!   and returns exactly one stereo 10 ms block per call, including silence.
-//! - Every root has its own bounded queue ([`MAX_QUEUE_BLOCKS`]). A full queue
-//!   drops its oldest block and counts it; the engine tick never waits.
-//! - All sources share one [`BlockClock`]/[`Timeline`]. A source block is used
-//!   only when its start frame equals the master block; a stale block is
-//!   discarded, never replayed. A missing block fades that source to silence.
-//! - Sources are mixed sample-wise in `i32` and clamped to `i16`, so a loud
-//!   sum saturates instead of wrapping and L/R stay independent.
-//! - A root can be added or removed during playback. Removing it stops the
-//!   capture and drops its queue; the remaining roots continue. With no roots
-//!   the producer still returns silence blocks.
-//! - An open failure is a typed error (`MixError`). The initial plan is strict:
-//!   if any planned root cannot open, `start` fails instead of silently
-//!   publishing a different route. A runtime `add_root` failure is queued and
-//!   the existing roots keep playing; when every owned root has failed,
-//!   [`AudioProducer::failure`](super::AudioProducer::failure) becomes terminal
-//!   so the engine stops a silent publication.
-//! - The mixer does not deduplicate. It mixes exactly the blocks its sources
-//!   return. Near-simultaneous copies are summed; removing a duplicate is the
-//!   job of the capture plan and its verified session roles, not of this mixer.
+//! - [`MultiSourceProducer`] implements [`AudioProducer`](super::AudioProducer),
+//!   returning one stereo 10 ms block per call (silence if empty).
+//! - Per-root bounded queue ([`MAX_QUEUE_BLOCKS`]): drops oldest block when full.
+//! - Shared [`BlockClock`]/[`Timeline`]: only blocks at master frame are mixed;
+//!   stale blocks are discarded and gaps fade to silence.
+//! - Samples mix in `i32` and clamp to `i16` with independent L/R channels.
+//! - Dynamic root add/remove leaves other roots playing; start is atomic/strict,
+//!   while runtime failure is queued and terminal only when all owned roots fail.
+//! - No deduplication here; [`CapturePlan`](super::plan::CapturePlan) owns that.
 //!
-//! The source adapter owns the real capture. Tests inject fakes through
-//! [`CaptureSourceFactory`], so no COM, WASAPI or device is needed.
+//! Tests inject fake sources via [`CaptureSourceFactory`].
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -352,14 +339,7 @@ impl Track {
     }
 
     fn add_fade_out(&self, out: &mut [i32; BLOCK_SAMPLES]) {
-        for frame in 0..RAMP_FRAMES {
-            let step = (frame + 1) as i32;
-            let remaining = RAMP_FRAMES as i32 - step;
-            for channel in 0..CHANNELS as usize {
-                let index = frame * CHANNELS as usize + channel;
-                out[index] += i32::from(self.last[channel]) * remaining / RAMP_FRAMES as i32;
-            }
-        }
+        FadeOut { last: self.last }.add(out);
     }
 
     /// Hand the source to the stopper thread and return the cumulative
@@ -529,11 +509,32 @@ impl MultiSourceProducer {
             return Ok(());
         }
         if self.tracks.contains_key(&root) {
-            // The root started through another path first. Do not leak the
-            // prepared capture; retire it off the tick.
             self.retirer.retire(source);
             return Ok(());
         }
+        self.install_root(root, source);
+        Ok(())
+    }
+
+    /// Atomically replace an existing root (e.g. after PID reuse) with a
+    /// newly prepared capture without letting `remove_root` bump the global
+    /// epoch before the replacement is installed.
+    pub(crate) fn replace_root(&mut self, prepared: PreparedRoot) -> Result<(), MixError> {
+        let PreparedRoot {
+            root,
+            source,
+            epoch,
+        } = prepared;
+        if epoch == u64::MAX || epoch != current_epoch(&self.epochs, root) {
+            self.retirer.retire(source);
+            return Ok(());
+        }
+        let _ = self.remove_root(root);
+        self.install_root(root, source);
+        Ok(())
+    }
+
+    fn install_root(&mut self, root: u32, source: Box<dyn CaptureSource>) {
         let (opens, base_dropped, base_late) = match self.statuses.get(&root) {
             Some(status) => (status.opens.saturating_add(1), status.dropped, status.late),
             None => (1, 0, 0),
@@ -553,7 +554,6 @@ impl MultiSourceProducer {
         );
         self.tracks
             .insert(root, Track::new(source, base_dropped, base_late));
-        Ok(())
     }
 
     /// Discard a prepared capture without opening anything and without blocking
@@ -907,16 +907,12 @@ impl CaptureSourceFactory for ProcessLoopbackFactory {
         _clock: BlockClock,
         session: Option<&AudioSessionSnapshot>,
     ) -> Result<Box<dyn CaptureSource>, SourceOpenError> {
-        let expected = session
-            .cloned()
-            .or_else(|| self.expected.get(&root).cloned());
-        let Some(session) = expected else {
+        let expected = session.cloned().or_else(|| self.expected.get(&root).cloned());
+        let Some(session) = expected.filter(|session| session.pid == root) else {
             return Err(SourceOpenError::identity_changed());
         };
         let Some(provider) = self.provider.as_mut() else {
-            return Err(SourceOpenError::snapshot_unavailable(
-                "Нет источника свежего снимка процессов.",
-            ));
+            return Err(SourceOpenError::snapshot_unavailable("Нет источника свежего снимка процессов."));
         };
         let tree_before = provider().map_err(SourceOpenError::snapshot_unavailable)?;
         if !super::enumerator::same_process(&session, &tree_before) {

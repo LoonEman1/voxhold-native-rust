@@ -346,6 +346,55 @@ mod tests {
     }
 
     #[test]
+    fn the_preflight_and_engine_resolve_the_same_monitor_plan_fixture() {
+        use crate::publisher::plan_audio_test_support::{
+            Call, PlanPlatform, fixture_plan, monitor_request,
+        };
+        use crate::screen_capture::CapturedImage;
+        use libwebrtc::video_frame::I420Buffer;
+
+        let platform = PlanPlatform::new(fixture_plan());
+        let request = monitor_request();
+        let cancelled = AtomicBool::new(false);
+        let report = run_with_platform(
+            &request,
+            &cancelled,
+            PREFLIGHT_BUDGET,
+            |_source, _target, _fps, latest| {
+                latest.publish(CapturedImage {
+                    width: 1920,
+                    height: 1080,
+                    i420: I420Buffer::new_black(1920, 1080),
+                    preview: None,
+                });
+                Ok(Box::new(TestCapture {
+                    latest: latest.clone(),
+                }) as Box<dyn PreflightCapture>)
+            },
+            &platform,
+        )
+        .expect("the monitor preflight opens the fixture plan");
+        assert_eq!(platform.calls(), vec![Call::Monitor]);
+        assert_eq!(platform.opened(), vec![100, 200]);
+
+        let engine =
+            crate::publisher::engine::PublisherEngine::start_synthetic_with_audio_platform(
+                request,
+                (1280, 720),
+                &platform,
+            )
+            .expect("the engine opens the same fixture plan");
+        assert!(engine.has_audio());
+        assert_eq!(platform.calls(), vec![Call::Monitor, Call::Monitor]);
+        assert_eq!(
+            platform.opened(),
+            vec![100, 200, 100, 200],
+            "both paths opened exactly the fixture roots"
+        );
+        assert_eq!(report.audio_scope, engine.audio_scope());
+    }
+
+    #[test]
     fn the_preflight_targets_the_selected_resolution() {
         assert_eq!(target_of(Quality::default()), (1920, 1080));
         assert_eq!(

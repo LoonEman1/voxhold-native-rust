@@ -86,6 +86,9 @@ pub struct Sharing {
     pub has_audio: bool,
     /// Actual scope of the opened system-audio capture, as the engine reports
     /// it (the real process/area). `None` when the track is not published.
+    /// Local UI only: the monitor plan reports a source count, while the legacy
+    /// window label may still name a local PID. Neither value is ever sent on
+    /// the wire.
     pub audio_scope: Option<String>,
     /// A confirmed stop+start is in flight. The UI must warn that the stream
     /// will restart instead of claiming a live change.

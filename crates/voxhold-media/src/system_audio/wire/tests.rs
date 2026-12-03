@@ -170,20 +170,30 @@ fn the_monitor_plan_keeps_game_and_music_and_drops_known_mixers() {
         node(100, 0, Some("game.exe"), Some(100)),
         node(200, 0, Some("music.exe"), Some(200)),
         node(300, 0, Some("fxsound.exe"), Some(300)),
-        node(400, 0, Some("voicemeeter.exe"), Some(400)),
+        node(400, 0, Some("voicemeeter_x64.exe"), Some(400)),
+        node(500, 0, Some("voicemeeterpro_x64.exe"), Some(500)),
     ]);
     let raws = [
         raw(1, 100, Some("C:\\Games\\game.exe")),
         raw(2, 200, Some("music.exe")),
         raw(3, 300, Some("C:\\Program Files\\FxSound\\FxSound.exe")),
-        raw(4, 400, Some("Voicemeeter.exe")),
+        raw(
+            4,
+            400,
+            Some("C:\\Program Files\\VB\\Voicemeeter\\voicemeeter_x64.exe"),
+        ),
+        raw(
+            5,
+            500,
+            Some("C:\\Program Files\\VB\\Voicemeeter\\voicemeeterpro_x64.exe"),
+        ),
     ];
     let snapshot = snapshot_of(&raws, tree);
 
     let resolved = resolve_plan(&snapshot, 999, Some("voxhold-native-rust.exe"))
         .expect("a known mixer copy is a supported configuration");
     assert_eq!(resolved.plan.roots, vec![100, 200]);
-    assert_eq!(resolved.plan.excluded_roots, vec![300, 400]);
+    assert_eq!(resolved.plan.excluded_roots, vec![300, 400, 500]);
     assert_eq!(resolved.plan.blocking_notices().count(), 0);
     assert_eq!(
         resolved
@@ -237,6 +247,11 @@ fn a_monitor_route_opens_only_the_plan_and_never_a_scope() {
         opened.label.contains("Исходных приложений")
             || opened.label.contains("исходных приложений"),
         "{}",
+        opened.label
+    );
+    assert!(
+        !opened.label.contains("100") && !opened.label.contains("200"),
+        "the plan label must not expose PIDs: {}",
         opened.label
     );
     assert!(!opened.label.contains("Всё устройство"));

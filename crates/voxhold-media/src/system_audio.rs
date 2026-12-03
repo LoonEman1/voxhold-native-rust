@@ -384,13 +384,13 @@ fn join_bounded(thread: JoinHandle<()>, timeout: Duration) {
 
 mod format;
 
-/// Pure planning model for the monitor capture. The Windows enumerator and the
-/// multi-process mixer are a separate slice; nothing here opens a device.
+/// Pure planning model for the monitor capture. Nothing here opens a device;
+/// the enumerator, mixer and `wire` module supply the runtime parts.
 pub mod plan;
 pub mod process_tree;
 
-/// Multi-process monitor mixer core. It consumes a `CapturePlan` and is not
-/// wired into `publisher/engine.rs` yet.
+/// Multi-process monitor mixer core. It consumes a `CapturePlan` and is started
+/// by `wire` for the publisher engine.
 pub mod mix;
 /// Pure common clock shared by every mixer source.
 pub mod timeline;

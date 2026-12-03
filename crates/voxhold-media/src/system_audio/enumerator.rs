@@ -38,17 +38,18 @@ pub(crate) struct RawSession {
 
 /// Verified re-output executable basenames. This is a small, documented known
 /// list for FxSound and the Voicemeeter family, not a universal virtual-mixer
-/// detector: an unknown mixer can still re-output another application's audio.
-/// Such a configuration needs live diagnosis or a window share, and its
-/// sessions stay [`SessionRole::Unknown`] and make the plan unconfirmed.
+/// detector. A readable image that is not in this list is still classified as
+/// [`SessionRole::Original`]; an unrecognized mixer therefore remains a
+/// limitation that needs live diagnosis or a window share. Only an unreadable
+/// image is [`SessionRole::Unknown`] and makes the plan unconfirmed.
 const KNOWN_REOUTPUT_IMAGES: &[&str] = &[
     "fxsound",
     "voicemeeter",
     "voicemeeter8",
     "voicemeeter8x64",
+    "voicemeeter_x64",
     "voicemeeterpro",
-    "voicemeeterbanana",
-    "voicemeeterpotato",
+    "voicemeeterpro_x64",
 ];
 
 /// Normalize an executable path or basename for the known list: only the last
@@ -193,8 +194,7 @@ pub(crate) fn fresh_process_tree() -> Result<ProcessTree, String> {
 #[cfg(windows)]
 mod windows;
 
-// No consumer in this slice; the re-export keeps the adapter name stable for
-// the engine/preflight PR.
+// The re-export is the production source used by `wire`.
 #[cfg(windows)]
 #[allow(unused_imports)]
 pub(crate) use windows::SystemSessionSource;
@@ -275,7 +275,7 @@ mod tests {
         let mut fxsound = raw(100, 7);
         fxsound.image_name = Some("C:\\Program Files\\FxSound\\FxSound.exe".into());
         let mut voicemeeter = raw(200, 8);
-        voicemeeter.image_name = Some("VoicemeeterBanana.exe".into());
+        voicemeeter.image_name = Some("Voicemeeter_x64.exe".into());
         let mut game = raw(300, 9);
         game.image_name = Some("C:\\Games\\game.exe".into());
 
@@ -289,7 +289,7 @@ mod tests {
             ProcessNode {
                 pid: 200,
                 parent: 0,
-                image_name: Some("voicemeeterbanana.exe".into()),
+                image_name: Some("voicemeeter_x64.exe".into()),
                 creation_time: Some(2),
             },
             ProcessNode {
@@ -325,8 +325,9 @@ mod tests {
             "FxSound.exe",
             "C:\\Program Files\\Voicemeeter\\voicemeeter.exe",
             "VOICEMEETER8X64.EXE",
+            "voicemeeter_x64.exe",
             "voicemeeterpro.exe",
-            "VoicemeeterPotato.exe",
+            "voicemeeterpro_x64.exe",
         ] {
             assert!(is_known_reoutput_image(image), "{image}");
         }

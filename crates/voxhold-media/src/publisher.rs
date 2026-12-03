@@ -1097,4 +1097,7 @@ mod reason;
 mod recovery;
 
 #[cfg(test)]
+mod plan_audio_test_support;
+
+#[cfg(test)]
 mod tests;

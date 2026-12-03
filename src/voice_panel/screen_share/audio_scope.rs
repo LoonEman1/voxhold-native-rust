@@ -1,11 +1,14 @@
 //! Audio-scope choices of the screen picker.
 //!
-//! Windows offers three honest scopes for the screen-share sound: the process
-//! tree of the selected window, the whole endpoint except this client, or the
-//! whole endpoint. The first two are process loopback (`Windows 10 build 20348+`
-//! or Windows 11); the third is the plain endpoint loopback. The picker states
-//! what the engine really captures instead of promising echo-free audio it
-//! cannot deliver with the whole-device scope.
+//! Windows offers three honest choices for the screen-share sound: the process
+//! tree of the selected window, the original application sessions selected by
+//! the monitor capture plan, or the whole endpoint. The first two use process
+//! loopback (`Windows 10 build 20348+` or Windows 11); the third is the plain
+//! endpoint loopback. The monitor plan excludes Voxhold and the known
+//! FxSound/Voicemeeter re-output, but it does not refresh sessions during one
+//! live publication and is not whole-device coverage. The picker states what
+//! the engine really captures instead of promising echo-free audio it cannot
+//! deliver with the whole-device choice.
 
 use super::*;
 use voxhold_media::system_audio::AudioScope;
@@ -17,7 +20,7 @@ pub(super) const DEVICE_LABEL: &str = "Всё устройство вывода"
 pub(super) const WINDOW_SENTENCE: &str =
     "Захватываются только процессы выбранного окна через Windows process loopback; если Windows его не поддерживает, трансляция завершится ошибкой.";
 pub(super) const EXCLUDE_SENTENCE: &str =
-    "Захватывается весь звук устройства вывода, кроме процессов Voxhold: голос комнаты и плеер в трансляцию не попадут. Если Windows не поддерживает process loopback, запуск завершится ошибкой, а не переходом на весь звук устройства.";
+    "Захватываются исходные звуковые сессии приложений: голос комнаты и плеер Voxhold не попадут, известный повторный вывод FxSound/Voicemeeter исключается. Живого обновления сессий во время эфира нет, и это не захват всего устройства. Если Windows не поддерживает process loopback, запуск завершится ошибкой.";
 pub(super) const DEVICE_SENTENCE: &str =
     "Захватывается всё, что воспроизводится на устройстве вывода по умолчанию, включая голос комнаты и плеер Voxhold.";
 

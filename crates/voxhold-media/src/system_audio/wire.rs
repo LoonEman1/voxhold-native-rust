@@ -243,15 +243,13 @@ pub(crate) fn open_route(
     }
 }
 
-/// Local label of a confirmed plan. It lists only PIDs, never image paths.
+/// Local label of a confirmed plan. It lists only a source count, never PIDs or
+/// image paths.
 fn plan_label(plan: &CapturePlan) -> String {
-    let roots = plan
-        .roots
-        .iter()
-        .map(u32::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
-    let mut label = format!("Звук исходных приложений (PID {roots})");
+    let mut label = format!(
+        "Звук исходных приложений (источников: {})",
+        plan.roots.len()
+    );
     if plan.excluded_reoutput().next().is_some() {
         label.push_str("; повторный вывод микшера исключён");
     }

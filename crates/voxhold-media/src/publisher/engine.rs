@@ -445,6 +445,28 @@ impl PublisherEngine {
         )
     }
 
+    /// Test entry point: the same synthetic publication with the audio platform
+    /// injectable. `prepare_audio` still runs the production route selection.
+    #[cfg(test)]
+    pub(crate) fn start_synthetic_with_audio_platform(
+        request: PublishRequest,
+        frame_size: (u32, u32),
+        platform: &dyn crate::system_audio::wire::AudioPlatform,
+    ) -> Result<Self, String> {
+        let (audio, audio_scope) = prepare_audio(&request, platform)?;
+        Self::spawn(
+            request,
+            Vec::new(),
+            "all".into(),
+            Box::new(SyntheticProducer::new(frame_size.0, frame_size.1, false)),
+            audio,
+            audio_scope,
+            Arc::new(PreviewStore::default()),
+            true,
+            None,
+        )
+    }
+
     /// Test entry point: the same synthetic publication with an injected
     /// hardware encoder. `plan` names the GPU path; the encoder is the double
     /// the test drives, so the engine code is exactly the production one.

@@ -149,9 +149,7 @@ async fn run_session(
                             _ => break,
                         }
                     }
-                    live.stream = None;
-                    live.stream_selection = None;
-                    live.clear_frame();
+                    live.close_stream();
                     return SessionEnd::Leave;
                 }
                 Pending::Stream(StreamCommand::Close { selection }) => {
@@ -161,9 +159,7 @@ async fn run_session(
                     // displaced before the worker read it.
                     let outcomes = viewer.leave_selection(selection, Instant::now());
                     if live.stream_selection == Some(selection) {
-                        live.stream = None;
-                        live.stream_selection = None;
-                        live.clear_frame();
+                        live.close_stream();
                     }
                     if let Err(end) = live.apply(outcomes, viewer).await {
                         return end;

@@ -760,10 +760,19 @@ impl Session {
     }
 
     fn switch_device(&mut self, id: &str, input: bool, events: &Events) -> SwitchResult {
-        // The room playout is not the ADM: switching its sink is a WinMM open,
-        // and the previous device stays open until the new one succeeded.
-        if !input && self.playout.is_some() {
-            return self.switch_playout(id, events);
+        // The room playout is not the ADM: while software playout owns the
+        // room, switching output never falls through into ADM (even if `playout`
+        // is temporarily `None` during retry backoff or suspend).
+        if !input && self.playout_mode == PlayoutMode::Software {
+            if self.playout.is_some() {
+                return self.switch_playout(id, events);
+            }
+            return SwitchResult {
+                switched: false,
+                audible: false,
+                applied: self.output.applied.clone(),
+                reason: None,
+            };
         }
         let opened_id = if input {
             self.input_opened.clone()
@@ -938,7 +947,9 @@ impl Drop for Session {
         if let Ok(mut tracks) = self.playout_tracks.lock() {
             tracks.detach();
         }
-        self.playout.take();
+        if let Some(mut playout) = self.playout.take() {
+            playout.revoke_and_stop();
+        }
         if let Some(mut mic) = self.mic.take() {
             mic.stop();
         }

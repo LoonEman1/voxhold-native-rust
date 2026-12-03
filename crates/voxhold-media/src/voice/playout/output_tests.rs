@@ -77,11 +77,13 @@ impl AdmPlayout for FakeAdm {
         }
     }
 
-    fn adm_set_playout(&self, _enabled: bool) {
+    fn adm_set_playout(&self, enabled: bool) {
         let mut state = self.state.lock().unwrap();
-        state.set_playout = true;
-        if state.selects.is_empty() {
-            state.set_playout_before_select = true;
+        if enabled {
+            state.set_playout = true;
+            if state.selects.is_empty() {
+                state.set_playout_before_select = true;
+            }
         }
     }
 

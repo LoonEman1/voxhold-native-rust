@@ -513,12 +513,6 @@ impl Live {
         .await;
     }
 
-    fn clear_frame(&self) {
-        if let Ok(mut frame) = self.frame.lock() {
-            frame.take();
-        }
-    }
-
     async fn drain_voice_media(
         &mut self,
         controller: &mut VoiceController,

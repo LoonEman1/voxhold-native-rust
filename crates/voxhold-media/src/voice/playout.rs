@@ -90,46 +90,11 @@ enum Msg {
     Sink(u64, Box<dyn Sink>),
 }
 
-/// Current attachment generation per track id. A re-offered track gets a new
-/// generation; frames and the end marker of the older task are then dropped, so
-/// the two receivers can never overlap in the mixer even before the aborted
-/// task has stopped.
-#[derive(Default)]
-struct Epochs {
-    current: std::collections::HashMap<String, u64>,
-}
-
-enum Epoch {
-    /// The task was replaced; its frame or end marker is stale.
-    Stale,
-    /// The current task keeps pushing.
-    Current,
-    /// A newer attachment takes the id; the old queued PCM must be discarded.
-    New,
-}
-
-impl Epochs {
-    fn frame(&mut self, id: &str, epoch: u64) -> Epoch {
-        match self.current.get(id) {
-            Some(&current) if epoch < current => Epoch::Stale,
-            Some(&current) if epoch == current => Epoch::Current,
-            _ => {
-                self.current.insert(id.to_owned(), epoch);
-                Epoch::New
-            }
-        }
-    }
-
-    /// An end marker only clears the source of the attachment that owns it.
-    fn ended(&mut self, id: &str, epoch: u64) -> bool {
-        if self.current.get(id) == Some(&epoch) {
-            self.current.remove(id);
-            true
-        } else {
-            false
-        }
-    }
-}
+mod epochs;
+#[cfg(test)]
+use epochs::{Epoch, Epochs};
+pub(crate) use epochs::{EpochTable, PlayoutOwner};
+use epochs::apply_frame;
 
 /// Take the decoded PCM out of a native frame. The pinned `libwebrtc` sink
 /// stores an owned `Vec` in `Cow`, so `into_owned` moves that buffer instead of
@@ -137,35 +102,6 @@ impl Epochs {
 fn take_frame_data(frame: AudioFrame<'_>) -> Vec<i16> {
     frame.data.into_owned()
 }
-
-/// Apply one decoded frame for its attachment generation. A new generation may
-/// discard the previous task's queued PCM, but never the participant's mixer
-/// source: gain and mute belong to the participant, not to the decoded stream.
-/// Returns whether the frame reached the source queue.
-fn apply_frame(
-    epochs: &mut Epochs,
-    pool: &mut SourcePool,
-    id: &str,
-    epoch: u64,
-    frame: Vec<i16>,
-) -> bool {
-    match epochs.frame(id, epoch) {
-        Epoch::Stale => false,
-        Epoch::Current => {
-            pool.push(id, frame);
-            true
-        }
-        Epoch::New => {
-            pool.remove(id);
-            pool.push(id, frame);
-            true
-        }
-    }
-}
-
-/// One attachment generation for the whole process. The mixer worker compares
-/// it per track id, so a late frame from a closed task is ignored.
-static ATTACH_SERIAL: AtomicU64 = AtomicU64::new(0);
 
 /// Bounded, coalesced state slot. A busy frame channel must never lose a gain
 /// snapshot: the newest snapshot waits here until the mixer thread takes it.
@@ -433,6 +369,8 @@ pub(crate) struct Playout {
     /// Generation of this mixer, used to tell a current attachment task from
     /// one bound to a replaced playout.
     serial: u64,
+    owner: PlayoutOwner,
+    epochs: EpochTable,
     /// Non-blocking shutdown signal; `Drop` sets it instead of sending on a
     /// possibly full channel.
     stop: Arc<AtomicBool>,
@@ -468,6 +406,8 @@ struct Stability {
 pub(crate) struct PlayoutClip {
     sender: SyncSender<Msg>,
     metrics: Arc<Metrics>,
+    epochs: EpochTable,
+    owner: Option<PlayoutOwner>,
 }
 
 impl PlayoutClip {
@@ -483,8 +423,14 @@ impl PlayoutClip {
     }
 
     /// Queue one decoded 10 ms frame. A full channel drops this frame and keeps
-    /// the source alive; only a closed playout ends the task.
+    /// the source alive; only a closed, stale, or revoked playout ends the task.
     pub(crate) fn push_frame(&self, track_id: &str, epoch: u64, block: Vec<i16>) -> bool {
+        if self.owner.as_ref().is_some_and(|owner| !owner.is_active()) {
+            return false;
+        }
+        if !self.epochs.is_active(track_id, epoch) {
+            return false;
+        }
         self.send(Msg::Frame(track_id.to_owned(), epoch, block))
     }
 
@@ -496,16 +442,15 @@ impl PlayoutClip {
         let _ = self.sender.send(Msg::Remove(track_id.to_owned(), epoch));
     }
 
-    /// Attach a decoded remote track. The task drains the engine sink into the
-    /// mixer until the track ends or the media session drops the handle.
-    pub(crate) fn attach(
+    /// Attach a decoded remote track using a pre-activated generation.
+    pub(crate) fn attach_with_epoch(
         &self,
         track_id: String,
+        epoch: u64,
         track: RtcAudioTrack,
         runtime: tokio::runtime::Handle,
     ) -> tokio::task::JoinHandle<()> {
         let clip = self.clone();
-        let epoch = ATTACH_SERIAL.fetch_add(1, Ordering::Relaxed) + 1;
         runtime.spawn(async move {
             // The sink produces no end callback; a clone of the track lets the
             // task notice `Ended` instead of waiting for a closed queue forever.
@@ -601,6 +546,11 @@ impl Playout {
             generation: 1,
         }));
         let worker_stability = stability.clone();
+        let serial = MIXER_SERIAL.fetch_add(1, Ordering::Relaxed) + 1;
+        let owner = PlayoutOwner::new(serial);
+        let worker_owner = owner.clone();
+        let epochs = EpochTable::default();
+        let worker_epochs = epochs.clone();
         let thread = std::thread::Builder::new()
             .name("voxhold-playout".into())
             .spawn(move || {
@@ -612,12 +562,16 @@ impl Playout {
                     worker_tap,
                     worker_stop,
                     worker_stability,
+                    worker_owner,
+                    worker_epochs,
                 )
             })
             .map_err(|error| format!("Не удалось запустить микшер: {error}"))?;
         let clip = PlayoutClip {
             sender: sender.clone(),
             metrics: metrics.clone(),
+            epochs: epochs.clone(),
+            owner: Some(owner.clone()),
         };
         Ok(Self {
             sender,
@@ -626,7 +580,9 @@ impl Playout {
             state,
             tap,
             open,
-            serial: MIXER_SERIAL.fetch_add(1, Ordering::Relaxed) + 1,
+            serial,
+            owner,
+            epochs,
             stop,
             thread: Some(thread),
             stability,
@@ -696,6 +652,32 @@ impl Playout {
         self.serial
     }
 
+    pub(crate) fn epochs(&self) -> &EpochTable {
+        &self.epochs
+    }
+
+    #[cfg(test)]
+    pub(crate) fn owner(&self) -> PlayoutOwner {
+        self.owner.clone()
+    }
+
+    /// Synchronously revoke playback ownership and wait briefly (~100 ms max)
+    /// for the playout thread to finish closing the sink before a replacement
+    /// or ADM fallback opens audio.
+    pub(crate) fn revoke_and_stop(&mut self) {
+        self.owner.revoke();
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let deadline = Instant::now() + Duration::from_millis(100);
+            while !thread.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if thread.is_finished() {
+                let _ = thread.join();
+            }
+        }
+    }
+
     /// Post-mix subscription for the W07 recorder. No consumer is wired in this
     /// stage; the seam is tested with the mixer's synthetic blocks.
     #[allow(dead_code)]
@@ -755,17 +737,17 @@ impl Playout {
 
 impl Drop for Playout {
     fn drop(&mut self) {
-        // Non-blocking: a full frame channel must not delay a leave. The thread
-        // observes the flag within one 2 ms tick and closes the sink.
+        // Non-blocking: revoke ownership immediately and signal stop without
+        // blocking a UI-driven teardown if the driver handle is wedged.
+        self.owner.revoke();
         self.stop.store(true, Ordering::SeqCst);
-        // Detach: closing the WinMM sink may wait a few milliseconds for the
-        // driver and must not delay a UI-driven leave.
         if let Some(thread) = self.thread.take() {
             drop(thread);
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     mut sink: Box<dyn Sink>,
     receiver: Receiver<Msg>,
@@ -774,14 +756,15 @@ fn run(
     tap: Tap,
     stop: Arc<AtomicBool>,
     stability: Arc<Mutex<Stability>>,
+    owner: PlayoutOwner,
+    mut epochs: EpochTable,
 ) {
     let mut mixer = Mixer::default();
     let mut pool = SourcePool::default();
-    let mut epochs = Epochs::default();
     let mut block = vec![0_i16; BLOCK_SAMPLES];
     let mut last_publish = Instant::now();
     'outer: loop {
-        if stop.load(Ordering::SeqCst) {
+        if stop.load(Ordering::SeqCst) || !owner.is_active() {
             break;
         }
         let mut stopped = false;
@@ -849,6 +832,9 @@ fn run(
         // The device clock paces the mixer: one 10 ms block per free buffer.
         let mut filled = 0;
         while sink.writable() && filled < 2 {
+            if stop.load(Ordering::SeqCst) || !owner.is_active() {
+                break 'outer;
+            }
             let started = Instant::now();
             mixer.render(Bus::Voice, &mut pool, &mut block);
             mixer
@@ -856,6 +842,9 @@ fn run(
                 .record_latency(started.elapsed().as_micros() as u32);
             // W07's recorder receives the limited room mix here.
             tap.emit(&block);
+            if stop.load(Ordering::SeqCst) || !owner.is_active() {
+                break 'outer;
+            }
             if !sink.write(&block) {
                 break;
             }
@@ -886,5 +875,7 @@ mod alloc_tests;
 mod observability_tests;
 #[cfg(test)]
 mod output_tests;
+#[cfg(test)]
+mod single_path_tests;
 #[cfg(test)]
 mod tests;

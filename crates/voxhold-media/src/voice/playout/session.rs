@@ -83,6 +83,12 @@ impl Session {
             self.playout = Some(playout);
             self.software_playout = true;
             self.playout_mode = PlayoutMode::Software;
+            if self.adm_calls_allowed() {
+                self.adm_playout().adm_set_playout(false);
+                if self.adm_playout().adm_running() {
+                    let _ = self.adm_playout().adm_stop();
+                }
+            }
             self.playout_attempts.opened();
             self.last_playout_report = std::time::Instant::now() - Duration::from_secs(1);
             let events = self.events.clone();
@@ -248,8 +254,9 @@ impl Session {
     /// is told immediately that the mixer no longer runs.
     pub(crate) fn suspend_playout(&mut self, events: &Events) {
         self.playout_suspended = true;
-        if self.playout.take().is_some() {
+        if let Some(mut playout) = self.playout.take() {
             self.detach_playout_tracks();
+            playout.revoke_and_stop();
         }
         self.report_audio(events);
     }
@@ -300,8 +307,10 @@ impl Session {
             self.push_playout_state();
             return;
         }
-        self.playout.take();
-        self.detach_playout_tracks();
+        if let Some(mut old) = self.playout.take() {
+            self.detach_playout_tracks();
+            old.revoke_and_stop();
+        }
         self.playout_attempts.reset_for_resume(now);
         if !self.attempt_software_playout(events, RecoveryCause::Resume) {
             // The retry ladder owns the next attempt; the UI must stop saying
@@ -347,8 +356,10 @@ impl Session {
                     // The sink opened but died before proving stability. This
                     // is one state transition: one failure, one message, no
                     // reattach and no immediate reopen.
-                    self.playout = None;
-                    self.detach_playout_tracks();
+                    if let Some(mut old) = self.playout.take() {
+                        self.detach_playout_tracks();
+                        old.revoke_and_stop();
+                    }
                     let outcome = self.playout_attempts.sink_died(now);
                     if outcome == FailureOutcome::AdmFallback {
                         self.engage_adm_fallback(events, RecoveryCause::Sink);
@@ -443,6 +454,12 @@ impl Session {
                 let selection_error = playout.selection_error();
                 self.playout = Some(playout);
                 self.playout_mode = PlayoutMode::Software;
+                if self.adm_calls_allowed() {
+                    self.adm_playout().adm_set_playout(false);
+                    if self.adm_playout().adm_running() {
+                        let _ = self.adm_playout().adm_stop();
+                    }
+                }
                 self.playout_reconnects = self.playout_reconnects.saturating_add(1);
                 if let Some(message) = selection_error {
                     // The saved endpoint is gone or ambiguous. Keep the default
@@ -507,8 +524,10 @@ impl Session {
     fn engage_adm_fallback(&mut self, events: &Events, cause: RecoveryCause) {
         self.playout_mode = PlayoutMode::AdmFallback;
         self.playout_attempts.to_adm();
-        self.playout = None;
         self.detach_playout_tracks();
+        if let Some(mut old) = self.playout.take() {
+            old.revoke_and_stop();
+        }
         // The ADM fallback must play the selected output when it still exists;
         // otherwise it plays the Windows default and reports that honestly.
         let selected = self

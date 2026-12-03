@@ -81,6 +81,8 @@ pub(super) fn test_clip(capacity: usize) -> (PlayoutClip, Receiver<Msg>, Arc<Met
     let clip = PlayoutClip {
         sender,
         metrics: metrics.clone(),
+        epochs: EpochTable::default(),
+        owner: None,
     };
     (clip, receiver, metrics)
 }
@@ -506,7 +508,7 @@ pub(super) fn drain(events: &Events) -> (u32, Option<PlayoutStats>) {
 
 /// A synthetic receiver for the attachment tests: no device and no network,
 /// but the same `RtcAudioTrack` the WebRTC callback hands to the worker.
-fn synthetic_track(id: &str) -> RtcAudioTrack {
+pub(super) fn synthetic_track(id: &str) -> RtcAudioTrack {
     let factory = PeerConnectionFactory::default();
     let source = libwebrtc::audio_source::native::NativeAudioSource::new(
         capture::source_options(),

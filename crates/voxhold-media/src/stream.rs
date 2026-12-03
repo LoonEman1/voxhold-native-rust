@@ -244,6 +244,13 @@ impl StreamViewer {
         self.muted
     }
 
+    /// Synchronously silence and stop the stream player's audio path before
+    /// its engine is dropped on the background release thread.
+    pub fn revoke_audio(&self) {
+        let _ = self.media.command(Command::ViewAudio { muted: true });
+        self.media.stop();
+    }
+
     /// Non-blocking: one queued engine event per call, so a burst of frames
     /// cannot starve signaling or the voice session on the same worker.
     ///

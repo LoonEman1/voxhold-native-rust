@@ -557,12 +557,36 @@ fn winmm_output_endpoint_ids_match_the_adm_playout_guids() {
     }
     let audio = PlatformAudio::new(false).expect("platform ADM");
     for device in outputs {
-        assert!(
-            audio.resolve(&device.id, false).is_some(),
-            "the WinMM render endpoint must map to a Core Audio playout: {}",
-            device.id
+        let Some(index) = audio.resolve(&device.id, false) else {
+            panic!(
+                "the WinMM render endpoint must map to a Core Audio playout: {}",
+                device.id
+            );
+        };
+        assert_eq!(
+            audio.device_id(index, false).as_deref(),
+            Some(device.id.as_str()),
+            "the resolved ADM index must name the same endpoint id"
         );
     }
+}
+
+#[test]
+fn an_explicit_adm_system_default_reports_no_specific_endpoint() {
+    assert_eq!(
+        output::output_applied_id("", Some("default-guid".into())),
+        None,
+        "system default is not claimed as a specific GUID"
+    );
+    assert_eq!(
+        output::output_applied_id("0:Speakers", Some("spk-guid".into())),
+        Some("spk-guid".into())
+    );
+    assert_eq!(
+        output::output_applied_id("0:Speakers", None),
+        Some("0:Speakers".into()),
+        "an endpoint-less driver keeps the legacy id"
+    );
 }
 
 #[test]

@@ -390,7 +390,7 @@ impl Voxhold {
         {
             self.voice
                 .as_ref()
-                .map(|panel| panel.read(cx).applied_output())
+                .and_then(|panel| panel.read(cx).applied_output())
         }
         #[cfg(not(feature = "voxhold-media"))]
         {

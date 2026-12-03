@@ -53,7 +53,13 @@ impl Session {
             Default::default()
         };
         self.output.request(outcome.applied.clone());
-        self.output.confirmed(outcome.applied.clone());
+        if outcome.started {
+            self.output.confirmed(outcome.applied.clone());
+        } else {
+            // A failed start is not a working applied endpoint, even when the
+            // request itself will be retried later.
+            self.output.failed();
+        }
         self.controls.output = outcome.applied.clone();
         outcome
     }

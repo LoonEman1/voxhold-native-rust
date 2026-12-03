@@ -37,10 +37,10 @@ impl VoicePanel {
         }
     }
 
-    /// The room output endpoint the engine reported as applied. `None` is the
-    /// Windows default.
-    pub fn applied_output(&self) -> Option<String> {
-        self.controls.output.clone()
+    /// The room output endpoint the engine reported as applied. The outer
+    /// `None` means no report yet; the inner `None` is the Windows default.
+    pub fn applied_output(&self) -> Option<Option<String>> {
+        self.applied_output.clone()
     }
 
     /// Microphone DSP from the settings tab. Ranges match the web sliders and

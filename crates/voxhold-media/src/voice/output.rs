@@ -92,6 +92,17 @@ pub(super) fn activate_saved_output(
     }
 }
 
+/// Applied output id reported after an ADM switch. An explicit system-default
+/// request stays `None` even though the ADM is pointed at the current default
+/// GUID; only a non-empty saved endpoint is canonicalized to that GUID.
+pub(super) fn output_applied_id(requested: &str, endpoint: Option<String>) -> Option<String> {
+    if requested.is_empty() {
+        None
+    } else {
+        endpoint.or_else(|| Some(requested.to_owned()))
+    }
+}
+
 /// What the ADM path actually plays after a fallback/resume attempt.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct AdmFallbackOutcome {

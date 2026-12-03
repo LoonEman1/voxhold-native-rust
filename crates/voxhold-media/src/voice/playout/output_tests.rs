@@ -91,7 +91,7 @@ impl AdmPlayout for FakeAdm {
         let mut state = self.state.lock().unwrap();
         state.starts = state.starts.saturating_add(1);
         if state.fail_start == Some(state.selected.unwrap_or(u16::MAX)) {
-            state.running = false;
+            // A failed switch can leave the previous ADM path running.
             return false;
         }
         state.running = true;
@@ -216,6 +216,29 @@ fn a_failed_selected_start_reports_the_default_not_the_selection() {
 }
 
 #[test]
+fn a_failed_selected_start_stops_a_running_adm_before_the_default() {
+    let adm = FakeAdm::new();
+    {
+        let mut state = adm.state.lock().unwrap();
+        state.running = true;
+        state.selected = Some(1);
+        state.fail_start = Some(1);
+    }
+    let outcome = apply_adm_fallback(&*adm, Some("ep-ok"));
+    assert_eq!(
+        outcome,
+        AdmFallbackOutcome {
+            applied: None,
+            started: true,
+        }
+    );
+    let state = adm.snapshot();
+    assert_eq!(state.stops, 1, "the still-running selected path is stopped");
+    assert_eq!(state.selects, [1, 0]);
+    assert_eq!(state.starts, 2);
+}
+
+#[test]
 fn a_failed_selected_apply_also_falls_back_to_the_default() {
     let adm = FakeAdm::with(Some(2), None, Some(0));
     let outcome = apply_adm_fallback(&*adm, Some("ep-fail"));
@@ -278,6 +301,16 @@ async fn the_session_fallback_clears_a_missing_selection() {
 }
 
 #[tokio::test]
+async fn a_fallback_that_cannot_start_marks_the_output_not_working() {
+    let (session, events, _adm) =
+        fallback_session(FakeAdm::with(None, Some(1), None), Some("ep-ok"));
+    assert_eq!(session.output.applied, None);
+    assert!(!session.output.working, "a failed start is not applied");
+    assert_eq!(session.controls.output, None);
+    assert_eq!(last_output(&events), Some((None, false, false)));
+}
+
+#[tokio::test]
 async fn resume_after_suspend_reapplies_the_adm_output() {
     let (mut session, events, adm) = fallback_session(FakeAdm::new(), Some("ep-ok"));
     let before = adm.snapshot().starts;
@@ -291,4 +324,20 @@ async fn resume_after_suspend_reapplies_the_adm_output() {
         last_output(&events),
         Some((Some("ep-ok".into()), true, true))
     );
+}
+
+#[tokio::test]
+async fn resume_after_a_selected_start_failure_reports_the_default() {
+    let (mut session, events, adm) = fallback_session(FakeAdm::new(), Some("ep-ok"));
+    {
+        let mut state = adm.state.lock().unwrap();
+        state.running = true;
+        state.fail_start = Some(1);
+    }
+    session.suspend_playout(&events);
+    session.resume_playout(&events);
+    assert_eq!(session.output.applied, None);
+    assert!(session.output.working, "the default did start");
+    assert_eq!(session.controls.output, None);
+    assert_eq!(last_output(&events), Some((None, true, true)));
 }

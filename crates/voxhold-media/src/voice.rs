@@ -810,9 +810,7 @@ impl Session {
             let applied = if input {
                 (!id.is_empty()).then(|| id.to_owned())
             } else {
-                self.audio
-                    .device_id(index, false)
-                    .or_else(|| (!id.is_empty()).then(|| id.to_owned()))
+                output::output_applied_id(id, self.audio.device_id(index, false))
             };
             if input {
                 self.input_index = Some(index);

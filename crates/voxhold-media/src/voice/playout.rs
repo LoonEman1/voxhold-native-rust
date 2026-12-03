@@ -837,4 +837,6 @@ fn run(
 mod session;
 
 #[cfg(test)]
+mod output_tests;
+#[cfg(test)]
 mod tests;

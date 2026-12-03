@@ -76,6 +76,8 @@ mod update_tests;
 mod update_view;
 #[cfg(all(feature = "voxhold-media", test))]
 mod voice_cue_tests;
+#[cfg(all(feature = "voxhold-media", test))]
+mod voice_device_load_tests;
 #[cfg(test)]
 mod voice_dock_tests;
 #[cfg(test)]

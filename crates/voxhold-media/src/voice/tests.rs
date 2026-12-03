@@ -487,6 +487,26 @@ fn platform_device_names_are_matched_only_when_unique() {
 }
 
 #[test]
+fn a_missing_default_guid_does_not_select_adm_index_zero() {
+    assert_eq!(
+        platform::default_index(None, ["guid-0".into()].into_iter()),
+        None
+    );
+    assert_eq!(
+        platform::default_index(Some("gone"), ["guid-0".into()].into_iter()),
+        None,
+        "an unknown default must not fall back to index zero"
+    );
+    assert_eq!(
+        platform::default_index(
+            Some("guid-1"),
+            ["guid-0".into(), "guid-1".into()].into_iter()
+        ),
+        Some(1)
+    );
+}
+
+#[test]
 fn a_legacy_output_name_uses_an_exact_match_before_a_prefix() {
     let exact = platform::unique_output_name_match(
         "Speakers",
@@ -532,7 +552,9 @@ fn winmm_output_endpoint_ids_match_the_adm_playout_guids() {
         .into_iter()
         .filter(|device| !device.input)
         .collect();
-    assert!(!outputs.is_empty(), "a render device is required");
+    if outputs.is_empty() {
+        return;
+    }
     let audio = PlatformAudio::new(false).expect("platform ADM");
     for device in outputs {
         assert!(

@@ -92,6 +92,53 @@ pub(super) fn activate_saved_output(
     }
 }
 
+/// What the ADM path actually plays after a fallback/resume attempt.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct AdmFallbackOutcome {
+    /// Selected endpoint id only when that device was selected and started.
+    /// `None` means the Windows default or no audible path.
+    pub(super) applied: Option<String>,
+    pub(super) started: bool,
+}
+
+/// Apply and start the ADM for a fallback or resume. The selected device is
+/// tried first; if selecting or starting it fails, the Windows default is
+/// selected and started instead and the outcome reports `applied: None` for
+/// that default. A missing default resolution fails instead of guessing an
+/// index.
+pub(super) fn apply_adm_fallback(
+    audio: &dyn platform::AdmPlayout,
+    selected: Option<&str>,
+) -> AdmFallbackOutcome {
+    audio.adm_set_playout(true);
+    let (index, selected_id) = adm_fallback_output(
+        selected,
+        |id| audio.adm_resolve(id),
+        |index| audio.adm_device_id(index),
+    );
+    if let Some(index) = index {
+        if audio.adm_select(index) && audio.adm_start() {
+            return AdmFallbackOutcome {
+                applied: selected_id,
+                started: true,
+            };
+        }
+        if audio.adm_running() {
+            let _ = audio.adm_stop();
+        }
+    }
+    let Some(default) = audio.adm_default() else {
+        return AdmFallbackOutcome::default();
+    };
+    if !audio.adm_select(default) {
+        return AdmFallbackOutcome::default();
+    }
+    AdmFallbackOutcome {
+        applied: None,
+        started: audio.adm_start(),
+    }
+}
+
 /// Pick the ADM target for a software-to-ADM fallback. The saved output is
 /// applied when it still resolves; a missing or ambiguous selection falls back
 /// to the Windows default and is reported as `None` so the UI does not keep

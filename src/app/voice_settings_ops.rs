@@ -602,6 +602,9 @@ impl Voxhold {
         // The engine reports the endpoint it actually opened. Follow it while
         // in a call so the settings row never keeps a legacy `index:name` (or a
         // removed device) that the engine has already migrated or replaced.
+        // This correction runs on the voice meter tick, which only exists while
+        // the voice settings tab is open: with the tab closed, the persisted
+        // value is corrected when the tab is next opened, not at the event.
         if in_call {
             if let Some(applied) = self.voice_applied_output(cx) {
                 let applied = applied.unwrap_or_default();

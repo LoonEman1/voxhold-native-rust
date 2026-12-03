@@ -3,6 +3,12 @@
 //! Four 10 ms buffers at 48 kHz mono 16-bit; a buffer is only refilled after
 //! the driver reports `WHDR_DONE`, so the device clock paces the mixer. The
 //! same polling style is used by `capture::winmm` for the microphone.
+//!
+//! Live risk: resolution enumerates the device list, and `waveOutOpen` runs
+//! afterwards. Windows may reuse or reorder WinMM indexes between those two
+//! calls; a fake device list cannot reproduce that race. A post-open identity
+//! check is not available here, so live acceptance must cover a USB change
+//! between switching and opening.
 
 use std::{mem::size_of, ptr, thread::sleep, time::Duration};
 

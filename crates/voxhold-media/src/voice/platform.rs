@@ -6,6 +6,54 @@ use super::*;
 
 pub(super) struct PlatformAudio(pub(super) PeerConnectionFactory);
 
+/// Narrow ADM playout seam used by the software-to-ADM fallback and its resume.
+/// Production is `PlatformAudio`; tests inject a fake so set/select/start calls
+/// are exercised without opening Windows audio.
+pub(super) trait AdmPlayout: Send + Sync {
+    fn adm_resolve(&self, id: &str) -> Option<u16>;
+    fn adm_default(&self) -> Option<u16>;
+    fn adm_device_id(&self, index: u16) -> Option<String>;
+    fn adm_set_playout(&self, enabled: bool);
+    fn adm_select(&self, index: u16) -> bool;
+    fn adm_start(&self) -> bool;
+    fn adm_stop(&self) -> bool;
+    fn adm_running(&self) -> bool;
+}
+
+impl AdmPlayout for PlatformAudio {
+    fn adm_resolve(&self, id: &str) -> Option<u16> {
+        PlatformAudio::resolve(self, id, false)
+    }
+
+    fn adm_default(&self) -> Option<u16> {
+        PlatformAudio::resolve(self, "", false)
+    }
+
+    fn adm_device_id(&self, index: u16) -> Option<String> {
+        PlatformAudio::device_id(self, index, false)
+    }
+
+    fn adm_set_playout(&self, enabled: bool) {
+        PlatformAudio::set_playout(self, enabled);
+    }
+
+    fn adm_select(&self, index: u16) -> bool {
+        PlatformAudio::apply(self, index, false, false)
+    }
+
+    fn adm_start(&self) -> bool {
+        PlatformAudio::start(self, false)
+    }
+
+    fn adm_stop(&self) -> bool {
+        PlatformAudio::stop(self, false)
+    }
+
+    fn adm_running(&self) -> bool {
+        PlatformAudio::running(self, false)
+    }
+}
+
 /// Core Audio names may be longer than the WinMM label, so either side being
 /// a prefix counts. Ambiguity returns `None` instead of opening another mic.
 pub(super) fn unique_name_match(
@@ -20,6 +68,19 @@ pub(super) fn unique_name_match(
         [index] => Some(*index),
         _ => None,
     }
+}
+
+/// Find the ADM index for the Windows default GUID. A missing or unknown GUID
+/// returns `None`; index 0 is never assumed after a device-order change.
+pub(super) fn default_index(
+    default: Option<&str>,
+    guids: impl Iterator<Item = String>,
+) -> Option<u16> {
+    let default = default.filter(|guid| !guid.is_empty())?;
+    guids
+        .enumerate()
+        .find(|(_, guid)| guid == default)
+        .and_then(|(index, _)| u16::try_from(index).ok())
 }
 
 /// Legacy render ids (`index:name`) carry a WinMM label, which is usually the
@@ -95,7 +156,10 @@ impl PlatformAudio {
             // query fails, do not guess index 0: the caller keeps the previous
             // working path rather than opening a different device.
             let default = default_endpoint_guid(input)?;
-            return (0..count.max(0) as u16).find(|&index| guid(index) == default);
+            return default_index(
+                Some(&default),
+                (0..count.max(0) as u16).map(|index| guid(index)),
+            );
         }
         // New settings store the Core Audio endpoint id from
         // `DRV_QUERYFUNCTIONINSTANCEID`; match it exactly before falling back

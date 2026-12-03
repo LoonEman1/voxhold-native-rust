@@ -30,6 +30,34 @@ impl Session {
         }
     }
 
+    fn adm_playout(&self) -> &dyn platform::AdmPlayout {
+        #[cfg(test)]
+        {
+            if let Some(adm) = &self.test_adm {
+                return adm.as_ref();
+            }
+        }
+        &self.audio
+    }
+
+    /// Apply the selected output to the ADM and start it. The returned outcome
+    /// is also written to the session state so a fallback/resume cannot keep
+    /// claiming a selected device that did not actually start.
+    fn apply_adm_output(
+        &mut self,
+        selected: Option<&str>,
+    ) -> crate::voice::output::AdmFallbackOutcome {
+        let outcome = if self.adm_calls_allowed() {
+            crate::voice::output::apply_adm_fallback(self.adm_playout(), selected)
+        } else {
+            Default::default()
+        };
+        self.output.request(outcome.applied.clone());
+        self.output.confirmed(outcome.applied.clone());
+        self.controls.output = outcome.applied.clone();
+        outcome
+    }
+
     /// Adopt the sink opened by the constructor. Every initial sink enters the
     /// same `Opening → Unstable` proof window as a reopened one; otherwise a
     /// normal call never reaches `Stable` and never clears the budget.
@@ -224,17 +252,25 @@ impl Session {
             self.adm_playout_started_at = now;
             self.adm_playout_duration = None;
             self.adm_playout_progress_at = now;
-            if self.adm_calls_allowed() {
-                self.audio.set_playout(true);
-                if !self.audio.running(false) {
-                    let started = self.audio.start(false);
-                    self.report_audio(events);
-                    if !started {
-                        events.push(Event::DeviceError {
-                            message: "Системное воспроизведение комнаты не восстановлено после сна.",
-                        });
-                    }
-                }
+            let selected = self
+                .output
+                .selected
+                .clone()
+                .or_else(|| self.controls.output.clone())
+                .filter(|id| !id.is_empty());
+            let outcome = self.apply_adm_output(selected.as_deref());
+            self.report_audio(events);
+            events.push(Event::Output {
+                applied: outcome.applied,
+                audible: outcome.started,
+                working: outcome.started,
+                error: (!outcome.started)
+                    .then_some("Системное воспроизведение комнаты не восстановлено после сна."),
+            });
+            if !outcome.started {
+                events.push(Event::DeviceError {
+                    message: "Системное воспроизведение комнаты не восстановлено после сна.",
+                });
             }
             return;
         }
@@ -458,36 +494,9 @@ impl Session {
             .clone()
             .or_else(|| self.controls.output.clone())
             .filter(|id| !id.is_empty());
-        let (index, applied) = crate::voice::output::adm_fallback_output(
-            selected.as_deref(),
-            |id| self.audio.resolve(id, false),
-            |index| self.audio.device_id(index, false),
-        );
-        let started = if self.adm_calls_allowed() {
-            self.audio.set_playout(true);
-            let selected_started = index.is_some_and(|index| {
-                self.audio.apply(index, false, false) && self.audio.start(false)
-            });
-            if selected_started {
-                true
-            } else {
-                // A failed selected endpoint must not silence the room: retry
-                // the default and report it as such.
-                if index.is_some() && self.audio.running(false) {
-                    let _ = self.audio.stop(false);
-                }
-                if let Some(default) = self.audio.resolve("", false) {
-                    let _ = self.audio.apply(default, false, false);
-                }
-                self.audio.start(false)
-            }
-        } else {
-            false
-        };
-        let applied = started.then_some(applied).flatten();
-        self.output.request(applied.clone());
-        self.output.confirmed(applied.clone());
-        self.controls.output = applied.clone();
+        let outcome = self.apply_adm_output(selected.as_deref());
+        let applied = outcome.applied;
+        let started = outcome.started;
         let now = std::time::Instant::now();
         self.adm_retry.schedule(now, ADM_RETRY);
         self.adm_playout_started_at = now;

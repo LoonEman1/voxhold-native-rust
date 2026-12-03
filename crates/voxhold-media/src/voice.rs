@@ -202,6 +202,9 @@ struct Session {
     /// Test-only guard: the headless session must never touch platform audio.
     #[cfg(test)]
     test_no_adm: bool,
+    /// Test-only injectable ADM playout for fallback/resume tests.
+    #[cfg(test)]
+    test_adm: Option<Arc<dyn platform::AdmPlayout>>,
     /// Suspend released the sink; only an explicit resume reopens it.
     playout_suspended: bool,
     /// Successful software-sink reopens in this session.
@@ -549,6 +552,8 @@ impl Session {
             adm_playout_started_at: std::time::Instant::now(),
             #[cfg(test)]
             test_no_adm: false,
+            #[cfg(test)]
+            test_adm: None,
             playout_suspended: false,
             playout_reconnects: 0,
             playout_open,

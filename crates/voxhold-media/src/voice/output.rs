@@ -75,6 +75,14 @@ pub(super) fn activate_saved_output(
             // Migrate an old `index:name` to the endpoint id the ADM actually
             // opened, so a later enumeration cannot select another device.
             controls.output = audio.device_id(index, false).or(Some(id));
+            // Report the canonical endpoint immediately so the panel does not
+            // wait for the next switch to learn what ADM is playing.
+            events.push(Event::Output {
+                applied: controls.output.clone(),
+                audible: true,
+                working: true,
+                error: None,
+            });
             Some(index)
         }
         None => {

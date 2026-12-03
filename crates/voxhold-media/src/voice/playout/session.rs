@@ -43,6 +43,11 @@ impl Session {
     /// Apply the selected output to the ADM and start it. The returned outcome
     /// is also written to the session state so a fallback/resume cannot keep
     /// claiming a selected device that did not actually start.
+    ///
+    /// Retry limitation: the applied outcome replaces `output.selected`. If a
+    /// selected start fails and no working default exists, `selected` becomes
+    /// `None`, so Resume will not retry that request by itself. The panel keeps
+    /// the requested string and a later explicit State can retry it.
     fn apply_adm_output(
         &mut self,
         selected: Option<&str>,

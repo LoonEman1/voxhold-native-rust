@@ -36,6 +36,7 @@ impl VoicePanel {
                 self.transition_phase(CallPhase::Connecting, cx);
                 self.status = "Подключение…".into();
                 self.applied_audio = None;
+                self.applied_output = None;
                 // The previous session's sink stopped; its report must not
                 // keep the room on the software path if this attempt opens
                 // without a mixer (ADM) or is still starting one.
@@ -56,6 +57,7 @@ impl VoicePanel {
                 self.transition_phase(CallPhase::Reconnecting, cx);
                 self.status = "Восстанавливаем соединение…".into();
                 self.applied_audio = None;
+                self.applied_output = None;
                 // A `Playout` report is session state: the old sink is gone,
                 // and keeping its `running, Stable` snapshot would make the
                 // next session look software even when its mixer never opened
@@ -198,6 +200,7 @@ impl VoicePanel {
                 self.handle.take();
                 self.reset_screen(window);
                 self.applied_audio = None;
+                self.applied_output = None;
                 self.restore_output_gain();
                 self.server_muted = false;
                 self.self_connection = None;

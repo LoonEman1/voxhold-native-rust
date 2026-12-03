@@ -31,6 +31,8 @@ impl VoicePanel {
     /// moved the engine to a fallback endpoint before its notice was applied.
     pub fn select_output(&mut self, output: Option<String>) {
         self.controls.output = output.clone();
+        // The request is not an applied endpoint until the engine reports it.
+        self.applied_output = None;
         self.device_error.clear();
         if let Some(handle) = &self.handle {
             handle.select_output(output);

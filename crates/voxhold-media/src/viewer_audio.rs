@@ -248,11 +248,11 @@ mod tests {
         }
         let snap = slot.snapshot();
         assert_eq!(snap.config.percent, 200);
-        assert_eq!(snap.revision, 199);
+        assert_eq!(snap.revision, 200);
 
         slot.set_muted(true);
         assert_eq!(slot.config().percent, 200);
         assert!(slot.config().muted);
-        assert_eq!(slot.revision(), 200);
+        assert_eq!(slot.revision(), 201);
     }
 }

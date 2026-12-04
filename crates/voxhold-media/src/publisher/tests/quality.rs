@@ -635,10 +635,16 @@ fn the_confirmed_configuration_is_the_live_attempt_not_a_pending_change() {
     assert_eq!(live_confirmed.audio, request().audio);
     assert_eq!(
         live_confirmed.audio_scope,
-        crate::system_audio::AudioScope::Device,
+        request().effective_audio_scope(),
         "the confirmed scope is typed, not a display string"
     );
-    assert_eq!(live_confirmed.request(), request());
+    assert_eq!(
+        live_confirmed.request(),
+        PublishRequest {
+            audio_scope: request().effective_audio_scope(),
+            ..request()
+        }
+    );
 
     // A preflight for another audio scope is refused before any stop. The
     // confirmed configuration and the live request stay exactly as they were.
@@ -717,7 +723,7 @@ fn the_confirmed_configuration_is_the_live_attempt_not_a_pending_change() {
         .sharing()
         .confirmed
         .expect("the restored attempt is live");
-    assert_eq!(restored_confirmed.request(), request());
+    assert_eq!(restored_confirmed.request(), live_confirmed.request());
     assert_eq!(
         restored_confirmed.attempt, publisher.attempt,
         "the confirmed attempt follows the restored live attempt"

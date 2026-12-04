@@ -544,10 +544,7 @@ mod tests {
         assert_eq!(confirmed.source, request.source);
         assert_eq!(confirmed.quality, request.quality);
         assert!(confirmed.audio);
-        assert_eq!(
-            confirmed.audio_scope,
-            crate::system_audio::AudioScope::Device
-        );
+        assert_eq!(confirmed.audio_scope, request.effective_audio_scope());
 
         let mut recovered = Publisher::new(1, 10);
         recovered.set_connection(Some("me".into()));

@@ -406,7 +406,11 @@ impl Publisher {
         self.bitrate_deadline = None;
         // Keep the confirmed live request. If the new attempt fails locally
         // after the old stream was stopped, it is restored once.
-        self.rollback = self.request.clone();
+        self.rollback = self
+            .confirmed
+            .as_ref()
+            .map(Confirmed::request)
+            .or_else(|| self.request.clone());
         self.rollback_used = false;
         self.preflighting = false;
         self.pending_restart = Some(request);

@@ -38,9 +38,9 @@ use crate::{
 };
 
 mod dsp;
+pub(crate) use dsp::VIEWER_BLOCK_SAMPLES;
 #[cfg(test)]
-pub(crate) use dsp::RAMP_FRAMES;
-pub(crate) use dsp::{VIEWER_BLOCK_FRAMES, VIEWER_BLOCK_SAMPLES, VIEWER_LIMIT_CEILING};
+pub(crate) use dsp::{RAMP_FRAMES, VIEWER_BLOCK_FRAMES, VIEWER_LIMIT_CEILING};
 use dsp::{ViewerDsp, ViewerOwner};
 
 /// Viewer playout sample rate (48 kHz).

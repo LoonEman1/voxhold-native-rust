@@ -783,9 +783,9 @@ impl Voxhold {
         if self.event_task.is_none() {
             if let Some(client) = self.client.clone() {
                 self.start_realtime(client, window, cx);
-                self.refresh_chat_subscription();
             }
         }
+        self.refresh_chat_subscription();
         #[cfg(feature = "voxhold-media")]
         if let Some(panel) = self.voice.clone() {
             let client = self.client.clone();

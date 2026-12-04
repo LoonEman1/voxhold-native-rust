@@ -415,27 +415,29 @@ async fn a_rotation_restarts_the_account_socket_and_the_channel_subscription(
     let base = server.base.clone();
     let (visual, view) = app_fixture(cx, &base, "token-1");
 
-    let (epoch, generation, realtime_before, access_generation) = visual.update(|window, app| {
-        view.update(app, |v, cx| {
-            install_session(v, &base, now_unix() + 60);
-            v.channels = vec![voxhold_api::Channel {
-                id: 9,
-                name: "general".into(),
-                kind: "text".into(),
-                permissions: 1,
-                ..Default::default()
-            }];
-            v.channel = 9;
-            v.conversation = None;
-            v.start_realtime(v.client.clone().expect("client"), window, cx);
-            (
-                v.session_epoch,
-                v.session.as_ref().expect("session").generation(),
-                v.realtime_generation,
-                v.access_generation,
-            )
-        })
-    });
+    let (epoch, generation, realtime_before, token_version_before, access_generation) = visual
+        .update(|window, app| {
+            view.update(app, |v, cx| {
+                install_session(v, &base, now_unix() + 60);
+                v.channels = vec![voxhold_api::Channel {
+                    id: 9,
+                    name: "general".into(),
+                    kind: "text".into(),
+                    permissions: 1,
+                    ..Default::default()
+                }];
+                v.channel = 9;
+                v.conversation = None;
+                v.start_realtime(v.client.clone().expect("client"), window, cx);
+                (
+                    v.session_epoch,
+                    v.session.as_ref().expect("session").generation(),
+                    v.realtime_generation,
+                    v.client.as_ref().expect("client").token_version(),
+                    v.access_generation,
+                )
+            })
+        });
 
     visual.update(|window, app| {
         view.update(app, |v, cx| {
@@ -450,9 +452,13 @@ async fn a_rotation_restarts_the_account_socket_and_the_channel_subscription(
                 cx,
             );
             assert_eq!(
-                v.realtime_generation,
-                realtime_before.wrapping_add(1),
-                "the account socket is recreated with the new credential"
+                v.realtime_generation, realtime_before,
+                "the live account socket stays open for v2.7.3 in-place auth.refresh"
+            );
+            assert_eq!(
+                v.client.as_ref().expect("client").token_version(),
+                token_version_before + 1,
+                "the client carries the rotated credential for the live socket and reconnects"
             );
             assert!(v.event_task.is_some());
             assert!(v.events.is_some());

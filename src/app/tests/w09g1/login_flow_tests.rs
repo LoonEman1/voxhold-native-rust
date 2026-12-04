@@ -301,9 +301,9 @@ async fn a04_server_flag_only_allows_the_exact_origin(cx: &mut TestAppContext) {
     let mut visual = VisualTestContext::from_window(window.into(), cx).into_mut();
     visual.run_until_parked();
     wait_for(&mut visual, &view, |v| v.session.is_some());
+    close_window(&mut visual, &view);
+    settle_requests(&mut visual, &[&first]);
     let first_contacted = first.requests().len();
-    visual.update(|window, _app| window.remove_window());
-    visual.run_until_parked();
     drop(view);
 
     // Another port: manual form, and the other server sees no Bearer at all.

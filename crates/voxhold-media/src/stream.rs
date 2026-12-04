@@ -43,6 +43,12 @@ pub enum EngineUpdate {
         working: bool,
         error: Option<String>,
     },
+    /// Active viewer audio output mode reported by the playout controller.
+    AudioMode {
+        attempt: u64,
+        revision: u64,
+        mode: ViewerAudioMode,
+    },
 }
 
 pub struct StreamViewer {
@@ -405,7 +411,11 @@ impl StreamViewer {
                 Event::ViewerAudioMode { revision, mode } => {
                     self.audio_mode = Some((revision, mode));
                     self.pending_audio_mode = Some((revision, mode));
-                    continue;
+                    return Some(EngineUpdate::AudioMode {
+                        attempt: self.attempt,
+                        revision,
+                        mode,
+                    });
                 }
                 Event::Track { .. }
                 | Event::Level { .. }
@@ -677,7 +687,14 @@ mod tests {
         });
         let mut frame = VideoFrame::default();
         let mut request = false;
-        assert!(viewer.poll(&mut frame, 1, 1, &mut request).is_none());
+        assert!(matches!(
+            viewer.poll(&mut frame, 1, 1, &mut request),
+            Some(EngineUpdate::AudioMode {
+                attempt: 0,
+                revision: 201,
+                mode: ViewerAudioMode::Software,
+            })
+        ));
         assert_eq!(
             viewer.take_audio_mode(),
             Some((201, ViewerAudioMode::Software))

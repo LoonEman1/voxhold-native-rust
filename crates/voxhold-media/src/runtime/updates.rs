@@ -16,6 +16,7 @@ use crate::{
     mixer::PlayoutStats,
     publisher::Sharing,
     screen_capture::{ScreenSource, SourceKind},
+    viewer_audio::ViewerAudioMode,
 };
 
 pub(super) const UPDATE_CAPACITY: usize = 64;
@@ -49,6 +50,13 @@ pub enum VoiceUpdate {
     StreamAudio {
         selection: u64,
         error: Option<String>,
+    },
+    /// Active viewer audio output path reported by the stream viewer engine.
+    StreamAudioMode {
+        selection: u64,
+        attempt: u64,
+        revision: u64,
+        mode: ViewerAudioMode,
     },
     DeviceError(String),
     /// Applied input device for an explicit selection or an engine fallback.
@@ -97,6 +105,10 @@ impl VoiceUpdate {
             (Self::StreamStatus { selection: a, .. }, Self::StreamStatus { selection: b, .. })
             | (Self::StreamError { selection: a, .. }, Self::StreamError { selection: b, .. })
             | (Self::StreamAudio { selection: a, .. }, Self::StreamAudio { selection: b, .. })
+            | (
+                Self::StreamAudioMode { selection: a, .. },
+                Self::StreamAudioMode { selection: b, .. },
+            )
             | (
                 Self::StreamConnected { selection: a, .. },
                 Self::StreamConnected { selection: b, .. },

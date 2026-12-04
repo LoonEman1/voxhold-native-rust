@@ -80,6 +80,13 @@ impl VoicePanel {
         } else if self.player_open && self.viewer_in_room() {
             if self.has_audio() {
                 ring.push(("stream-audio", self.player_actions[0].clone()));
+                ring.push(("stream-audio-badge", self.player_actions[9].clone()));
+                if self.stream_audio.popover_open {
+                    ring.push(("stream-audio-slider", self.player_actions[10].clone()));
+                    if self.stream_audio.mode == voxhold_media::ViewerAudioMode::MutedOnFailure {
+                        ring.push(("stream-audio-allow-adm-100", self.player_actions[11].clone()));
+                    }
+                }
             }
             ring.push(("stream-fullscreen", self.player_actions[1].clone()));
             ring.push(("stream-close", self.player_actions[2].clone()));

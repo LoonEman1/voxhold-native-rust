@@ -154,6 +154,8 @@ impl VoicePanel {
         self.owns_fullscreen = false;
         self.player_fullscreen = false;
         self.player_drag = None;
+        self.stream_audio.popover_open = false;
+        self.stream_audio.dragging = false;
         // Keep the local width and position: returning from fullscreen restores
         // the same floating box.
         if let Some(player) = self.player_box() {
@@ -182,7 +184,16 @@ impl VoicePanel {
 
     /// Returns whether the key belonged to the player.
     pub fn player_escape(&mut self, window: &mut Window) -> bool {
-        if !self.player_open || !self.player_fullscreen {
+        if !self.player_open {
+            return false;
+        }
+        if self.stream_audio.popover_open {
+            self.stream_audio.popover_open = false;
+            self.stream_audio.dragging = false;
+            window.refresh();
+            return true;
+        }
+        if !self.player_fullscreen {
             return false;
         }
         self.exit_fullscreen(window);
@@ -311,11 +322,6 @@ impl VoicePanel {
     }
 
     #[cfg(test)]
-    pub fn stream_muted(&self) -> bool {
-        self.stream_muted
-    }
-
-    #[cfg(test)]
     pub fn player_open(&self) -> bool {
         self.player_open
     }
@@ -329,10 +335,14 @@ impl VoicePanel {
     ) -> gpui::Stateful<gpui::Div> {
         card.occlude()
             .on_mouse_move(cx.listener(|panel, event: &gpui::MouseMoveEvent, _, cx| {
+                let pressed = event.pressed_button == Some(MouseButton::Left);
+                if panel.stream_audio_dragging() {
+                    panel.stream_audio_pointer_moved(event.position.x.into(), pressed, cx);
+                }
                 if !panel.player_dragging() {
                     return;
                 }
-                if event.pressed_button != Some(MouseButton::Left) {
+                if !pressed {
                     panel.player_pointer_up();
                     cx.notify();
                     return;
@@ -343,6 +353,7 @@ impl VoicePanel {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|panel, _, _, cx| {
+                    panel.stream_audio_pointer_up(cx);
                     if panel.player_dragging() {
                         panel.player_pointer_up();
                         cx.notify();
@@ -380,39 +391,6 @@ impl VoicePanel {
             self.frame.is_some(),
             self.stream_connected,
         )
-    }
-
-    fn audio_button(
-        &self,
-        area: Rect,
-        origin: (f32, f32),
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        div()
-            .id("stream-audio")
-            .debug_selector(|| "stream-audio".into())
-            .absolute()
-            .left(px(area.x - origin.0))
-            .top(px(area.y - origin.1))
-            .w(px(area.w))
-            .h(px(area.h))
-            .rounded(px(8.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .track_focus(&self.player_actions[0])
-            .child(
-                img(if self.stream_muted {
-                    "icons/headphones-off.svg"
-                } else {
-                    "icons/volume.svg"
-                })
-                .w(px(16.))
-                .h(px(16.)),
-            )
-            .on_click(cx.listener(|panel, _, _, cx| panel.toggle_stream_mute(cx)))
-            .into_any_element()
     }
 
     /// Floating player or PiP overlay in window coordinates. `None` when
@@ -591,6 +569,7 @@ impl VoicePanel {
                     .absolute()
                     .left(px(13.))
                     .top(px(player.h - 34.))
+                    .max_w(px((player.w - 130.).max(40.)))
                     .text_size(px(12.))
                     .font_weight(gpui::FontWeight::BOLD)
                     .truncate()
@@ -622,7 +601,9 @@ impl VoicePanel {
                     ),
             );
         if let Some(audio) = audio {
-            card = card.child(self.audio_button(audio, (0.0, 0.0), cx));
+            for element in self.player_audio_controls(audio, (0.0, 0.0), false, cx) {
+                card = card.child(element);
+            }
         }
         Some(card.into_any_element())
     }
@@ -645,7 +626,15 @@ impl VoicePanel {
             .top(px(area.y))
             .w(px(area.w))
             .h(px(area.h))
-            .bg(rgb(0x060606));
+            .bg(rgb(0x060606))
+            .on_mouse_move(cx.listener(|panel, event: &gpui::MouseMoveEvent, _, cx| {
+                let pressed = event.pressed_button == Some(MouseButton::Left);
+                panel.stream_audio_pointer_moved(event.position.x.into(), pressed, cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|panel, _, _, cx| panel.stream_audio_pointer_up(cx)),
+            );
         let mut frame = div()
             .id("stream-fullscreen-picture")
             .absolute()
@@ -706,7 +695,9 @@ impl VoicePanel {
                 .child("Выйти из полного экрана"),
         );
         if let Some(audio) = audio {
-            root = root.child(self.audio_button(audio, (area.x, area.y), cx));
+            for element in self.player_audio_controls(audio, (area.x, area.y), true, cx) {
+                root = root.child(element);
+            }
         }
         root.into_any_element()
     }
@@ -749,7 +740,7 @@ impl VoicePanel {
         self.stream_error.clear();
         self.stream_audio_error.clear();
         self.stream_connected = false;
-        self.stream_muted = false;
+        self.close_player_audio();
         self.player_drag = None;
     }
 
@@ -758,16 +749,5 @@ impl VoicePanel {
             self.exit_fullscreen(window);
         }
         self.close_player(window);
-    }
-
-    pub fn toggle_stream_mute(&mut self, cx: &mut Context<Self>) {
-        let Some(selection) = self.watching_selection else {
-            return;
-        };
-        self.stream_muted = !self.stream_muted;
-        if let Some(handle) = &self.handle {
-            handle.stream_mute(selection, self.stream_muted);
-        }
-        cx.notify();
     }
 }

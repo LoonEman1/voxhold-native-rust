@@ -136,6 +136,16 @@ impl Render for Voxhold {
                     event.pressed_button == Some(MouseButton::Left),
                     cx,
                 );
+                #[cfg(feature = "voxhold-media")]
+                if let Some(voice) = &s.voice {
+                    if voice.read(cx).stream_audio_dragging() {
+                        let pressed = event.pressed_button == Some(MouseButton::Left);
+                        let x: f32 = event.position.x.into();
+                        voice.update(cx, |panel, cx| {
+                            panel.stream_audio_pointer_moved(x, pressed, cx);
+                        });
+                    }
+                }
                 s.slider_pointer_moved(event, window, cx);
                 if let Some(drag) = s.scrollbar_drag {
                     if event.pressed_button != Some(MouseButton::Left) {
@@ -186,6 +196,12 @@ impl Render for Voxhold {
                 cx.listener(|s, _, _, cx| {
                     #[cfg(feature = "voxhold-media")]
                     s.voice_pointer_released(cx);
+                    #[cfg(feature = "voxhold-media")]
+                    if let Some(voice) = &s.voice {
+                        if voice.read(cx).stream_audio_dragging() {
+                            voice.update(cx, |panel, cx| panel.stream_audio_pointer_up(cx));
+                        }
+                    }
                     s.end_slider_drag();
                     if s.scrollbar_drag.take().is_some() {
                         s.history_list.scrollbar_drag_ended();

@@ -56,11 +56,40 @@ impl<'de> serde::Deserialize<'de> for CodecPreference {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
+pub(crate) struct ViewerAudioPrefs {
+    pub percent: u16,
+    pub muted: bool,
+}
+
+impl Default for ViewerAudioPrefs {
+    fn default() -> Self {
+        Self {
+            percent: 100,
+            muted: false,
+        }
+    }
+}
+
+impl ViewerAudioPrefs {
+    pub(crate) fn clamped(self) -> Self {
+        Self {
+            percent: self
+                .percent
+                .min(voxhold_media::viewer_audio::MAX_STREAM_VOLUME_PERCENT),
+            muted: self.muted,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
 pub(super) struct StreamPreferences {
     quality: Quality,
     codec: CodecPreference,
     audio_enabled: bool,
     audio_scope: AudioScope,
+    #[serde(default)]
+    pub(crate) viewer_audio: ViewerAudioPrefs,
 }
 
 impl Default for StreamPreferences {
@@ -70,6 +99,7 @@ impl Default for StreamPreferences {
             codec: CodecPreference::Auto,
             audio_enabled: false,
             audio_scope: AudioScope::EverythingExceptSelf,
+            viewer_audio: ViewerAudioPrefs::default(),
         }
     }
 }
@@ -89,6 +119,7 @@ impl StreamPreferences {
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
         prefs.quality = prefs.quality.clamped();
+        prefs.viewer_audio = prefs.viewer_audio.clamped();
         // A legacy whole-device value has no source kind recorded in the file.
         // The ordinary picker opens on a monitor, so migrate it to that kind's
         // default at load.
@@ -107,6 +138,7 @@ impl StreamPreferences {
             // A legacy `Device` value is never written again: the saved scope
             // is the one the selected source kind really captures.
             audio_scope: picker.effective_audio_scope(picker.kind),
+            viewer_audio: ViewerAudioPrefs::default(),
         }
     }
 
@@ -200,6 +232,43 @@ impl StreamPrefsStore {
         }))
     }
 
+    fn viewer_audio(&self) -> ViewerAudioPrefs {
+        self.0.prefs.get().viewer_audio.clamped()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn save_viewer_audio_file(
+        path: &Path,
+        percent: u16,
+        muted: bool,
+    ) -> std::io::Result<()> {
+        let (mut prefs, _) = StreamPreferences::load_with_migration(Some(path));
+        prefs.viewer_audio = ViewerAudioPrefs { percent, muted }.clamped();
+        let bytes = serde_json::to_vec_pretty(&prefs).map_err(std::io::Error::other)?;
+        crate::instance_prefs::write_atomic(path, &bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn load_viewer_audio_file(path: &Path) -> (u16, bool) {
+        let audio = StreamPreferences::load_with_migration(Some(path))
+            .0
+            .viewer_audio
+            .clamped();
+        (audio.percent, audio.muted)
+    }
+
+    fn set_publish(&self, mut prefs: StreamPreferences, cx: &mut Context<VoicePanel>) {
+        // Publish edits must never clobber the independent viewer audio state.
+        prefs.viewer_audio = self.0.prefs.get().viewer_audio.clamped();
+        self.set(prefs, cx);
+    }
+
+    fn save_viewer_audio(&self, viewer_audio: ViewerAudioPrefs, cx: &mut Context<VoicePanel>) {
+        let mut next = self.0.prefs.get();
+        next.viewer_audio = viewer_audio.clamped();
+        self.set(next, cx);
+    }
+
     fn set(&self, prefs: StreamPreferences, cx: &mut Context<VoicePanel>) {
         if self.0.prefs.replace(prefs) == prefs {
             return;
@@ -233,6 +302,7 @@ impl Drop for StoredPreferences {
 impl VoicePanel {
     pub(crate) fn set_stream_preferences(&mut self, store: StreamPrefsStore) {
         self.stream_preferences = store;
+        self.apply_viewer_audio_preferences();
     }
 
     pub(super) fn load_stream_preferences(&mut self) {
@@ -246,7 +316,7 @@ impl VoicePanel {
 
     pub(super) fn remember_stream_preferences(&mut self, cx: &mut Context<Self>) {
         self.stream_preferences
-            .set(StreamPreferences::read_picker(&self.screen), cx);
+            .set_publish(StreamPreferences::read_picker(&self.screen), cx);
     }
 
     pub(super) fn stage_live_preferences(&mut self, request: PublishRequest) {
@@ -256,7 +326,24 @@ impl VoicePanel {
 
     pub(super) fn remember_live_preferences(&mut self, cx: &mut Context<Self>) {
         let prefs = self.live_preferences();
-        self.stream_preferences.set(prefs, cx);
+        self.stream_preferences.set_publish(prefs, cx);
+    }
+
+    pub(in crate::voice_panel) fn remember_viewer_audio(&mut self, cx: &mut Context<Self>) {
+        self.stream_preferences.save_viewer_audio(
+            ViewerAudioPrefs {
+                percent: self.stream_audio.percent,
+                muted: self.stream_audio.muted,
+            }
+            .clamped(),
+            cx,
+        );
+    }
+
+    pub(in crate::voice_panel) fn apply_viewer_audio_preferences(&mut self) {
+        let audio = self.stream_preferences.viewer_audio();
+        self.stream_audio.percent = audio.percent;
+        self.stream_audio.muted = audio.muted;
     }
 
     /// Preferences read from the live dialog. A smaller source may be on air at
@@ -297,7 +384,7 @@ impl VoicePanel {
                 })
         {
             if let Some((_, prefs)) = self.screen.pending_preferences.take() {
-                self.stream_preferences.set(prefs, cx);
+                self.stream_preferences.set_publish(prefs, cx);
             }
         }
     }
@@ -321,6 +408,7 @@ mod tests {
             codec: CodecPreference::Explicit(Codec::Av1),
             audio_enabled: true,
             audio_scope: AudioScope::WindowApplication,
+            viewer_audio: ViewerAudioPrefs::default(),
         };
         let writes = PreferenceWrites::default();
         writes.requested.store(2, Ordering::Release);

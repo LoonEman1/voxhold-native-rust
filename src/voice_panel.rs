@@ -197,7 +197,7 @@ pub struct VoicePanel {
     /// Audio-output notice for the player. Unlike a stream failure it keeps the
     /// decoded picture and the call alive.
     stream_audio_error: String,
-    stream_muted: bool,
+    stream_audio: player_audio::PlayerAudioState,
     /// Monotonic selection id. Every frame and status is tagged with it so a
     /// late update from A can never touch the player showing B.
     stream_selection: u64,
@@ -393,7 +393,7 @@ impl VoicePanel {
             stream_status: String::new(),
             stream_error: String::new(),
             stream_audio_error: String::new(),
-            stream_muted: false,
+            stream_audio: player_audio::PlayerAudioState::default(),
             stream_selection: 0,
             watching_selection: None,
             stream_connected: false,
@@ -421,7 +421,7 @@ impl VoicePanel {
             screen_focus: (0..3).map(|_| cx.focus_handle()).collect(),
             picker_focus: (0..32).map(|_| cx.focus_handle()).collect(),
             member_focus: (0..16).map(|_| cx.focus_handle()).collect(),
-            player_actions: (0..9).map(|_| cx.focus_handle()).collect(),
+            player_actions: (0..13).map(|_| cx.focus_handle()).collect(),
             room_size: (0.0, 0.0),
             scale: 1.0,
             room_scroll: 0.0,
@@ -1024,7 +1024,6 @@ impl VoicePanel {
         self.clear_player_frame(window);
         self.watching = Some(publication.clone());
         self.watching_selection = Some(selection);
-        self.stream_muted = false;
         self.last_frame_at = None;
         // One ticker belongs to one player. A repeated watch replaces it; the
         // old task sees the moved epoch and stops at its next wake.
@@ -1033,6 +1032,7 @@ impl VoicePanel {
         if let Some(handle) = &self.handle {
             handle.watch_stream(selection, publication);
         }
+        self.begin_watch_audio(selection);
         self.wake.notify_one();
         cx.notify();
     }
@@ -1179,6 +1179,7 @@ mod pip;
 #[cfg(test)]
 pub(crate) use pip::PipRole;
 mod player;
+mod player_audio;
 mod player_frame;
 mod screen_share;
 use screen_share::ScreenShareUi;

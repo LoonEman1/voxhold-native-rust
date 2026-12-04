@@ -357,6 +357,11 @@ impl VoiceHandle {
         self.requests.wake();
     }
 
+    #[doc(hidden)]
+    pub fn take_stream_audio_for_tests(&self) -> Option<(u64, StreamAudioConfig)> {
+        self.requests.stream_audio.lock().ok()?.take()
+    }
+
     pub fn leave(&self) {
         // Latch first: the flag stops the worker, but the track must be silent
         // now, even while `socket.send` is still waiting.
@@ -655,6 +660,21 @@ impl Live {
                     if let Some(selection) = viewer.watching().map(|watching| watching.selection) {
                         self.updates
                             .push(VoiceUpdate::StreamAudio { selection, error });
+                    }
+                    Vec::new()
+                }
+                EngineEffect::AudioMode {
+                    attempt,
+                    revision,
+                    mode,
+                } => {
+                    if let Some(selection) = viewer.watching().map(|watching| watching.selection) {
+                        self.updates.push(VoiceUpdate::StreamAudioMode {
+                            selection,
+                            attempt,
+                            revision,
+                            mode,
+                        });
                     }
                     Vec::new()
                 }

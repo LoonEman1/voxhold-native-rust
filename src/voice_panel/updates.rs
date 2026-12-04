@@ -131,6 +131,14 @@ impl VoicePanel {
                 // playing after a successful rollback.
                 self.stream_audio_error = error.unwrap_or_default();
             }
+            VoiceUpdate::StreamAudioMode {
+                selection,
+                attempt,
+                revision,
+                mode,
+            } => {
+                repaint = self.apply_stream_audio_mode(selection, attempt, revision, mode);
+            }
             VoiceUpdate::StreamConnected {
                 selection,
                 connected,

@@ -119,7 +119,7 @@ fn a_refused_codec_start_restores_the_confirmed_configuration_once() {
     let now = Instant::now();
     let mut publisher = publisher();
     live(&mut publisher, now);
-    let previous = publisher.request().cloned().expect("live request");
+    let previous = publisher.sharing().confirmed.expect("confirmed").request();
     let next = PublishRequest {
         codec: Codec::Vp9,
         ..request()

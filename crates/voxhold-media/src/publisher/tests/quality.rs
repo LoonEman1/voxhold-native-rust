@@ -473,7 +473,7 @@ fn a_local_failure_after_the_stop_restores_the_previous_request_once() {
     let now = Instant::now();
     let mut publisher = publisher();
     live(&mut publisher, now);
-    let previous = publisher.request().cloned().expect("live request");
+    let previous = publisher.sharing().confirmed.expect("confirmed").request();
     let attempt = publisher.attempt;
 
     let changed = PublishRequest {
@@ -535,7 +535,7 @@ fn a_restore_after_a_sent_start_waits_for_the_stop_acknowledgement() {
     let now = Instant::now();
     let mut publisher = publisher();
     live(&mut publisher, now);
-    let previous = publisher.request().cloned().expect("live request");
+    let previous = publisher.sharing().confirmed.expect("confirmed").request();
     let changed = PublishRequest {
         quality: Quality {
             resolution: Resolution::P720,

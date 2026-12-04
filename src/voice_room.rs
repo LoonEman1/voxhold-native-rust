@@ -96,8 +96,6 @@ pub struct PipGeometry {
     pub settings: Rect,
     pub close: Rect,
     pub corner: Rect,
-    /// Settings panel painted over the picture area.
-    pub panel: Rect,
 }
 
 pub fn pip_geometry(player: Rect, tabs: bool) -> PipGeometry {
@@ -145,12 +143,6 @@ pub fn pip_geometry(player: Rect, tabs: bool) -> PipGeometry {
         PIP_CORNER,
         PIP_CORNER,
     );
-    let panel = Rect::new(
-        player.x + 1.0,
-        player.y + PIP_HEADER,
-        (player.w - 2.0).max(0.0),
-        (player.h - PIP_HEADER).max(0.0),
-    );
     PipGeometry {
         header,
         picture,
@@ -159,7 +151,6 @@ pub fn pip_geometry(player: Rect, tabs: bool) -> PipGeometry {
         settings,
         close,
         corner,
-        panel,
     }
 }
 

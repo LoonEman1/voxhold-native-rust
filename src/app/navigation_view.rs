@@ -222,6 +222,7 @@ impl Voxhold {
         let p = self.palette;
         div()
             .id("server-picker")
+            .debug_selector(|| "server-picker".into())
             .absolute()
             .left(px(layout::RAIL_WIDTH))
             .top(px(10.))

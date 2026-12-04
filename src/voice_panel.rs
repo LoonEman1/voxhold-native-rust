@@ -595,8 +595,11 @@ impl VoicePanel {
         }
     }
 
-    pub fn set_room_size(&mut self, width: f32, height: f32) {
-        self.room_size = (width.max(1.0), height.max(1.0));
+    pub fn set_room_size(&mut self, width: f32, height: f32) -> bool {
+        let next = (width.max(1.0), height.max(1.0));
+        let changed = self.room_size != next;
+        self.room_size = next;
+        changed
     }
 
     #[cfg(test)]
@@ -797,6 +800,7 @@ impl VoicePanel {
         self.close_player(window);
         self.reset_screen(window);
         self.call_channel = 0;
+        self.ptt_blocked = false;
         // A failed refresh or an explicit leave ends the flight without a
         // `token_rotated`; the next call must not inherit a stale gate.
         self.rotation_in_flight = false;
@@ -1031,16 +1035,6 @@ impl VoicePanel {
         }
         self.wake.notify_one();
         cx.notify();
-    }
-
-    #[cfg(test)]
-    pub fn stream_muted(&self) -> bool {
-        self.stream_muted
-    }
-
-    #[cfg(test)]
-    pub fn player_open(&self) -> bool {
-        self.player_open
     }
 
     /// The sidebar dock renders outside the room pane, but its focus handles

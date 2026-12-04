@@ -390,7 +390,7 @@ impl VoicePanel {
         let mut button = div()
             .id(id)
             .debug_selector(move || format!("{selector}").into())
-            .h(px(26.))
+            .h(px(24.))
             .w_full()
             .rounded(px(7.))
             .border_1()
@@ -445,7 +445,7 @@ impl VoicePanel {
         let settings = local(geometry.settings);
         let close = local(geometry.close);
         let corner = local(geometry.corner);
-        let panel_rect = local(geometry.panel);
+        let panel_rect = picture;
 
         let image = match role {
             PipRole::Viewer => self.frame.clone(),
@@ -464,7 +464,12 @@ impl VoicePanel {
             .w(px(picture.w))
             .h(px(picture.h))
             .overflow_hidden()
-            .bg(rgb(0x080808));
+            .bg(rgb(0x080808))
+            .on_click(cx.listener(move |panel, event: &gpui::ClickEvent, window, _| {
+                if role == PipRole::Viewer && event.click_count() == 2 {
+                    panel.player_double_click(window);
+                }
+            }));
         if let Some(image) = image {
             picture_div = picture_div.child(
                 img(image)
@@ -492,53 +497,85 @@ impl VoicePanel {
             );
         }
 
-        let mut card = div()
-            .id("stream-pip")
-            .debug_selector(|| "voice-pip".into())
-            .key_context("VoiceRoom")
-            .track_focus(&self.focus)
-            .absolute()
-            .left(px(player.x))
-            .top(px(player.y))
-            .w(px(player.w))
-            .h(px(player.h))
-            .rounded(px(12.))
-            .bg(rgb(c.surface))
-            .border_1()
-            .border_color(rgb(c.line))
-            .child(
+        let show_fullscreen_button = role == PipRole::Viewer && self.player_open;
+        let header_w = if show_fullscreen_button {
+            (header.w - 24.).max(0.)
+        } else {
+            header.w
+        };
+        let mut card = self.attach_player_drag_handlers(
+            div()
+                .id("stream-pip")
+                .debug_selector(|| "voice-pip".into())
+                .key_context("VoiceRoom")
+                .track_focus(&self.focus)
+                .absolute()
+                .left(px(player.x))
+                .top(px(player.y))
+                .w(px(player.w))
+                .h(px(player.h))
+                .rounded(px(12.))
+                .bg(rgb(c.surface))
+                .border_1()
+                .border_color(rgb(c.line)),
+            cx,
+        )
+        .child(
+            div()
+                .id("pip-header")
+                .debug_selector(|| "pip-header".into())
+                .absolute()
+                .left(px(header.x))
+                .top(px(header.y))
+                .w(px(header_w))
+                .h(px(header.h))
+                .flex()
+                .items_center()
+                .gap_2()
+                .cursor_move()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|panel, event: &gpui::MouseDownEvent, window, _| {
+                        // A drag also puts the keyboard on the PiP, so Tab
+                        // reaches its settings and close buttons afterwards.
+                        window.focus(&panel.focus);
+                        let point = event.position;
+                        panel.player_pointer_down(point.x.into(), point.y.into());
+                    }),
+                )
+                .child(img("icons/grip.svg").w(px(10.)).h(px(12.)))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .truncate()
+                        .child(title),
+                ),
+        )
+        .when(show_fullscreen_button, |card| {
+            card.child(
                 div()
-                    .id("pip-header")
-                    .debug_selector(|| "pip-header".into())
+                    .id("pip-fullscreen")
+                    .debug_selector(|| "pip-fullscreen".into())
+                    .occlude()
                     .absolute()
-                    .left(px(header.x))
-                    .top(px(header.y))
-                    .w(px(header.w))
-                    .h(px(header.h))
+                    .left(px((player.w - 26.).max(0.)))
+                    .top(px(4.))
+                    .w(px(22.))
+                    .h(px(22.))
+                    .rounded(px(5.))
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .cursor_move()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|panel, event: &gpui::MouseDownEvent, window, _| {
-                            // A drag also puts the keyboard on the PiP, so Tab
-                            // reaches its settings and close buttons afterwards.
-                            window.focus(&panel.focus);
-                            let point = event.position;
-                            panel.player_pointer_down(point.x.into(), point.y.into());
-                        }),
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(
+                        cx.listener(|panel, _, window, _| panel.player_toggle_fullscreen(window)),
                     )
-                    .child(img("icons/grip.svg").w(px(10.)).h(px(12.)))
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .truncate()
-                            .child(title),
-                    ),
+                    .child(img("icons/maximize.svg").w(px(12.)).h(px(12.))),
             )
-            .child(picture_div);
+        })
+        .child(picture_div);
 
         if tabs {
             let viewer_tab = local(geometry.viewer_tab);
@@ -664,6 +701,7 @@ impl VoicePanel {
             let mut panel = div()
                 .id("pip-settings-panel")
                 .debug_selector(|| "pip-settings-panel".into())
+                .occlude()
                 .absolute()
                 .left(px(panel_rect.x + 6.))
                 .top(px(panel_rect.y + 6.))
@@ -673,10 +711,10 @@ impl VoicePanel {
                 .bg(gpui::rgba(0x101010f2))
                 .border_1()
                 .border_color(rgb(c.line))
-                .p(px(8.))
+                .p(px(6.))
                 .flex()
                 .flex_col()
-                .gap(px(6.))
+                .gap(px(4.))
                 .child(
                     div()
                         .text_size(px(10.))
@@ -697,24 +735,22 @@ impl VoicePanel {
                     6,
                     cx,
                 ));
-            } else {
-                // No audio track: the honest available action is the full
-                // screen picture, not a dead volume control.
-                panel = panel.child(self.pip_panel_button(
+            }
+            panel = panel
+                .child(self.pip_panel_button(
                     "pip-settings-fullscreen",
                     "На весь экран".into(),
                     false,
                     7,
                     cx,
+                ))
+                .child(self.pip_panel_button(
+                    "pip-settings-leave",
+                    "Выйти из просмотра".into(),
+                    true,
+                    8,
+                    cx,
                 ));
-            }
-            panel = panel.child(self.pip_panel_button(
-                "pip-settings-leave",
-                "Выйти из просмотра".into(),
-                true,
-                8,
-                cx,
-            ));
             card = card.child(panel);
         }
 

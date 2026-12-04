@@ -781,7 +781,14 @@ impl Voxhold {
         );
         let p = self.palette;
         let position = gpui::point(px(menu.x), px(menu.y));
-        let mut panel = context_menu("member-menu", &name, position, self.viewport, 245., p);
+        let mut panel = context_menu("member-menu", &name, position, self.viewport, 245., p)
+            .on_mouse_move(cx.listener(|s, event: &gpui::MouseMoveEvent, window, cx| {
+                s.slider_pointer_moved(event, window, cx)
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|s, _, _, _| s.end_slider_drag()),
+            );
         if menu.profile.is_some() {
             let image = self.member_avatar(menu.user_id, window, cx);
             let name = match &menu.profile_result {

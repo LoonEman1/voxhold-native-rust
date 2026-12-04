@@ -19,6 +19,15 @@ const NOTES_MAX_HEIGHT: f32 = 120.0;
 const NOTES_MIN_HEIGHT: f32 = 40.0;
 
 impl Voxhold {
+    fn update_tooltip_blocked(&self, cx: &gpui::App) -> bool {
+        self.fullscreen_player_open(cx)
+            || self.media.viewer.is_some()
+            || self.active_settings.is_some()
+            || self.recordings_dialog.is_some()
+            || self.screen_share_modal_open(cx)
+            || matches!(self.update.phase, UpdatePhase::Installing)
+    }
+
     /// Header button before the search action.
     pub(super) fn update_icon(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette;
@@ -31,6 +40,7 @@ impl Voxhold {
             _ => p.muted,
         };
         let hovered = self.update.hover;
+        let tooltip_blocked = self.update_tooltip_blocked(cx);
         div()
             .id("update-icon")
             .debug_selector(|| "update-icon".into())
@@ -49,7 +59,7 @@ impl Voxhold {
             }))
             .on_click(cx.listener(|view, _, _, cx| view.toggle_update_panel(cx)))
             .child(icon(icon_path, 16., ink(color)))
-            .when(hovered && !self.update.panel_open, |element| {
+            .when(hovered && !self.update.panel_open && !tooltip_blocked, |element| {
                 element.child(gpui::deferred(
                     div()
                         .id("update-tooltip")
@@ -425,6 +435,7 @@ impl Voxhold {
         div()
             .id("update-installing")
             .debug_selector(|| "update-installing".into())
+            .occlude()
             .absolute()
             .size_full()
             .flex()

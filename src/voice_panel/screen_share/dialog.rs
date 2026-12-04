@@ -774,6 +774,7 @@ impl VoicePanel {
         Some(
             div()
                 .id("share-backdrop")
+                .occlude()
                 .absolute()
                 .left(px(area.x))
                 .top(px(area.y))

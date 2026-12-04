@@ -305,6 +305,51 @@ impl VoicePanel {
             .as_ref()
             .is_some_and(|publication| publication.has_audio)
     }
+
+    pub fn fullscreen_player_active(&self) -> bool {
+        self.fullscreen_player()
+    }
+
+    #[cfg(test)]
+    pub fn stream_muted(&self) -> bool {
+        self.stream_muted
+    }
+
+    #[cfg(test)]
+    pub fn player_open(&self) -> bool {
+        self.player_open
+    }
+
+    /// Occlude underlying layers while keeping player drag/resize pointer
+    /// tracking active over the floating card or PiP surface.
+    pub(super) fn attach_player_drag_handlers(
+        &self,
+        card: gpui::Stateful<gpui::Div>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        card.occlude()
+            .on_mouse_move(cx.listener(|panel, event: &gpui::MouseMoveEvent, _, cx| {
+                if !panel.player_dragging() {
+                    return;
+                }
+                if event.pressed_button != Some(MouseButton::Left) {
+                    panel.player_pointer_up();
+                    cx.notify();
+                    return;
+                }
+                let point = event.position;
+                panel.player_pointer_moved(point.x.into(), point.y.into(), cx);
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|panel, _, _, cx| {
+                    if panel.player_dragging() {
+                        panel.player_pointer_up();
+                        cx.notify();
+                    }
+                }),
+            )
+    }
 }
 
 impl VoicePanel {
@@ -370,17 +415,15 @@ impl VoicePanel {
             .into_any_element()
     }
 
-    /// Floating/fullscreen player overlay in window coordinates. `None` when
-    /// the player is closed; the voice session is unaffected either way. The
-    /// owned publication and a viewed stream that left its room share one
-    /// compact PiP surface.
+    /// Floating player or PiP overlay in window coordinates. `None` when
+    /// closed or while the top-layer fullscreen overlay owns the window.
     pub fn player_overlay(
         &mut self,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        if self.player_fullscreen && self.player_open {
-            return Some(self.fullscreen_overlay(cx));
+        if self.fullscreen_player() {
+            return None;
         }
         if self.viewer_in_room() {
             return self.room_player_overlay(cx);
@@ -389,6 +432,22 @@ impl VoicePanel {
             return self.pip_overlay(cx);
         }
         None
+    }
+
+    /// Fullscreen stream player rendered in the shell's top layer across the
+    /// entire viewport `(0, 0, vw, vh)`.
+    pub fn fullscreen_player_overlay(
+        &mut self,
+        area: Rect,
+        scale: f32,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if !self.fullscreen_player() {
+            return None;
+        }
+        self.set_player_layout(area, scale);
+        Some(self.fullscreen_overlay(cx))
     }
 
     fn room_player_overlay(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
@@ -449,19 +508,22 @@ impl VoicePanel {
                     .child(status),
             );
         }
-        let mut card = div()
-            .id("stream-player")
-            .debug_selector(|| "voice-player".into())
-            .absolute()
-            .left(px(player.x))
-            .top(px(player.y))
-            .w(px(player.w))
-            .h(px(player.h))
-            .rounded(px(12.))
-            .bg(rgb(c.surface))
-            .border_1()
-            .border_color(rgb(c.line))
-            .child(picture_div)
+        let mut card = self.attach_player_drag_handlers(
+            div()
+                .id("stream-player")
+                .debug_selector(|| "voice-player".into())
+                .absolute()
+                .left(px(player.x))
+                .top(px(player.y))
+                .w(px(player.w))
+                .h(px(player.h))
+                .rounded(px(12.))
+                .bg(rgb(c.surface))
+                .border_1()
+                .border_color(rgb(c.line)),
+            cx,
+        )
+        .child(picture_div)
             .child(
                 div()
                     .id("stream-player-header")
@@ -575,7 +637,9 @@ impl VoicePanel {
         let audio = geometry.fullscreen_audio;
         let mut root = div()
             .id("stream-fullscreen-player")
+            .debug_selector(|| "stream-fullscreen-player".into())
             .key_context("VoiceRoom")
+            .occlude()
             .absolute()
             .left(px(area.x))
             .top(px(area.y))

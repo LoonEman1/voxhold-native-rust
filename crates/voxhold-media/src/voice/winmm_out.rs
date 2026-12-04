@@ -433,16 +433,8 @@ impl WinOut {
             return Err("Не удалось создать событие устройства воспроизведения.".to_owned());
         }
         let mut handle = 0_usize;
-        let code = unsafe {
-            waveOutOpen(
-                &mut handle,
-                index,
-                &format,
-                done_event,
-                0,
-                CALLBACK_EVENT,
-            )
-        };
+        let code =
+            unsafe { waveOutOpen(&mut handle, index, &format, done_event, 0, CALLBACK_EVENT) };
         if code != 0 {
             unsafe {
                 CloseHandle(done_event);
@@ -538,9 +530,8 @@ impl WinOut {
             let control_handle = control.raw_handle();
             let handles = [self.done_event, control_handle];
             let count = if control_handle != 0 { 2 } else { 1 };
-            let result = unsafe {
-                WaitForMultipleObjects(count, handles.as_ptr(), 0, wait_millis(timeout))
-            };
+            let result =
+                unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, wait_millis(timeout)) };
             if result == WAIT_FAILED {
                 self.failed = true;
             }

@@ -229,7 +229,9 @@ fn ws_timeouts_and_id_validation_defaults() {
             Err(Error::InvalidResponse(_))
         ));
         assert!(matches!(
-            client.action(reqwest::Method::GET, &channel_path(0, 1), None).await,
+            client
+                .action(reqwest::Method::GET, &channel_path(0, 1), None)
+                .await,
             Err(Error::InvalidResponse(_))
         ));
         assert!(matches!(
@@ -255,7 +257,8 @@ fn subscribe_channels_handles_in_place_auth_refresh_and_terminal_or_retryable_cl
         timeout(Duration::from_secs(5), async {
             // 1. Live in-place auth.refresh -> auth.refreshed keeps the same socket alive.
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let mut client = Client::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+            let mut client =
+                Client::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
             client.set_token("token-1".into());
             let mut updater = client.clone();
             let (target, desired) = watch::channel(None);
@@ -326,12 +329,12 @@ fn subscribe_channels_returns_terminal_on_ban_and_unauthorized_auth_refresh() {
         timeout(Duration::from_secs(5), async {
             // Terminal 1008 ("account banned").
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let mut client = Client::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+            let mut client =
+                Client::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
             client.set_token("token-1".into());
             let (_target, desired) = watch::channel(None);
-            let worker = tokio::spawn(async move {
-                client.subscribe_channels(desired, |_| {}).await
-            });
+            let worker =
+                tokio::spawn(async move { client.subscribe_channels(desired, |_| {}).await });
             let (stream, _) = listener.accept().await.unwrap();
             let mut peer = tokio_tungstenite::accept_async(stream).await.unwrap();
             let _ = peer.next().await.unwrap().unwrap();
@@ -358,13 +361,13 @@ fn subscribe_channels_returns_terminal_on_ban_and_unauthorized_auth_refresh() {
 
             // Unauthorized error response during auth.refresh.
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let mut client = Client::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+            let mut client =
+                Client::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
             client.set_token("token-1".into());
             let mut updater = client.clone();
             let (_target2, desired2) = watch::channel(None);
-            let worker = tokio::spawn(async move {
-                client.subscribe_channels(desired2, |_| {}).await
-            });
+            let worker =
+                tokio::spawn(async move { client.subscribe_channels(desired2, |_| {}).await });
             let (stream, _) = listener.accept().await.unwrap();
             let mut peer = tokio_tungstenite::accept_async(stream).await.unwrap();
             let _ = peer.next().await.unwrap().unwrap();
@@ -405,7 +408,8 @@ fn voice_socket_refresh_auth_and_ready_timeouts() {
         timeout(Duration::from_secs(5), async {
             // VoiceSocket::refresh_auth & wait_ready & CloseFrame 1008.
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let mut client = Client::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+            let mut client =
+                Client::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
             client.set_token("voice-1".into());
             let server_task = tokio::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
@@ -434,7 +438,10 @@ fn voice_socket_refresh_auth_and_ready_timeouts() {
                 .unwrap();
             });
             let mut socket = client.open_voice_socket().await.unwrap();
-            let ready = socket.wait_ready_within(Duration::from_secs(2)).await.unwrap();
+            let ready = socket
+                .wait_ready_within(Duration::from_secs(2))
+                .await
+                .unwrap();
             assert_eq!(ready.kind, "ready");
             socket.refresh_auth("voice-2", Some("vr-1")).await.unwrap();
             let refreshed = socket.read().await.unwrap();

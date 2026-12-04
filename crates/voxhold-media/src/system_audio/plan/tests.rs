@@ -376,7 +376,10 @@ fn a_missing_creation_time_excludes_the_elevated_pid_without_blocking_confirmed_
             .notices
             .contains(&PlanNotice::MissingCreationTime { pid: 100 })
     );
-    assert!(only_elevated.has_missing_creation_time(), "{only_elevated:?}");
+    assert!(
+        only_elevated.has_missing_creation_time(),
+        "{only_elevated:?}"
+    );
     assert!(!only_elevated.is_confirmed(), "{only_elevated:?}");
     assert!(!only_elevated.is_publishable(), "{only_elevated:?}");
 

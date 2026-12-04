@@ -866,7 +866,11 @@ mod tests {
             ..RecordingsState::default()
         };
         for index in 0..(TOMBSTONE_LIMIT + 16) {
-            let mut deleted = record(&format!("{index:032x}"), RECORDING_DELETED, index as i64 + 1);
+            let mut deleted = record(
+                &format!("{index:032x}"),
+                RECORDING_DELETED,
+                index as i64 + 1,
+            );
             deleted.server_id = 1;
             state.apply_event(deleted, 1_700_000_000);
         }

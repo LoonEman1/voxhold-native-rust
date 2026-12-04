@@ -4,7 +4,7 @@ use super::*;
 use gpui::{Bounds, Pixels};
 use std::cell::Cell;
 use std::rc::Rc;
-use voxhold_media::viewer_audio::{MAX_STREAM_VOLUME_PERCENT, StreamAudioConfig, ViewerAudioMode};
+use voxhold_media::viewer_audio::{StreamAudioConfig, ViewerAudioMode, MAX_STREAM_VOLUME_PERCENT};
 
 const SLIDER_INSET: f32 = 8.0;
 const TRACK_HEIGHT: f32 = 4.0;
@@ -49,8 +49,7 @@ impl Default for PlayerAudioState {
 
 impl PlayerAudioState {
     pub fn config(&self) -> StreamAudioConfig {
-        StreamAudioConfig::clamped(self.percent, self.muted)
-            .with_allow_adm_100(self.allow_adm_100)
+        StreamAudioConfig::clamped(self.percent, self.muted).with_allow_adm_100(self.allow_adm_100)
     }
 
     pub(super) fn reset_session(&mut self, selection: u64) {
@@ -278,11 +277,7 @@ impl VoicePanel {
         } else {
             c.fg
         };
-        let badge_border = if boosted {
-            self.boost_color(c)
-        } else {
-            c.line
-        };
+        let badge_border = if boosted { self.boost_color(c) } else { c.line };
         let badge_btn = div()
             .id("stream-audio-badge")
             .debug_selector(|| "stream-audio-badge".into())
@@ -578,19 +573,21 @@ impl VoicePanel {
                     cx.stop_propagation();
                 }),
             )
-            .on_key_down(cx.listener(move |panel, event: &gpui::KeyDownEvent, _, cx| {
-                let next = match event.keystroke.key.as_str() {
-                    "left" | "down" => Some(percent.saturating_sub(1)),
-                    "right" | "up" => Some(percent.saturating_add(1)),
-                    "home" => Some(0),
-                    "end" => Some(MAX_STREAM_VOLUME_PERCENT),
-                    _ => None,
-                };
-                if let Some(next) = next {
-                    panel.set_stream_audio_percent(next, cx);
-                    cx.stop_propagation();
-                }
-            }))
+            .on_key_down(
+                cx.listener(move |panel, event: &gpui::KeyDownEvent, _, cx| {
+                    let next = match event.keystroke.key.as_str() {
+                        "left" | "down" => Some(percent.saturating_sub(1)),
+                        "right" | "up" => Some(percent.saturating_add(1)),
+                        "home" => Some(0),
+                        "end" => Some(MAX_STREAM_VOLUME_PERCENT),
+                        _ => None,
+                    };
+                    if let Some(next) = next {
+                        panel.set_stream_audio_percent(next, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .child(canvas);
 
         let mut header = div()

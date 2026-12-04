@@ -320,13 +320,12 @@ async fn slider_drag_over_100_shows_boost_and_survives_watch_lifecycle(cx: &mut 
         });
     });
     draw(&mut visual);
-    let (next_selection, initial_cfg) = voice
-        .update(&mut *visual, |panel, _| {
-            (
-                panel.test_watching_selection(),
-                panel.test_take_stream_audio(),
-            )
-        });
+    let (next_selection, initial_cfg) = voice.update(&mut *visual, |panel, _| {
+        (
+            panel.test_watching_selection(),
+            panel.test_take_stream_audio(),
+        )
+    });
     assert_eq!(
         initial_cfg,
         Some((
@@ -354,7 +353,10 @@ async fn save_viewer_audio_preserves_publish_preferences_independently(cx: &mut 
     std::fs::write(&prefs_path, serde_json::to_vec_pretty(&seed).unwrap()).unwrap();
 
     StreamPrefsStore::save_viewer_audio_file(&prefs_path, 175, true).unwrap();
-    assert_eq!(StreamPrefsStore::load_viewer_audio_file(&prefs_path), (175, true));
+    assert_eq!(
+        StreamPrefsStore::load_viewer_audio_file(&prefs_path),
+        (175, true)
+    );
 
     let raw = std::fs::read_to_string(&prefs_path).unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
@@ -419,9 +421,7 @@ async fn escape_closes_popover_before_exiting_fullscreen(cx: &mut TestAppContext
 }
 
 #[gpui::test]
-async fn muted_on_failure_shows_allow_adm_button_and_respects_stale_guard(
-    cx: &mut TestAppContext,
-) {
+async fn muted_on_failure_shows_allow_adm_button_and_respects_stale_guard(cx: &mut TestAppContext) {
     let (mut visual, host, voice) = fixture(cx);
     let selection = visual.update(|window, app| {
         voice.update(app, |panel, cx| {

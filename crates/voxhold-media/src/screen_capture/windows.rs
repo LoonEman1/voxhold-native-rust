@@ -404,11 +404,12 @@ pub(super) fn run(
                 &mut buffer,
                 &mut scratch,
             ) {
-                let picture = throttle
-                    .poll(Instant::now(), &preview_demand)
-                    .and_then(|max_width| {
-                        preview_from_i420_with_scratch(&buffer, max_width, &mut preview_scratch)
-                    });
+                let picture =
+                    throttle
+                        .poll(Instant::now(), &preview_demand)
+                        .and_then(|max_width| {
+                            preview_from_i420_with_scratch(&buffer, max_width, &mut preview_scratch)
+                        });
                 let preview = preview_demand.published_preview(picture);
                 converter_latest.publish(CapturedImage {
                     width: output.0,

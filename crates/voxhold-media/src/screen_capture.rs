@@ -694,15 +694,33 @@ fn push_axis(boxes: &mut Vec<(u32, u32)>, count: usize, step: u64, source: u32, 
 
 unsafe extern "C" {
     fn ARGBScale(
-        src_argb: *const u8, src_stride_argb: i32, src_width: i32, src_height: i32,
-        dst_argb: *mut u8, dst_stride_argb: i32, dst_width: i32, dst_height: i32,
+        src_argb: *const u8,
+        src_stride_argb: i32,
+        src_width: i32,
+        src_height: i32,
+        dst_argb: *mut u8,
+        dst_stride_argb: i32,
+        dst_width: i32,
+        dst_height: i32,
         filtering: i32,
     ) -> i32;
     fn I420Scale(
-        src_y: *const u8, src_stride_y: i32, src_u: *const u8, src_stride_u: i32,
-        src_v: *const u8, src_stride_v: i32, src_width: i32, src_height: i32,
-        dst_y: *mut u8, dst_stride_y: i32, dst_u: *mut u8, dst_stride_u: i32,
-        dst_v: *mut u8, dst_stride_v: i32, dst_width: i32, dst_height: i32,
+        src_y: *const u8,
+        src_stride_y: i32,
+        src_u: *const u8,
+        src_stride_u: i32,
+        src_v: *const u8,
+        src_stride_v: i32,
+        src_width: i32,
+        src_height: i32,
+        dst_y: *mut u8,
+        dst_stride_y: i32,
+        dst_u: *mut u8,
+        dst_stride_u: i32,
+        dst_v: *mut u8,
+        dst_stride_v: i32,
+        dst_width: i32,
+        dst_height: i32,
         filtering: i32,
     ) -> i32;
 }
@@ -775,8 +793,14 @@ pub fn convert_bgra_to_i420_with_scratch(
         scratch.resize(scratch_len, 0);
         let rc = unsafe {
             ARGBScale(
-                bgra.as_ptr(), src_stride_i32, src_w_i32, src_h_i32,
-                scratch.as_mut_ptr(), dst_stride_i32, out_w_i32, out_h_i32,
+                bgra.as_ptr(),
+                src_stride_i32,
+                src_w_i32,
+                src_h_i32,
+                scratch.as_mut_ptr(),
+                dst_stride_i32,
+                out_w_i32,
+                out_h_i32,
                 LIBYUV_FILTER_BOX,
             )
         };
@@ -788,8 +812,16 @@ pub fn convert_bgra_to_i420_with_scratch(
     let (stride_y, stride_u, stride_v) = output.strides();
     let (data_y, data_u, data_v) = output.data_mut();
     argb_to_i420(
-        src_bytes, src_bytes_stride, data_y, stride_y, data_u, stride_u, data_v, stride_v,
-        out_w_i32, out_h_i32,
+        src_bytes,
+        src_bytes_stride,
+        data_y,
+        stride_y,
+        data_u,
+        stride_u,
+        data_v,
+        stride_v,
+        out_w_i32,
+        out_h_i32,
     );
     true
 }
@@ -840,9 +872,22 @@ pub fn preview_from_i420_with_scratch(
         let (dst_y, dst_u, dst_v) = scaled.data_mut();
         let rc = unsafe {
             I420Scale(
-                src_y.as_ptr(), sy as i32, src_u.as_ptr(), su as i32, src_v.as_ptr(), sv as i32,
-                src_w_i32, src_h_i32, dst_y.as_mut_ptr(), dy as i32, dst_u.as_mut_ptr(),
-                du as i32, dst_v.as_mut_ptr(), dv as i32, out_w_i32, out_h_i32,
+                src_y.as_ptr(),
+                sy as i32,
+                src_u.as_ptr(),
+                su as i32,
+                src_v.as_ptr(),
+                sv as i32,
+                src_w_i32,
+                src_h_i32,
+                dst_y.as_mut_ptr(),
+                dy as i32,
+                dst_u.as_mut_ptr(),
+                du as i32,
+                dst_v.as_mut_ptr(),
+                dv as i32,
+                out_w_i32,
+                out_h_i32,
                 LIBYUV_FILTER_BILINEAR,
             )
         };
@@ -881,8 +926,7 @@ pub fn preview_from_bgra(
     stride: u32,
     max_width: u32,
 ) -> Option<PreviewFrame> {
-    let (src_w_i32, src_h_i32, src_stride_i32) =
-        validate_bgra_source(bgra, width, height, stride)?;
+    let (src_w_i32, src_h_i32, src_stride_i32) = validate_bgra_source(bgra, width, height, stride)?;
     let max_width = max_width.clamp(2, MAX_THUMBNAIL_WIDTH);
     let (out_w, out_h) = fit_even(width, height, max_width, MAX_THUMBNAIL_HEIGHT);
     if out_w == 0 || out_h == 0 {
@@ -898,8 +942,14 @@ pub fn preview_from_bgra(
     let mut preview = vec![0_u8; dst_len];
     let rc = unsafe {
         ARGBScale(
-            bgra.as_ptr(), src_stride_i32, src_w_i32, src_h_i32,
-            preview.as_mut_ptr(), dst_stride_i32, dst_w_i32, dst_h_i32,
+            bgra.as_ptr(),
+            src_stride_i32,
+            src_w_i32,
+            src_h_i32,
+            preview.as_mut_ptr(),
+            dst_stride_i32,
+            dst_w_i32,
+            dst_h_i32,
             LIBYUV_FILTER_BOX,
         )
     };

@@ -174,10 +174,7 @@ pub enum WsCloseDisposition {
     /// A transient policy, rate-limit, or transport close (such as
     /// `event rate limit exceeded`). The client keeps the session and
     /// reconnects with backoff.
-    Retryable {
-        code: Option<u16>,
-        reason: String,
-    },
+    Retryable { code: Option<u16>, reason: String },
 }
 
 /// Classify a WebSocket close frame according to the v2.7.3 backend contract.
@@ -189,18 +186,14 @@ pub fn classify_ws_close(code: Option<u16>, reason: &str) -> WsCloseDisposition 
             "account deleted" => Some("Аккаунт удалён."),
             "session expired" => Some("Сессия истекла. Войдите снова."),
             "session revoked" => Some("Сессия завершена. Войдите снова."),
-            "session expired or revoked" => {
-                Some("Сессия истекла или завершена. Войдите снова.")
-            }
+            "session expired or revoked" => Some("Сессия истекла или завершена. Войдите снова."),
             "invalid or expired session" => {
                 Some("Сессия недействительна или истекла. Войдите снова.")
             }
             "authentication required"
             | "authentication must be the first event"
             | "invalid authentication payload"
-            | "session token is required" => {
-                Some("Сессия недействительна. Войдите снова.")
-            }
+            | "session token is required" => Some("Сессия недействительна. Войдите снова."),
             _ => None,
         };
         if let Some(user_message) = user_message {
@@ -258,7 +251,10 @@ pub fn ws_reconnect_delay(attempt: u32, seed: u64) -> Duration {
             .saturating_mul(1u64.checked_shl(shift).unwrap_or(u64::MAX))
             .min(30_000)
     };
-    let mut x = seed ^ (u64::from(attempt).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let mut x = seed
+        ^ (u64::from(attempt)
+            .wrapping_add(1)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15));
     x ^= x >> 30;
     x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x ^= x >> 27;
@@ -461,7 +457,8 @@ impl Client {
     /// whatever the client holds now. The returned token is a credential: it
     /// is never logged.
     pub async fn open_voice_socket_with_token(&self) -> Result<(VoiceSocket, String)> {
-        self.open_voice_socket_with_timeout(WS_CONNECT_TIMEOUT).await
+        self.open_voice_socket_with_timeout(WS_CONNECT_TIMEOUT)
+            .await
     }
 
     pub async fn open_voice_socket_with_timeout(

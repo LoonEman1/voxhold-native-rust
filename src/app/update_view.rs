@@ -59,27 +59,30 @@ impl Voxhold {
             }))
             .on_click(cx.listener(|view, _, _, cx| view.toggle_update_panel(cx)))
             .child(icon(icon_path, 16., ink(color)))
-            .when(hovered && !self.update.panel_open && !tooltip_blocked, |element| {
-                element.child(gpui::deferred(
-                    div()
-                        .id("update-tooltip")
-                        .debug_selector(|| "update-tooltip".into())
-                        .absolute()
-                        .top(px(28.))
-                        .right(px(0.))
-                        .w(px(210.))
-                        .px(px(8.))
-                        .py(px(5.))
-                        .rounded(px(7.))
-                        .bg(ink(p.surface))
-                        .border_1()
-                        .border_color(ink(p.line))
-                        .text_size(px(12.))
-                        .line_height(px(17.))
-                        .text_color(ink(p.fg))
-                        .child(tooltip),
-                ))
-            })
+            .when(
+                hovered && !self.update.panel_open && !tooltip_blocked,
+                |element| {
+                    element.child(gpui::deferred(
+                        div()
+                            .id("update-tooltip")
+                            .debug_selector(|| "update-tooltip".into())
+                            .absolute()
+                            .top(px(28.))
+                            .right(px(0.))
+                            .w(px(210.))
+                            .px(px(8.))
+                            .py(px(5.))
+                            .rounded(px(7.))
+                            .bg(ink(p.surface))
+                            .border_1()
+                            .border_color(ink(p.line))
+                            .text_size(px(12.))
+                            .line_height(px(17.))
+                            .text_color(ink(p.fg))
+                            .child(tooltip),
+                    ))
+                },
+            )
             .into_any_element()
     }
 

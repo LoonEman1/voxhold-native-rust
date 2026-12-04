@@ -434,7 +434,10 @@ mod tests {
             "CON", "con", "Prn", "AUX", "nul", "COM1", "com9", "LPT1", "lpt9",
         ] {
             let clean = safe_file_name(reserved);
-            assert!(!is_windows_reserved_name(&clean), "bare {reserved} -> {clean}");
+            assert!(
+                !is_windows_reserved_name(&clean),
+                "bare {reserved} -> {clean}"
+            );
             assert_ne!(clean.to_ascii_uppercase(), reserved.to_ascii_uppercase());
 
             let with_ext = format!("{reserved}.txt");

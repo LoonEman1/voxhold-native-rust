@@ -8,26 +8,15 @@ pub(super) struct RealtimeEffect {
     pub(super) resync: bool,
     pub(super) access: bool,
     pub(super) server_removed: bool,
-    /// Attachment ids removed by the server; their thumbnails and viewer are
-    /// released by the event pump where a `Window` is available.
+    /// Removed attachment ids whose thumbnails/viewer are released on UI.
     pub(super) attachments: Vec<String>,
-    /// A bounded attachment tombstone rolled over and cancelled the initial
-    /// history refresh; the pump restarts one fresh refresh after the batch.
+    /// Bounded tombstone rollover restarts one history refresh after batch.
     pub(super) restart_history: bool,
-    /// Personal conversation list or an open direct history changed.
     pub(super) recents: bool,
-    /// The pin set of the active channel changed; one list refresh after the
-    /// whole batch reconciles both the popup and `pinned_ids`.
     pub(super) pins: bool,
-    /// Personal messages whose reactions must be fetched without replacing
-    /// the loaded history window.
     pub(super) conversation_reactions: Vec<(i64, i64)>,
-    /// A reconnect, channel or member change unconfirms the recordings
-    /// snapshot and any private preview.
     pub(super) recording_access: bool,
-    /// One `recording.updated` was merged into the server snapshot.
     pub(super) recording_event: bool,
-    /// A `voice.*` event changed the remote rosters of visible rooms.
     pub(super) voice_rooms: bool,
 }
 
@@ -73,7 +62,8 @@ impl Voxhold {
             let mut token_rx = client.subscribe_token_updates();
             let ready_reset = std::sync::Arc::new(AtomicBool::new(false));
             loop {
-                let (sender, overflow, ready_flag) = (tx.clone(), overflow.clone(), ready_reset.clone());
+                let (sender, overflow, ready_flag) =
+                    (tx.clone(), overflow.clone(), ready_reset.clone());
                 let result = client
                     .subscribe_channels(desired.clone(), |mut event| {
                         if event.kind == "ready" {
@@ -93,8 +83,14 @@ impl Voxhold {
                 }
                 match result {
                     Ok(()) => break,
-                    Err(voxhold_api::Error::WebSocketTerminal { reason, user_message }) => {
-                        if client.wait_for_rotation_if_in_flight(&mut token_rx, &reason).await {
+                    Err(voxhold_api::Error::WebSocketTerminal {
+                        reason,
+                        user_message,
+                    }) => {
+                        if client
+                            .wait_for_rotation_if_in_flight(&mut token_rx, &reason)
+                            .await
+                        {
                             attempt = 0;
                             continue;
                         }
@@ -108,7 +104,9 @@ impl Voxhold {
                         };
                         for _ in 0..50 {
                             match tx.try_send(terminal.clone()) {
-                                Ok(()) | Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
+                                Ok(()) | Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                                    break
+                                }
                                 Err(std::sync::mpsc::TrySendError::Full(_)) => {
                                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                                 }
@@ -169,14 +167,23 @@ impl Voxhold {
         let events: Vec<_> = self
             .events
             .as_ref()
-            .map(|ev| ev.lock().unwrap_or_else(|p| p.into_inner()).try_iter().collect())
+            .map(|ev| {
+                ev.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .try_iter()
+                    .collect()
+            })
             .unwrap_or_default();
         if let Some(term) = events.iter().find(|e| e.kind == "native.ws_terminal") {
             let stale = self.client.as_ref().is_some_and(|c| {
-                term.data["token_version"].as_u64().is_some_and(|v| c.token_version() != v)
+                term.data["token_version"]
+                    .as_u64()
+                    .is_some_and(|v| c.token_version() != v)
             });
             if !stale {
-                let msg = term.data["user_message"].as_str().unwrap_or("Сессия истекла. Войдите снова.");
+                let msg = term.data["user_message"]
+                    .as_str()
+                    .unwrap_or("Сессия истекла. Войдите снова.");
                 self.expire_session_with_reason(msg.to_owned(), window, cx);
                 return;
             }

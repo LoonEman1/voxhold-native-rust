@@ -486,22 +486,23 @@ impl VoicePanel {
                     .child(status),
             );
         }
-        let mut card = self.attach_player_drag_handlers(
-            div()
-                .id("stream-player")
-                .debug_selector(|| "voice-player".into())
-                .absolute()
-                .left(px(player.x))
-                .top(px(player.y))
-                .w(px(player.w))
-                .h(px(player.h))
-                .rounded(px(12.))
-                .bg(rgb(c.surface))
-                .border_1()
-                .border_color(rgb(c.line)),
-            cx,
-        )
-        .child(picture_div)
+        let mut card = self
+            .attach_player_drag_handlers(
+                div()
+                    .id("stream-player")
+                    .debug_selector(|| "voice-player".into())
+                    .absolute()
+                    .left(px(player.x))
+                    .top(px(player.y))
+                    .w(px(player.w))
+                    .h(px(player.h))
+                    .rounded(px(12.))
+                    .bg(rgb(c.surface))
+                    .border_1()
+                    .border_color(rgb(c.line)),
+                cx,
+            )
+            .child(picture_div)
             .child(
                 div()
                     .id("stream-player-header")

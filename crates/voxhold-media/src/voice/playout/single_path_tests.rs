@@ -140,7 +140,8 @@ async fn track_set_revokes_previous_epoch_synchronously_on_reoffer_and_detach() 
 #[tokio::test]
 async fn adopt_and_reopen_reassert_adm_playout_disabled() {
     let writes = Arc::new(Mutex::new(Vec::new()));
-    let open: Arc<OpenSink> = Arc::new(Box::new(move |_index, _rate| Ok(good_sink(writes.clone()))));
+    let open: Arc<OpenSink> =
+        Arc::new(Box::new(move |_index, _rate| Ok(good_sink(writes.clone()))));
     let adm = CountingAdm::new(true);
     let mut session = Session::test_headless(open.clone());
     session.test_no_adm = false;

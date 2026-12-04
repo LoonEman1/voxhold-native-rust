@@ -36,7 +36,11 @@ fn text_message(id: i64, channel_id: i64, content: &str) -> serde_json::Value {
 }
 
 #[cfg(feature = "voxhold-media")]
-fn audio_publication(channel_id: i64, publisher: &str, user_id: i64) -> voxhold_media::controller::Publication {
+fn audio_publication(
+    channel_id: i64,
+    publisher: &str,
+    user_id: i64,
+) -> voxhold_media::controller::Publication {
     voxhold_media::controller::Publication {
         server_id: 1,
         channel_id,
@@ -203,7 +207,12 @@ async fn member_volume_drag_tracks_across_menu_and_overlay_backdrop(cx: &mut Tes
     );
     visual.simulate_mouse_move(inside_menu, Some(MouseButton::Left), Modifiers::default());
     let mid_vol = view.read_with(&*visual, |v, _| {
-        v.voice_settings.prefs.user_volumes.get(&2).copied().unwrap_or(100)
+        v.voice_settings
+            .prefs
+            .user_volumes
+            .get(&2)
+            .copied()
+            .unwrap_or(100)
     });
     assert!(
         mid_vol > 130 && mid_vol < 170,
@@ -214,7 +223,12 @@ async fn member_volume_drag_tracks_across_menu_and_overlay_backdrop(cx: &mut Tes
     let outside_menu = point(px(track.origin_x + track.width + 60.0), px(12.0));
     visual.simulate_mouse_move(outside_menu, Some(MouseButton::Left), Modifiers::default());
     let max_vol = view.read_with(&*visual, |v, _| {
-        v.voice_settings.prefs.user_volumes.get(&2).copied().unwrap_or(0)
+        v.voice_settings
+            .prefs
+            .user_volumes
+            .get(&2)
+            .copied()
+            .unwrap_or(0)
     });
     assert_eq!(
         max_vol, 200,

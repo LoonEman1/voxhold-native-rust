@@ -907,12 +907,16 @@ impl CaptureSourceFactory for ProcessLoopbackFactory {
         _clock: BlockClock,
         session: Option<&AudioSessionSnapshot>,
     ) -> Result<Box<dyn CaptureSource>, SourceOpenError> {
-        let expected = session.cloned().or_else(|| self.expected.get(&root).cloned());
+        let expected = session
+            .cloned()
+            .or_else(|| self.expected.get(&root).cloned());
         let Some(session) = expected.filter(|session| session.pid == root) else {
             return Err(SourceOpenError::identity_changed());
         };
         let Some(provider) = self.provider.as_mut() else {
-            return Err(SourceOpenError::snapshot_unavailable("Нет источника свежего снимка процессов."));
+            return Err(SourceOpenError::snapshot_unavailable(
+                "Нет источника свежего снимка процессов.",
+            ));
         };
         let tree_before = provider().map_err(SourceOpenError::snapshot_unavailable)?;
         if !super::enumerator::same_process(&session, &tree_before) {

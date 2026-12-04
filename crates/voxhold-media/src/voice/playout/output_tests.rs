@@ -9,9 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::tests::{
-    always_open_broken_sink, good_sink, output_device, wait_until_dead,
-};
+use super::tests::{always_open_broken_sink, good_sink, output_device, wait_until_dead};
 use super::*;
 use crate::voice::output::{AdmFallbackOutcome, apply_adm_fallback};
 use crate::voice::platform::AdmPlayout;

@@ -346,9 +346,7 @@ fn refresh_once(
     }
 
     // A confirmed plan clears the dedupe latch and any stale UI notice.
-    if last_notice.take().is_some()
-        && commands.send(RefreshCommand::ClearNotice).is_err()
-    {
+    if last_notice.take().is_some() && commands.send(RefreshCommand::ClearNotice).is_err() {
         return false;
     }
 
@@ -356,7 +354,12 @@ fn refresh_once(
     for root in &plan.roots {
         let creation_time = session_for(&snapshot.sessions, *root)
             .and_then(|session| session.creation_time)
-            .or_else(|| snapshot.tree.node(*root).and_then(|node| node.creation_time));
+            .or_else(|| {
+                snapshot
+                    .tree
+                    .node(*root)
+                    .and_then(|node| node.creation_time)
+            });
         next.insert(*root, creation_time);
     }
 

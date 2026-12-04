@@ -683,7 +683,9 @@ impl Voxhold {
         self.update.progress_task = Some(cx.spawn(async move |this, cx| loop {
             executor.timer(PROGRESS_TICK).await;
             let keep = this
-                .update(cx, |view, cx| view.poll_progress(generation, &poll_progress, cx))
+                .update(cx, |view, cx| {
+                    view.poll_progress(generation, &poll_progress, cx)
+                })
                 .unwrap_or(false);
             if !keep {
                 break;

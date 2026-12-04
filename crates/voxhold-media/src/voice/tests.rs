@@ -633,8 +633,5 @@ fn empty_legacy_name_prefix_does_not_match_any_device() {
         platform::unique_output_name_match("", devices.clone().into_iter()),
         None
     );
-    assert_eq!(
-        platform::unique_name_match("", devices.into_iter()),
-        None
-    );
+    assert_eq!(platform::unique_name_match("", devices.into_iter()), None);
 }

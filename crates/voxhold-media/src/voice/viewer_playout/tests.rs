@@ -345,14 +345,9 @@ fn rapid_coalesced_updates_wake_playout_and_apply_latest_gain() {
         }) as Box<dyn Sink>)
     }));
 
-    let mut playout = ViewerPlayout::start_with_devices(
-        None,
-        slot.clone(),
-        empty_devices(),
-        open,
-        false,
-    )
-    .expect("stereo fake sink starts");
+    let mut playout =
+        ViewerPlayout::start_with_devices(None, slot.clone(), empty_devices(), open, false)
+            .expect("stereo fake sink starts");
 
     // Blast 200 rapid slider updates before pushing a frame; only the latest (150%, unmuted)
     // should take effect.

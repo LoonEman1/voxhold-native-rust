@@ -186,7 +186,9 @@ mod tests {
     fn cand(id: u32, ufrag: Option<&str>) -> Candidate {
         Candidate {
             candidate: match ufrag {
-                Some(u) => format!("candidate:{id} 1 udp 2130706431 192.0.2.1 5000 typ host ufrag {u}"),
+                Some(u) => {
+                    format!("candidate:{id} 1 udp 2130706431 192.0.2.1 5000 typ host ufrag {u}")
+                }
                 None => format!("candidate:{id} 1 udp 2130706431 192.0.2.1 5000 typ host"),
             },
             sdp_mid: Some("0".into()),

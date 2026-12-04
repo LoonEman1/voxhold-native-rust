@@ -58,14 +58,11 @@ const ICE_CAPACITY: usize = 64;
 const COMPLETED_UFRAG_CAPACITY: usize = 16;
 const SIGNAL_TIMEOUT: Duration = Duration::from_secs(8);
 pub(crate) const SPEAKING_THRESHOLD: f64 = 0.018;
-/// A recovery attempt is only cleared after this much uninterrupted capture.
-/// One delivered block is not proof that a driver recovered.
+/// Stable capture proof window before clearing recovery attempts.
 const INPUT_STABLE_CAPTURE: Duration = Duration::from_secs(5);
-/// The system WinMM input may open without ever delivering PCM. Bound those
-/// reopens so the ladder always reaches the platform ADM.
+/// Bounded system WinMM input reopen attempts before ADM fallback.
 const MAX_SYSTEM_INPUT_ATTEMPTS: u8 = 2;
-/// How long the platform ADM may take to report its first audio-source stats
-/// after the device was opened.
+/// Grace period for platform ADM to report its first audio-source stats.
 const INPUT_CAPTURE_GRACE: Duration = Duration::from_secs(5);
 
 mod capture_gate;
@@ -281,19 +278,13 @@ struct Session {
     /// watchdog starts its startup grace from this point, not from the device
     /// switch.
     input_connected: bool,
-    /// Both software and platform fallbacks failed. Retry only on an explicit
-    /// device selection, not every two seconds.
+    /// Both fallbacks failed; retry only on explicit device selection.
     input_recovery_failed: bool,
-    /// The selected id was already reopened once in this failure episode. If
-    /// it stays silent, the next recovery must use the system input.
+    /// Selected id was reopened once in this episode; next fallback uses system input.
     input_reopen_attempted: bool,
-    /// System WinMM reopens in this failure episode. A driver can open the
-    /// system device and never deliver PCM, so this is bounded separately
-    /// from the selected-device retry; after the limit the ladder must reach
-    /// the platform ADM.
+    /// Bounded system WinMM reopens before falling back to platform ADM.
     input_system_attempts: u8,
-    /// Start of the current uninterrupted progress run. A single block must
-    /// not clear the recovery counters; only sustained capture does.
+    /// Start of the uninterrupted capture run required to clear recovery counters.
     input_stable_since: Option<std::time::Instant>,
     output: OutputState,
     device_check: std::time::Instant,
@@ -310,7 +301,15 @@ impl Session {
         viewer: Option<Arc<VideoStore>>,
     ) -> Result<Self, &'static str> {
         let viewer = viewer.map(|v| (v, Arc::new(Mutex::new(None))));
-        Self::build(servers, transport_policy, controls, events, capture, track_notify, viewer)
+        Self::build(
+            servers,
+            transport_policy,
+            controls,
+            events,
+            capture,
+            track_notify,
+            viewer,
+        )
     }
 
     pub(super) fn build(
@@ -638,9 +637,7 @@ impl Session {
             output,
             device_check: std::time::Instant::now(),
         };
-        // The very first sink enters the same stability machine as a reopened
-        // one; without this the phase stays `Opening` forever and the budget is
-        // never cleared for a normal call.
+        // Enters the same stability machine as a reopened sink.
         if session.viewer.is_some() {
             Ok(session)
         } else {

@@ -98,10 +98,10 @@ enum Msg {
 }
 
 mod epochs;
+use epochs::apply_frame;
 #[cfg(test)]
 use epochs::{Epoch, Epochs};
 pub(crate) use epochs::{EpochTable, PlayoutOwner};
-use epochs::apply_frame;
 
 /// Take the decoded PCM out of a native frame. The pinned `libwebrtc` sink
 /// stores an owned `Vec` in `Cow`, so `into_owned` moves that buffer instead of
@@ -452,7 +452,11 @@ impl PlayoutClip {
         // dropped frame: a full channel would otherwise keep the mixer source
         // (and the finished attachment) forever. A closed playout has nothing
         // to remove.
-        if self.sender.send(Msg::Remove(track_id.to_owned(), epoch)).is_ok() {
+        if self
+            .sender
+            .send(Msg::Remove(track_id.to_owned(), epoch))
+            .is_ok()
+        {
             self.wake.signal();
         }
     }

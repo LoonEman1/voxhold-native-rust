@@ -370,6 +370,9 @@ mod tests {
             );
         }
         assert!(roster.failures.len() <= FAILURE_CAPACITY);
-        assert!(roster.failures.get(&(FAILURE_CAPACITY as i64 + 10)).is_some());
+        assert!(roster
+            .failures
+            .get(&(FAILURE_CAPACITY as i64 + 10))
+            .is_some());
     }
 }

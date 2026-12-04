@@ -84,7 +84,10 @@ impl VoicePanel {
                 if self.stream_audio.popover_open {
                     ring.push(("stream-audio-slider", self.player_actions[10].clone()));
                     if self.stream_audio.mode == voxhold_media::ViewerAudioMode::MutedOnFailure {
-                        ring.push(("stream-audio-allow-adm-100", self.player_actions[11].clone()));
+                        ring.push((
+                            "stream-audio-allow-adm-100",
+                            self.player_actions[11].clone(),
+                        ));
                     }
                 }
             }

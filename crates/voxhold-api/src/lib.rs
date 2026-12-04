@@ -15,12 +15,12 @@ pub use recordings::{
 use reqwest::{Method, Url};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
+use session::is_account_revoked_reason;
 use session::AuthShared;
 pub use session::{
     classify_ws_close, is_terminal_auth_error_code, ws_reconnect_delay, LoginSession,
     SessionUpdate, WsCloseDisposition, WsTimeouts, WS_CONNECT_TIMEOUT, WS_READY_TIMEOUT,
 };
-use session::is_account_revoked_reason;
 use std::{fmt, net::IpAddr, time::Duration};
 
 #[derive(Debug)]
@@ -820,7 +820,9 @@ impl Client {
             timeout: heartbeat.timeout.max(minimum),
         };
         let mut token_rx = self.auth.subscribe_token();
-        let (mut socket, sent_raw) = self.open_voice_socket_with_timeout(timeouts.connect).await?;
+        let (mut socket, sent_raw) = self
+            .open_voice_socket_with_timeout(timeouts.connect)
+            .await?;
         let mut sent_token: std::sync::Arc<str> = std::sync::Arc::from(sent_raw);
         let ready = socket.wait_ready_within(timeouts.ready).await?;
         receive(ready);

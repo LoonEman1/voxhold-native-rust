@@ -332,12 +332,7 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn RegisterWindowMessageW(name: *const u16) -> u32;
     fn AllowSetForegroundWindow(process_id: u32) -> i32;
-    fn PostMessageW(
-        hwnd: *mut core::ffi::c_void,
-        msg: u32,
-        wparam: usize,
-        lparam: isize,
-    ) -> i32;
+    fn PostMessageW(hwnd: *mut core::ffi::c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
 }
 
 #[cfg(windows)]

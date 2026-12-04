@@ -103,7 +103,8 @@ impl StreamViewer {
     ) -> Result<Self, String> {
         let audio = audio.normalized();
         let viewer_audio = ViewerAudioSlot::new(audio);
-        let media = Media::new_with_viewer_audio(viewer_audio).map_err(|error| format!("{error:?}"))?;
+        let media =
+            Media::new_with_viewer_audio(viewer_audio).map_err(|error| format!("{error:?}"))?;
         media
             .command(Command::ViewStart {
                 ice_servers: servers,

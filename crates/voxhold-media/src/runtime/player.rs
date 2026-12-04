@@ -48,6 +48,7 @@ pub(super) fn close_player(
 ) {
     *selection = None;
     if let Some(stream) = stream.take() {
+        stream.revoke_audio();
         screen::release_on_worker(stream, || {});
     }
     // A frame decoded just before the close must not be published by the UI

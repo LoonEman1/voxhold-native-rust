@@ -7,6 +7,7 @@ use crate::{
     VideoFrame,
     stream::EngineUpdate,
     viewer::{Outcome as ViewerOutcome, Viewer},
+    viewer_audio::ViewerAudioMode,
 };
 use std::{sync::Mutex, time::Instant};
 
@@ -78,6 +79,11 @@ pub(super) enum EngineEffect {
         working: bool,
         error: Option<String>,
     },
+    AudioMode {
+        attempt: u64,
+        revision: u64,
+        mode: ViewerAudioMode,
+    },
 }
 
 /// Interpret one engine update exactly once, so a cached repaint can never be
@@ -126,6 +132,15 @@ pub(super) fn apply_engine_update(
             applied,
             working,
             error,
+        },
+        EngineUpdate::AudioMode {
+            attempt,
+            revision,
+            mode,
+        } => EngineEffect::AudioMode {
+            attempt,
+            revision,
+            mode,
         },
     }
 }

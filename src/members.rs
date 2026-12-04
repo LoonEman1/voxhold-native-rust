@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{hash_map::Entry, HashMap, HashSet, VecDeque},
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -8,6 +8,91 @@ use gpui::{RenderImage, ScrollHandle, Task};
 
 pub const AVATAR_CONCURRENCY: usize = 4;
 const AVATAR_CAPACITY: usize = 64;
+const LAST_SEEN_CAPACITY: usize = 2048;
+const FAILURE_CAPACITY: usize = 1024;
+
+/// Bounded FIFO map of `user_id -> last_seen_at` timestamps.
+#[derive(Default)]
+pub struct BoundedLastSeen {
+    map: HashMap<i64, i64>,
+    order: VecDeque<i64>,
+}
+
+impl BoundedLastSeen {
+    pub fn get(&self, user_id: &i64) -> Option<&i64> {
+        self.map.get(user_id)
+    }
+
+    pub fn entry(&mut self, user_id: i64) -> LastSeenEntry<'_> {
+        if !self.map.contains_key(&user_id) {
+            while self.map.len() >= LAST_SEEN_CAPACITY {
+                let Some(oldest) = self.order.pop_front() else {
+                    break;
+                };
+                self.map.remove(&oldest);
+            }
+            self.order.push_back(user_id);
+        }
+        LastSeenEntry(self.map.entry(user_id))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
+pub struct LastSeenEntry<'a>(Entry<'a, i64, i64>);
+
+impl<'a> LastSeenEntry<'a> {
+    pub fn or_default(self) -> &'a mut i64 {
+        self.0.or_default()
+    }
+}
+
+/// Bounded retry-gate map for failed avatar downloads; purges expired gates
+/// first, then evicts the entry closest to expiry.
+#[derive(Default)]
+pub struct BoundedAvatarFailures {
+    map: HashMap<i64, (String, Instant)>,
+}
+
+impl BoundedAvatarFailures {
+    pub fn get(&self, user_id: &i64) -> Option<&(String, Instant)> {
+        self.map.get(user_id)
+    }
+
+    pub fn insert(&mut self, user_id: i64, value: (String, Instant)) -> Option<(String, Instant)> {
+        if !self.map.contains_key(&user_id) && self.map.len() >= FAILURE_CAPACITY {
+            let now = Instant::now();
+            self.map.retain(|_, (_, until)| *until > now);
+            if self.map.len() >= FAILURE_CAPACITY {
+                if let Some(oldest) = self
+                    .map
+                    .iter()
+                    .min_by_key(|(_, (_, until))| *until)
+                    .map(|(k, _)| *k)
+                {
+                    self.map.remove(&oldest);
+                }
+            }
+        }
+        self.map.insert(user_id, value)
+    }
+
+    pub fn remove(&mut self, user_id: &i64) -> Option<(String, Instant)> {
+        self.map.remove(user_id)
+    }
+
+    pub fn clear(&mut self) {
+        self.map.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+}
 
 pub struct Roster {
     pub channel_tab: bool,
@@ -15,10 +100,10 @@ pub struct Roster {
     pub channel_error: Option<String>,
     pub channel_pending: bool,
     pub channel_request: u64,
-    pub last_seen: HashMap<i64, i64>,
+    pub last_seen: BoundedLastSeen,
     pub scroll: ScrollHandle,
     pub avatars: HashMap<(i64, String), (Arc<RenderImage>, Instant)>,
-    pub failures: HashMap<i64, (String, Instant)>,
+    pub failures: BoundedAvatarFailures,
     pub loading: HashMap<i64, Task<()>>,
 }
 
@@ -30,10 +115,10 @@ impl Default for Roster {
             channel_error: None,
             channel_pending: false,
             channel_request: 0,
-            last_seen: HashMap::new(),
+            last_seen: BoundedLastSeen::default(),
             scroll: ScrollHandle::new(),
             avatars: HashMap::new(),
-            failures: HashMap::new(),
+            failures: BoundedAvatarFailures::default(),
             loading: HashMap::new(),
         }
     }
@@ -258,5 +343,36 @@ mod tests {
         let rows = channel_roster(&sorted, &ids);
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[2].username, "Участник 9");
+    }
+
+    #[test]
+    fn last_seen_and_failures_stay_bounded() {
+        let mut roster = Roster::default();
+        for id in 1..=(LAST_SEEN_CAPACITY as i64 + 10) {
+            let seen = roster.last_seen.entry(id).or_default();
+            *seen = id * 10;
+        }
+        assert_eq!(roster.last_seen.len(), LAST_SEEN_CAPACITY);
+        assert_eq!(roster.last_seen.get(&1), None);
+        assert_eq!(
+            roster.last_seen.get(&(LAST_SEEN_CAPACITY as i64 + 10)),
+            Some(&((LAST_SEEN_CAPACITY as i64 + 10) * 10))
+        );
+
+        let now = Instant::now();
+        for id in 1..=(FAILURE_CAPACITY as i64 + 10) {
+            roster.failures.insert(
+                id,
+                (
+                    format!("v{id}"),
+                    now + Duration::from_secs(if id <= 5 { 0 } else { 30 }),
+                ),
+            );
+        }
+        assert!(roster.failures.len() <= FAILURE_CAPACITY);
+        assert!(roster
+            .failures
+            .get(&(FAILURE_CAPACITY as i64 + 10))
+            .is_some());
     }
 }

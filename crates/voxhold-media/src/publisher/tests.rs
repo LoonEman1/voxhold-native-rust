@@ -253,6 +253,37 @@ fn live_needs_both_the_connection_and_a_sent_frame() {
 }
 
 #[test]
+fn an_audio_notice_is_visible_and_never_fails_the_live_attempt() {
+    let now = Instant::now();
+    let mut publisher = publisher();
+    publishing(&mut publisher, now);
+    publisher.on_engine(
+        EngineEvent::State(crate::publisher::Connection::Connected),
+        now,
+    );
+    publisher.on_engine(
+        EngineEvent::State(crate::publisher::Connection::FirstFrame),
+        now,
+    );
+    assert_eq!(publisher.phase(), Phase::Live);
+
+    let notice =
+        "Новые источники звука не подтверждены; уже подтверждённые приложения продолжают звучать.";
+    let outcomes = publisher.on_engine(EngineEvent::AudioNotice(notice.into()), now);
+    assert_eq!(
+        publisher.phase(),
+        Phase::Live,
+        "a local notice is not terminal"
+    );
+    assert!(publisher.sharing().error.is_none());
+    assert_eq!(publisher.sharing().status, notice);
+    assert!(matches!(
+        outcomes.as_slice(),
+        [Outcome::State(Sharing { live: true, .. })]
+    ));
+}
+
+#[test]
 fn a_viewer_is_left_before_the_capture_starts() {
     let now = Instant::now();
     let mut publisher = publisher();

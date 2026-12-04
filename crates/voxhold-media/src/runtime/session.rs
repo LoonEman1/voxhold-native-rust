@@ -149,9 +149,7 @@ async fn run_session(
                             _ => break,
                         }
                     }
-                    live.stream = None;
-                    live.stream_selection = None;
-                    live.clear_frame();
+                    live.close_stream();
                     return SessionEnd::Leave;
                 }
                 Pending::Stream(StreamCommand::Close { selection }) => {
@@ -161,9 +159,7 @@ async fn run_session(
                     // displaced before the worker read it.
                     let outcomes = viewer.leave_selection(selection, Instant::now());
                     if live.stream_selection == Some(selection) {
-                        live.stream = None;
-                        live.stream_selection = None;
-                        live.clear_frame();
+                        live.close_stream();
                     }
                     if let Err(end) = live.apply(outcomes, viewer).await {
                         return end;
@@ -235,6 +231,12 @@ async fn run_session(
                 }
                 Pending::StreamMute(selection, muted) => {
                     let outcomes = viewer.set_muted(selection, muted);
+                    if let Err(end) = live.apply(outcomes, viewer).await {
+                        return end;
+                    }
+                }
+                Pending::StreamAudio(selection, config) => {
+                    let outcomes = viewer.set_audio(selection, config);
                     if let Err(end) = live.apply(outcomes, viewer).await {
                         return end;
                     }
@@ -585,6 +587,9 @@ pub(super) fn run(
                     }
                     Pending::StreamMute(selection, muted) => {
                         let _ = viewer.set_muted(selection, muted);
+                    }
+                    Pending::StreamAudio(selection, config) => {
+                        let _ = viewer.set_audio(selection, config);
                     }
                     Pending::Screen(ScreenCommand::Stop) => {
                         // The user stopped the broadcast while the call is

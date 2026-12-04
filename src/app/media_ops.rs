@@ -743,6 +743,7 @@ impl Voxhold {
         Some(
             div()
                 .id("image-viewer")
+                .occlude()
                 .absolute()
                 .top_0()
                 .left_0()

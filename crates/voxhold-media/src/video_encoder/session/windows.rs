@@ -56,7 +56,7 @@ use tokio::sync::mpsc as input_queue;
 
 use super::{
     AdapterEvidence, EncodeSubmit, EncodedAccessUnit, EncoderCounters, GpuEncoder,
-    GpuEncoderFailure, Nv12Frame,
+    GpuEncoderFailure, NV12_POOL_LIMIT, Nv12Frame, Nv12Pool,
 };
 
 /// Frames waiting for the encoder. Two frames is the whole overrun a driver
@@ -87,6 +87,9 @@ struct Shared {
     stop: AtomicBool,
     failure: Mutex<Option<GpuEncoderFailure>>,
     counters: Counters,
+    /// Converted pictures owned by this session. The worker returns each one
+    /// after the Media Foundation sample has copied it.
+    pool: Nv12Pool,
 }
 
 #[derive(Default)]
@@ -111,6 +114,7 @@ impl Shared {
             stop: AtomicBool::new(false),
             failure: Mutex::new(None),
             counters,
+            pool: Nv12Pool::new(NV12_POOL_LIMIT),
         }
     }
 
@@ -225,7 +229,10 @@ impl GpuEncoder for HardwareEncoder {
     }
 
     fn submit_captured(&mut self, frame: &CapturedImage, timestamp_us: i64) -> EncodeSubmit {
-        self.submit_input(|| Nv12Frame::from_captured(frame, timestamp_us))
+        // The pool is consulted only after `try_reserve` succeeded, so a full
+        // queue still drops without touching a buffer.
+        let pool = &self.shared.pool;
+        self.submit_input(|| Nv12Frame::from_captured_pooled(frame, timestamp_us, pool))
     }
 
     fn next_packet(&mut self) -> Option<EncodedAccessUnit> {
@@ -440,13 +447,14 @@ fn worker(
                     return;
                 }
             };
+            let mut consumed = false;
             match unsafe { transform.ProcessInput(input_stream, &sample, 0) } {
                 Ok(()) => {
-                    pending.pop_front();
                     last_timestamp = timestamp;
                     shared.counters.submitted.fetch_add(1, Ordering::Relaxed);
                     kicked = true;
                     worked = true;
+                    consumed = true;
                 }
                 Err(error) if error.code() == MF_E_NOTACCEPTING => {}
                 Err(error) => {
@@ -454,6 +462,11 @@ fn worker(
                     unsafe { stop_stream(&transform) };
                     return;
                 }
+            }
+            if consumed && let Some(frame) = pending.pop_front() {
+                // `ProcessInput` copied the picture into the MFT sample; only
+                // now may the session reuse the buffer.
+                shared.pool.release(frame.width, frame.height, frame.data);
             }
         }
         if kicked {
@@ -839,31 +852,46 @@ unsafe fn stop_stream(transform: &IMFTransform) {
 
 #[cfg(test)]
 mod input_queue_tests {
+    use std::cell::Cell;
+
     use super::*;
 
     #[test]
     fn a_full_or_closed_queue_drops_before_converting_capture() {
         let (sender, mut receiver) = input_queue::channel(1);
         let dropped = AtomicU64::new(0);
+        let conversions = Cell::new(0);
         assert_eq!(
-            reserve_input(&sender, &dropped, || Nv12Frame {
-                width: 2,
-                height: 2,
-                data: vec![0; 6],
-                timestamp_us: 1,
+            reserve_input(&sender, &dropped, || {
+                conversions.set(conversions.get() + 1);
+                Nv12Frame {
+                    width: 2,
+                    height: 2,
+                    data: vec![0; 6],
+                    timestamp_us: 1,
+                }
             }),
             EncodeSubmit::Queued
         );
         assert_eq!(
-            reserve_input(&sender, &dropped, || panic!("no queue space")),
+            reserve_input(&sender, &dropped, || {
+                conversions.set(conversions.get() + 1);
+                panic!("a full queue must not convert")
+            }),
             EncodeSubmit::Dropped
         );
+        // The rejected frame never touched the NV12 pool or the converter.
+        assert_eq!(conversions.get(), 1);
         assert_eq!(dropped.load(Ordering::Relaxed), 1);
         assert_eq!(receiver.try_recv().unwrap().timestamp_us, 1);
         drop(receiver);
         assert_eq!(
-            reserve_input(&sender, &dropped, || panic!("encoder is gone")),
+            reserve_input(&sender, &dropped, || {
+                conversions.set(conversions.get() + 1);
+                panic!("a closed encoder must not convert")
+            }),
             EncodeSubmit::Closed
         );
+        assert_eq!(conversions.get(), 1);
     }
 }

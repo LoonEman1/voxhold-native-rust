@@ -601,3 +601,18 @@ fn a_decode_without_a_request_is_not_lost_for_the_next_take_frame() {
     assert_eq!((frame.width, frame.height), (160, 90));
     assert_eq!(frame.bgra.len(), 160 * 90 * 4);
 }
+
+#[test]
+fn close_player_synchronously_revokes_audio_before_worker_release() {
+    let (viewer, mut commands, _events, _video) = StreamViewer::detached_for_tests();
+    let mut stream = Some(viewer);
+    let mut selection = Some(7);
+    let frame = Mutex::new(None);
+    close_player(&mut stream, &mut selection, &frame);
+    assert!(stream.is_none());
+    assert!(selection.is_none());
+    assert!(matches!(
+        commands.try_recv(),
+        Ok(crate::Command::ViewAudio { muted: true })
+    ));
+}

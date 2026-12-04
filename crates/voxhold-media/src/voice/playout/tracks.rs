@@ -25,6 +25,8 @@ struct Attachment {
     /// that a task follows a replacement instead of a stale mixer.
     #[cfg_attr(not(test), allow(dead_code))]
     mixer: u64,
+    epoch: u64,
+    epochs: EpochTable,
 }
 
 /// Receivers announced by `on_track`, keyed by track id.
@@ -130,25 +132,33 @@ impl TrackSet {
             return;
         }
         self.known.insert(id.clone(), track.clone());
-        let task = playout.clip().attach(id.clone(), track, runtime.clone());
+        let epochs = playout.epochs().clone();
+        let epoch = epochs.activate(&id);
+        let task = playout
+            .clip()
+            .attach_with_epoch(id.clone(), epoch, track, runtime.clone());
         self.tasks.insert(
             id,
             Attachment {
                 task,
                 mixer: playout.serial(),
+                epoch,
+                epochs,
             },
         );
     }
 
     fn close(&mut self, track_id: &str) {
         if let Some(attachment) = self.tasks.remove(track_id) {
+            attachment.epochs.revoke(track_id, attachment.epoch);
             attachment.task.abort();
             #[cfg(test)]
             self.retired.push(attachment.task);
         }
     }
 
-    #[cfg(test)]
+    /// Live attachment tasks. This is read by the diagnostics report, so it is
+    /// not test-only: one receiver must own at most one entry.
     pub(crate) fn len(&self) -> usize {
         self.tasks.len()
     }
@@ -186,9 +196,15 @@ mod tests {
         assert!(task.is_finished(), "the task must end before pruning");
 
         let mut tracks = TrackSet::default();
-        tracks
-            .tasks
-            .insert("done".into(), Attachment { task, mixer: 1 });
+        tracks.tasks.insert(
+            "done".into(),
+            Attachment {
+                task,
+                mixer: 1,
+                epoch: 1,
+                epochs: EpochTable::default(),
+            },
+        );
         tracks.prune();
         assert!(
             tracks.tasks.is_empty(),

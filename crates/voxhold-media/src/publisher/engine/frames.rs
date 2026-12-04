@@ -162,6 +162,13 @@ pub(super) async fn gpu_frame_loop<S>(
     let mut delivered = 0_u64;
     loop {
         tick.tick().await;
+        if let Some(failure) = encoder.failure() {
+            events.push(EngineEvent::EncoderFailed {
+                message: failure.message,
+                cpu_available,
+            });
+            return;
+        }
         let mut failed = producer.failure();
         if let Some(image) = producer.next_frame() {
             last_capture = Instant::now();
@@ -186,7 +193,7 @@ pub(super) async fn gpu_frame_loop<S>(
             let target = u32::try_from(control.target_bitrate_bps).unwrap_or(u32::MAX);
             encoder.set_bitrate(target);
         }
-        for _ in 0..4 {
+        for _ in 0..8 {
             let Some(packet) = encoder.next_packet() else {
                 break;
             };

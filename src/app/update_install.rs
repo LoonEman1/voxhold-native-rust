@@ -16,10 +16,18 @@ impl Voxhold {
     /// Both stop working when this process exits, so the manual path asks for
     /// a second click in either case.
     fn transmission_active_for_install(&self, cx: &Context<Self>) -> bool {
-        self.voice.as_ref().is_some_and(|panel| {
-            let panel = panel.read(cx);
-            panel.call_active() || panel.share_active()
-        })
+        #[cfg(feature = "voxhold-media")]
+        {
+            return self.voice.as_ref().is_some_and(|panel| {
+                let panel = panel.read(cx);
+                panel.call_active() || panel.share_active()
+            });
+        }
+        #[cfg(not(feature = "voxhold-media"))]
+        {
+            let _ = cx;
+            false
+        }
     }
 
     /// Stop voice, media and preview work and persist the current settings.

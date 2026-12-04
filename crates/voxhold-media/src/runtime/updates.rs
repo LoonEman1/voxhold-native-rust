@@ -16,6 +16,7 @@ use crate::{
     mixer::PlayoutStats,
     publisher::Sharing,
     screen_capture::{ScreenSource, SourceKind},
+    viewer_audio::ViewerAudioMode,
 };
 
 pub(super) const UPDATE_CAPACITY: usize = 64;
@@ -50,12 +51,28 @@ pub enum VoiceUpdate {
         selection: u64,
         error: Option<String>,
     },
+    /// Active viewer audio output path reported by the stream viewer engine.
+    StreamAudioMode {
+        selection: u64,
+        attempt: u64,
+        revision: u64,
+        mode: ViewerAudioMode,
+    },
     DeviceError(String),
     /// Applied input device for an explicit selection or an engine fallback.
     /// `generation` is zero for engine-initiated changes.
     InputApplied {
         generation: u64,
         input: Option<String>,
+        error: Option<String>,
+    },
+    /// The room output device actually applied after a switch, migration or
+    /// fallback. `applied` is `None` for the Windows default. The settings row
+    /// follows this value instead of the legacy saved string.
+    Output {
+        applied: Option<String>,
+        audible: bool,
+        working: bool,
         error: Option<String>,
     },
     /// The connection id this client was given on join. The roster can contain
@@ -89,6 +106,10 @@ impl VoiceUpdate {
             | (Self::StreamError { selection: a, .. }, Self::StreamError { selection: b, .. })
             | (Self::StreamAudio { selection: a, .. }, Self::StreamAudio { selection: b, .. })
             | (
+                Self::StreamAudioMode { selection: a, .. },
+                Self::StreamAudioMode { selection: b, .. },
+            )
+            | (
                 Self::StreamConnected { selection: a, .. },
                 Self::StreamConnected { selection: b, .. },
             ) => a == b,
@@ -104,6 +125,7 @@ impl VoiceUpdate {
                     | (Self::Tracks(_), Self::Tracks(_))
                     | (Self::Streams(_), Self::Streams(_))
                     | (Self::InputApplied { .. }, Self::InputApplied { .. })
+                    | (Self::Output { .. }, Self::Output { .. })
                     | (Self::SelfConnection(_), Self::SelfConnection(_))
                     | (Self::AudioMode(_), Self::AudioMode(_))
                     | (Self::Playout(_), Self::Playout(_))

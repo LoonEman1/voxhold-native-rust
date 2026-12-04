@@ -522,22 +522,7 @@ impl Voxhold {
                     if s.active_settings == Some(SettingsKind::Personal)
                         && s.personal.as_ref().map(|panel| panel.dialog.generation) == generation
                     {
-                        let migrated = crate::voice_settings::migrate_saved_input(
-                            &s.voice_settings.prefs.input,
-                            &devices,
-                        );
-                        s.voice_settings.devices = devices;
-                        if let Some(id) = migrated {
-                            s.voice_settings.prefs.input = id.clone();
-                            s.persist_voice(cx);
-                            // The live panel and the tab preview must follow
-                            // the canonical endpoint id immediately.
-                            #[cfg(feature = "voxhold-media")]
-                            if let Some(voice) = &s.voice {
-                                voice.update(cx, |panel, _| panel.select_input(Some(id)));
-                            }
-                            s.start_voice_preview(cx);
-                        }
+                        s.apply_voice_devices(devices, cx);
                     }
                     cx.notify();
                 })
@@ -546,6 +531,46 @@ impl Voxhold {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Apply a freshly enumerated device list and migrate the saved legacy
+    /// ids. Extracted from the background task so tests drive the exact write
+    /// and `select_output` path instead of only the pure helpers.
+    pub(super) fn apply_voice_devices(
+        &mut self,
+        devices: Vec<crate::voice_settings::Device>,
+        cx: &mut Context<Self>,
+    ) {
+        let migrated_input =
+            crate::voice_settings::migrate_saved_input(&self.voice_settings.prefs.input, &devices);
+        let migrated_output = crate::voice_settings::migrate_saved_output(
+            &self.voice_settings.prefs.output,
+            &devices,
+        );
+        self.voice_settings.devices = devices;
+        let mut changed = false;
+        if let Some(id) = migrated_input {
+            self.voice_settings.prefs.input = id.clone();
+            changed = true;
+            // The live panel and the tab preview must follow the canonical
+            // endpoint id immediately.
+            #[cfg(feature = "voxhold-media")]
+            if let Some(voice) = &self.voice {
+                voice.update(cx, |panel, _| panel.select_input(Some(id)));
+            }
+            self.start_voice_preview(cx);
+        }
+        if let Some(id) = migrated_output {
+            self.voice_settings.prefs.output = id.clone();
+            changed = true;
+            #[cfg(feature = "voxhold-media")]
+            if let Some(voice) = &self.voice {
+                voice.update(cx, |panel, _| panel.select_output(Some(id)));
+            }
+        }
+        if changed {
+            self.persist_voice(cx);
+        }
     }
 
     fn personal_action(
@@ -1068,7 +1093,7 @@ impl Voxhold {
         let task = cx.background_spawn(async move {
             runtime
                 .block_on(client.delete_account(&password))
-                .map_err(|error| error.to_string())
+                .map_err(|error| format_delete_account_error(&error, client.take_retry_after()))
         });
         cx.spawn_in(window, async move |this, window| {
             let result = task.await;
@@ -1095,5 +1120,19 @@ impl Voxhold {
         })
         .detach();
         cx.notify();
+    }
+}
+
+fn format_delete_account_error(error: &voxhold_api::Error, retry_after: Option<u64>) -> String {
+    match error.status() {
+        Some(429) => match retry_after.filter(|&secs| secs > 0) {
+            Some(secs) => {
+                format!("Слишком много попыток удаления аккаунта. Повторите через {secs} с.")
+            }
+            None => "Слишком много попыток удаления аккаунта. Попробуйте позже.".into(),
+        },
+        Some(403) => "Неверный пароль.".into(),
+        Some(404) => "Аккаунт не найден или уже удалён.".into(),
+        _ => error.to_string(),
     }
 }

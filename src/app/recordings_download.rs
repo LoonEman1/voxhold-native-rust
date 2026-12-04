@@ -38,7 +38,6 @@ impl Voxhold {
             dialog.busy_attempt = op.attempt;
             dialog.error.clear();
         }
-        let id = record.id.clone();
         let filename = record.filename();
         let directory = std::env::var_os("USERPROFILE")
             .map(PathBuf::from)
@@ -76,23 +75,25 @@ impl Voxhold {
             return;
         };
         let now = now_secs();
-        let record = self
-            .recordings
-            .records
-            .iter()
-            .find(|record| {
-                record.id == op.id
-                    && record.server_id == op.server
-                    && recordings::ready(record, now)
+        let record = (self.recordings.confirmed_epoch == Some(op.epoch))
+            .then(|| {
+                self.recordings
+                    .records
+                    .iter()
+                    .find(|record| {
+                        record.id == op.id
+                            && record.server_id == op.server
+                            && recordings::ready(record, now)
+                    })
+                    .cloned()
             })
-            .cloned();
-        if self.recordings.confirmed_epoch != Some(op.epoch) || record.is_none() {
+            .flatten();
+        let Some(record) = record else {
             if self.finish_recording_op(&op) {
                 cx.notify();
             }
             return;
-        }
-        let record = record.unwrap();
+        };
         self.begin_recording_download(op, record, path, cx);
     }
 

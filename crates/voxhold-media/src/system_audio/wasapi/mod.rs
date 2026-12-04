@@ -99,12 +99,12 @@ enum Failure {
     Fatal(String),
 }
 
-struct Com {
+pub(super) struct Com {
     uninitialize: bool,
 }
 
 impl Com {
-    fn init() -> Result<Self, String> {
+    pub(super) fn init() -> Result<Self, String> {
         let result = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         if result.is_ok() {
             Ok(Self { uninitialize: true })

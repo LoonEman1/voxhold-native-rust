@@ -1,5 +1,6 @@
 use super::*;
 use crate::history::{apply_reactions, merge_revision};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// What a realtime event asks the controller to do next.
 #[derive(Default)]
@@ -7,26 +8,15 @@ pub(super) struct RealtimeEffect {
     pub(super) resync: bool,
     pub(super) access: bool,
     pub(super) server_removed: bool,
-    /// Attachment ids removed by the server; their thumbnails and viewer are
-    /// released by the event pump where a `Window` is available.
+    /// Removed attachment ids whose thumbnails/viewer are released on UI.
     pub(super) attachments: Vec<String>,
-    /// A bounded attachment tombstone rolled over and cancelled the initial
-    /// history refresh; the pump restarts one fresh refresh after the batch.
+    /// Bounded tombstone rollover restarts one history refresh after batch.
     pub(super) restart_history: bool,
-    /// Personal conversation list or an open direct history changed.
     pub(super) recents: bool,
-    /// The pin set of the active channel changed; one list refresh after the
-    /// whole batch reconciles both the popup and `pinned_ids`.
     pub(super) pins: bool,
-    /// Personal messages whose reactions must be fetched without replacing
-    /// the loaded history window.
     pub(super) conversation_reactions: Vec<(i64, i64)>,
-    /// A reconnect, channel or member change unconfirms the recordings
-    /// snapshot and any private preview.
     pub(super) recording_access: bool,
-    /// One `recording.updated` was merged into the server snapshot.
     pub(super) recording_event: bool,
-    /// A `voice.*` event changed the remote rosters of visible rooms.
     pub(super) voice_rooms: bool,
 }
 
@@ -60,41 +50,80 @@ impl Voxhold {
         let (subscription, desired) = tokio::sync::watch::channel(None);
         self.event_subscription = Some(subscription);
         let (tx, rx) = std::sync::mpsc::sync_channel(128);
-        let overflow = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let overflow = std::sync::Arc::new(AtomicBool::new(false));
         self.events_overflow = overflow.clone();
         self.events = Some(std::sync::Arc::new(std::sync::Mutex::new(rx)));
-        let link = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let link = std::sync::Arc::new(AtomicBool::new(false));
         self.realtime_link = Some(link.clone());
         self.realtime_reconnecting = false;
+        let generation = self.realtime_generation;
         self.event_task = Some(self.runtime.spawn(async move {
-            let mut connected = false;
+            let (mut connected, mut attempt) = (false, 0u32);
+            let mut token_rx = client.subscribe_token_updates();
+            let ready_reset = std::sync::Arc::new(AtomicBool::new(false));
             loop {
-                let sender = tx.clone();
-                let overflow = overflow.clone();
+                let (sender, overflow, ready_flag) =
+                    (tx.clone(), overflow.clone(), ready_reset.clone());
                 let result = client
                     .subscribe_channels(desired.clone(), |mut event| {
                         if event.kind == "ready" {
-                            // The connection is confirmed. This runs before the
-                            // event is queued, so a full queue cannot leave the
-                            // status stuck on the retry line.
-                            link.store(false, std::sync::atomic::Ordering::Relaxed);
+                            link.store(false, Ordering::Relaxed);
+                            ready_flag.store(true, Ordering::Relaxed);
                             if std::mem::replace(&mut connected, true) {
                                 event.kind = "native.reconnected".into();
                             }
                         }
                         if sender.try_send(event).is_err() {
-                            overflow.store(true, std::sync::atomic::Ordering::Relaxed);
+                            overflow.store(true, Ordering::Relaxed);
                         }
                     })
                     .await;
-                if result.is_err() {
-                    // The socket ended (a failed handshake, a closed connection
-                    // or the missed heartbeat). The status is not an event:
-                    // the UI reads this shared flag on its next tick, so
-                    // dropping a queued `ready` cannot lose the transition.
-                    link.store(true, std::sync::atomic::Ordering::Relaxed);
+                if ready_reset.swap(false, Ordering::Relaxed) {
+                    attempt = 0;
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                match result {
+                    Ok(()) => break,
+                    Err(voxhold_api::Error::WebSocketTerminal {
+                        reason,
+                        user_message,
+                    }) => {
+                        if client
+                            .wait_for_rotation_if_in_flight(&mut token_rx, &reason)
+                            .await
+                        {
+                            attempt = 0;
+                            continue;
+                        }
+                        let terminal = voxhold_api::RealtimeEvent {
+                            kind: "native.ws_terminal".into(),
+                            data: serde_json::json!({
+                                "reason": reason, "user_message": user_message,
+                                "token_version": client.token_version(),
+                            }),
+                            request_id: String::new(),
+                        };
+                        for _ in 0..50 {
+                            match tx.try_send(terminal.clone()) {
+                                Ok(()) | Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
+                                    break
+                                }
+                                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    Err(_) => {
+                        link.store(true, Ordering::Relaxed);
+                        let delay = voxhold_api::ws_reconnect_delay(attempt, generation);
+                        attempt = attempt.saturating_add(1);
+                        tokio::select! {
+                            _ = tokio::time::sleep(delay) => {}
+                            changed = token_rx.changed() => if changed.is_ok() { attempt = 0; },
+                        }
+                    }
+                }
             }
         }));
         self.schedule_events(self.realtime_generation, window, cx);
@@ -138,8 +167,27 @@ impl Voxhold {
         let events: Vec<_> = self
             .events
             .as_ref()
-            .map(|events| events.lock().unwrap().try_iter().collect())
+            .map(|ev| {
+                ev.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .try_iter()
+                    .collect()
+            })
             .unwrap_or_default();
+        if let Some(term) = events.iter().find(|e| e.kind == "native.ws_terminal") {
+            let stale = self.client.as_ref().is_some_and(|c| {
+                term.data["token_version"]
+                    .as_u64()
+                    .is_some_and(|v| c.token_version() != v)
+            });
+            if !stale {
+                let msg = term.data["user_message"]
+                    .as_str()
+                    .unwrap_or("Сессия истекла. Войдите снова.");
+                self.expire_session_with_reason(msg.to_owned(), window, cx);
+                return;
+            }
+        }
         let changed = !events.is_empty();
         // A full queue may have dropped `channels.changed` or a credential
         // revocation, so the overflow itself must unconfirm the recordings
@@ -161,6 +209,7 @@ impl Voxhold {
         let mut conversation_reactions = Vec::new();
         let mut recording_access = overflow;
         let mut recording_event = false;
+        #[cfg(feature = "voxhold-media")]
         let mut voice_rooms = false;
         for event in &events {
             self.forward_thread_event(event, window, cx);
@@ -177,7 +226,10 @@ impl Voxhold {
             pins |= effect.pins;
             recording_access |= effect.recording_access;
             recording_event |= effect.recording_event;
-            voice_rooms |= effect.voice_rooms;
+            #[cfg(feature = "voxhold-media")]
+            {
+                voice_rooms |= effect.voice_rooms;
+            }
             conversation_reactions.extend(effect.conversation_reactions);
             removed_attachments.extend(effect.attachments);
         }

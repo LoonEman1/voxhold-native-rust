@@ -91,18 +91,18 @@ fn the_mixer_line_disappears_when_the_software_mixer_stops() {
         level: 0.4,
         running: true,
         phase: PlayoutPhase::Stable,
+        blocks_written: 37,
+        receivers: 2,
+        attachments: 2,
         ..PlayoutStats::default()
     };
+    let line = super::settings_voice_view::mixer_status_line(Some(live), true)
+        .expect("a live mixer shows its measured line");
     assert!(
-        super::settings_voice_view::mixer_status_line(Some(live), true).is_some(),
-        "a live mixer shows its measured line"
+        line.contains("записано 37") && line.contains("receiver 2") && line.contains("вложений 2"),
+        "the diagnostic line names the sink proof and the live attachment count: {line}"
     );
-    // After the death/ADM fallback the panel's `software_mixer()` is false;
-    // the stale running snapshot must not keep the line alive.
-    assert!(
-        super::settings_voice_view::mixer_status_line(Some(live), false).is_none(),
-        "the line is hidden once the applied path is no longer software"
-    );
+    assert!(super::settings_voice_view::mixer_status_line(Some(live), false).is_none());
     let dead = PlayoutStats {
         running: false,
         ..live

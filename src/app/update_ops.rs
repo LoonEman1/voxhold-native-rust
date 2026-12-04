@@ -649,6 +649,7 @@ impl Voxhold {
 
         let runtime = self.runtime.clone();
         let phase_progress = progress.clone();
+        let poll_progress = progress.clone();
         self.update.work_task = Some(cx.spawn(async move |this, cx| {
             let outcome = runtime
                 .spawn(async move {
@@ -678,12 +679,13 @@ impl Voxhold {
             });
         }));
 
-        let progress = self.update.progress.clone().expect("progress");
         let executor = cx.background_executor().clone();
         self.update.progress_task = Some(cx.spawn(async move |this, cx| loop {
             executor.timer(PROGRESS_TICK).await;
             let keep = this
-                .update(cx, |view, cx| view.poll_progress(generation, &progress, cx))
+                .update(cx, |view, cx| {
+                    view.poll_progress(generation, &poll_progress, cx)
+                })
                 .unwrap_or(false);
             if !keep {
                 break;

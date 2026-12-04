@@ -11,7 +11,10 @@ pub mod system_audio;
 mod video;
 pub mod video_encoder;
 pub mod viewer;
+pub mod viewer_audio;
 mod voice;
+
+pub use viewer_audio::{StreamAudioConfig, ViewerAudioMode};
 
 use std::{
     collections::VecDeque,
@@ -247,6 +250,11 @@ pub enum Event {
         working: bool,
         error: Option<&'static str>,
     },
+    /// Active audio mode reported by the stream viewer playout path.
+    ViewerAudioMode {
+        revision: u64,
+        mode: ViewerAudioMode,
+    },
 }
 
 #[derive(Default)]
@@ -311,6 +319,7 @@ pub struct Media {
     events: Arc<Events>,
     capture: Arc<CaptureGate>,
     video: Arc<VideoStore>,
+    viewer_audio: viewer_audio::ViewerAudioSlot,
     /// Separate from the command queue: closing the player must not wait behind
     /// offers or ICE candidates that were already accepted.
     stop: Arc<tokio::sync::Notify>,
@@ -333,6 +342,20 @@ impl Media {
     /// The voice session shares its capture gate with `VoiceHandle`, so leave
     /// and push-to-talk release can silence the track without the worker.
     pub fn new_with_capture(capture: Arc<CaptureGate>) -> Result<Self, MediaError> {
+        Self::new_with_capture_and_audio(capture, viewer_audio::ViewerAudioSlot::default())
+    }
+
+    /// Create a media worker sharing a coalesced viewer audio slot.
+    pub fn new_with_viewer_audio(
+        viewer_audio: viewer_audio::ViewerAudioSlot,
+    ) -> Result<Self, MediaError> {
+        Self::new_with_capture_and_audio(Arc::new(CaptureGate::default()), viewer_audio)
+    }
+
+    fn new_with_capture_and_audio(
+        capture: Arc<CaptureGate>,
+        viewer_audio: viewer_audio::ViewerAudioSlot,
+    ) -> Result<Self, MediaError> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
@@ -343,6 +366,7 @@ impl Media {
         let stop = Arc::new(tokio::sync::Notify::new());
         let (worker_events, worker_capture, worker_video) =
             (events.clone(), capture.clone(), video.clone());
+        let worker_audio = viewer_audio.clone();
         let worker_stop = stop.clone();
         let worker = thread::Builder::new()
             .name("voxhold-media".into())
@@ -352,6 +376,7 @@ impl Media {
                     worker_events,
                     worker_capture,
                     worker_video,
+                    worker_audio,
                     worker_stop,
                 ))
             })
@@ -361,9 +386,15 @@ impl Media {
             events,
             capture,
             video,
+            viewer_audio,
             stop,
             worker: Some(worker),
         })
+    }
+
+    /// Shared coalesced viewer audio configuration slot.
+    pub fn viewer_audio(&self) -> &viewer_audio::ViewerAudioSlot {
+        &self.viewer_audio
     }
     pub fn command(&self, command: Command) -> Result<(), MediaError> {
         // The microphone starts closed and only a confirmed media state opens
@@ -481,6 +512,7 @@ mod tests {
                 events: Arc::new(Events::default()),
                 capture: capture.clone(),
                 video: Arc::new(VideoStore::default()),
+                viewer_audio: viewer_audio::ViewerAudioSlot::default(),
                 stop: Arc::new(tokio::sync::Notify::new()),
                 worker: None,
             },

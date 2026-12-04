@@ -24,6 +24,7 @@ use std::{
 };
 
 use libwebrtc::{
+    audio_frame::AudioFrame,
     audio_stream::native::{NativeAudioStream, NativeAudioStreamOptions},
     audio_track::RtcAudioTrack,
     media_stream_track::RtcTrackState,
@@ -32,7 +33,10 @@ use tokio_stream::StreamExt;
 
 use super::*;
 use crate::mixer::{BLOCK_SAMPLES, Bus, Mixer, PlayoutPhase, PlayoutStats, Source, SourcePool};
-use winmm_out::{OpenSink, Sink, WAVE_MAPPER, resolve_output};
+use winmm_out::{
+    ChosenOutput, OpenSink, OutputDevice, Sink, SwitchFailure, WAVE_MAPPER, WakeSignal,
+    choose_output, output_devices,
+};
 
 /// 48 kHz mono, the same rate as the software capture and the tone.
 pub(crate) const PLAYOUT_RATE: u32 = 48_000;
@@ -40,6 +44,13 @@ pub(crate) const PLAYOUT_RATE: u32 = 48_000;
 const SOURCE_CHANNEL: usize = 8;
 /// How often the playout thread publishes its counters.
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(250);
+/// Idle silence pacing when the sink is still writable.
+const IDLE_WAIT: Duration = Duration::from_millis(10);
+/// Bounded wait when all sink buffers are in flight with the driver.
+const BLOCKED_WAIT: Duration = Duration::from_millis(50);
+/// Maximum consecutive time the driver may keep buffers in flight without
+/// completing one before the sink is declared stalled for recovery.
+const STALL_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Software-sink reopen budget. Each failed open *and* each sink that opened
 /// but died before proving stability spends one attempt; the fifth failure
 /// switches the session to the ADM fallback instead of retrying forever.
@@ -83,78 +94,21 @@ pub(crate) struct MixState {
 enum Msg {
     Remove(String, u64),
     Frame(String, u64, Vec<i16>),
-    Sink(Box<dyn Sink>),
+    Sink(u64, Box<dyn Sink>),
 }
 
-/// Current attachment generation per track id. A re-offered track gets a new
-/// generation; frames and the end marker of the older task are then dropped, so
-/// the two receivers can never overlap in the mixer even before the aborted
-/// task has stopped.
-#[derive(Default)]
-struct Epochs {
-    current: std::collections::HashMap<String, u64>,
+mod epochs;
+use epochs::apply_frame;
+#[cfg(test)]
+use epochs::{Epoch, Epochs};
+pub(crate) use epochs::{EpochTable, PlayoutOwner};
+
+/// Take the decoded PCM out of a native frame. The pinned `libwebrtc` sink
+/// stores an owned `Vec` in `Cow`, so `into_owned` moves that buffer instead of
+/// allocating and copying a second one per 10 ms block.
+fn take_frame_data(frame: AudioFrame<'_>) -> Vec<i16> {
+    frame.data.into_owned()
 }
-
-enum Epoch {
-    /// The task was replaced; its frame or end marker is stale.
-    Stale,
-    /// The current task keeps pushing.
-    Current,
-    /// A newer attachment takes the id; the old queued PCM must be discarded.
-    New,
-}
-
-impl Epochs {
-    fn frame(&mut self, id: &str, epoch: u64) -> Epoch {
-        match self.current.get(id) {
-            Some(&current) if epoch < current => Epoch::Stale,
-            Some(&current) if epoch == current => Epoch::Current,
-            _ => {
-                self.current.insert(id.to_owned(), epoch);
-                Epoch::New
-            }
-        }
-    }
-
-    /// An end marker only clears the source of the attachment that owns it.
-    fn ended(&mut self, id: &str, epoch: u64) -> bool {
-        if self.current.get(id) == Some(&epoch) {
-            self.current.remove(id);
-            true
-        } else {
-            false
-        }
-    }
-}
-
-/// Apply one decoded frame for its attachment generation. A new generation may
-/// discard the previous task's queued PCM, but never the participant's mixer
-/// source: gain and mute belong to the participant, not to the decoded stream.
-/// Returns whether the frame reached the source queue.
-fn apply_frame(
-    epochs: &mut Epochs,
-    pool: &mut SourcePool,
-    id: &str,
-    epoch: u64,
-    frame: Vec<i16>,
-) -> bool {
-    match epochs.frame(id, epoch) {
-        Epoch::Stale => false,
-        Epoch::Current => {
-            pool.push(id, frame);
-            true
-        }
-        Epoch::New => {
-            pool.remove(id);
-            pool.push(id, frame);
-            true
-        }
-    }
-}
-
-/// One attachment generation for the whole process. The mixer worker compares
-/// it per track id, so a late frame from a closed task is ignored.
-static ATTACH_SERIAL: AtomicU64 = AtomicU64::new(0);
 
 /// Bounded, coalesced state slot. A busy frame channel must never lose a gain
 /// snapshot: the newest snapshot waits here until the mixer thread takes it.
@@ -196,9 +150,14 @@ struct Metrics {
     limited_blocks: AtomicU64,
     limiter_releases: AtomicU64,
     blocks: AtomicU64,
-    /// Whole blocks the sink accepted. Stability requires real writes, not just
-    /// a successful `waveOutOpen`.
-    blocks_written: AtomicU64,
+    /// Blocks accepted by the sink that is installed *now*. The worker resets
+    /// it when a `Msg::Sink` replaces the device, so both the reported value and
+    /// the stability proof belong to that device only.
+    sink_blocks: AtomicU64,
+    /// Generation of the sink currently installed on the worker thread. Any
+    /// poll before the worker processes `Msg::Sink` sees `installed_gen !=
+    /// sink_gen` and reads `blocks_written = 0` / `stable() == false`.
+    installed_gen: AtomicU64,
     running: AtomicBool,
 }
 
@@ -235,6 +194,9 @@ impl Metrics {
             limited_blocks: self.limited_blocks.load(Ordering::Relaxed),
             limiter_releases: self.limiter_releases.load(Ordering::Relaxed),
             blocks: self.blocks.load(Ordering::Relaxed),
+            blocks_written: self.sink_blocks.load(Ordering::Relaxed),
+            receivers: 0,
+            attachments: 0,
             reconnects: 0,
             running: self.running.load(Ordering::Relaxed),
             phase: PlayoutPhase::Opening,
@@ -414,20 +376,37 @@ pub(crate) struct Playout {
     /// Generation of this mixer, used to tell a current attachment task from
     /// one bound to a replaced playout.
     serial: u64,
+    owner: PlayoutOwner,
+    epochs: EpochTable,
     /// Non-blocking shutdown signal; `Drop` sets it instead of sending on a
     /// possibly full channel.
     stop: Arc<AtomicBool>,
+    wake: Arc<WakeSignal>,
     thread: Option<std::thread::JoinHandle<()>>,
-    /// Proof window of the current sink: `since` and the cumulative written
-    /// counter at that moment. Replacing the sink restarts the window, so a
-    /// new (possibly dead) device cannot inherit the old proof.
+    /// Proof window of the current sink. The worker resets the per-sink block
+    /// counter and installs the generation when it replaces the device, so
+    /// replacing the sink restarts the window and a queued/stalled swap cannot
+    /// inherit the old proof.
     stability: Arc<Mutex<Stability>>,
+    sink_gen: u64,
+    /// Stable id of the device that was actually opened; `None` is the Windows
+    /// default. This differs from the request when a legacy id was migrated or
+    /// a removed selection fell back to the default.
+    applied: Option<String>,
+    /// Why a saved non-empty id was replaced by the default, if it was.
+    selection_error: Option<&'static str>,
+    /// Enumerates output devices. Injectable so switching and resolution can
+    /// be driven with fake hardware in tests.
+    devices: Arc<DeviceList>,
 }
+
+/// Render-device enumeration seam shared by the initial open and later switches.
+pub(super) type DeviceList = dyn Fn() -> Vec<OutputDevice> + Send + Sync;
 
 #[derive(Clone, Copy, Debug)]
 struct Stability {
     since: Instant,
-    blocks: u64,
+    generation: u64,
 }
 
 /// A cheap handle a source task uses to push decoded frames.
@@ -435,14 +414,21 @@ struct Stability {
 pub(crate) struct PlayoutClip {
     sender: SyncSender<Msg>,
     metrics: Arc<Metrics>,
+    epochs: EpochTable,
+    owner: Option<PlayoutOwner>,
+    wake: Arc<WakeSignal>,
 }
 
 impl PlayoutClip {
     fn send(&self, message: Msg) -> bool {
         match self.sender.try_send(message) {
-            Ok(()) => true,
+            Ok(()) => {
+                self.wake.signal();
+                true
+            }
             Err(TrySendError::Full(_)) => {
                 self.metrics.queue_dropped.fetch_add(1, Ordering::Relaxed);
+                self.wake.signal();
                 true
             }
             Err(TrySendError::Disconnected(_)) => false,
@@ -450,8 +436,14 @@ impl PlayoutClip {
     }
 
     /// Queue one decoded 10 ms frame. A full channel drops this frame and keeps
-    /// the source alive; only a closed playout ends the task.
+    /// the source alive; only a closed, stale, or revoked playout ends the task.
     pub(crate) fn push_frame(&self, track_id: &str, epoch: u64, block: Vec<i16>) -> bool {
+        if self.owner.as_ref().is_some_and(|owner| !owner.is_active()) {
+            return false;
+        }
+        if !self.epochs.is_active(track_id, epoch) {
+            return false;
+        }
         self.send(Msg::Frame(track_id.to_owned(), epoch, block))
     }
 
@@ -460,19 +452,24 @@ impl PlayoutClip {
         // dropped frame: a full channel would otherwise keep the mixer source
         // (and the finished attachment) forever. A closed playout has nothing
         // to remove.
-        let _ = self.sender.send(Msg::Remove(track_id.to_owned(), epoch));
+        if self
+            .sender
+            .send(Msg::Remove(track_id.to_owned(), epoch))
+            .is_ok()
+        {
+            self.wake.signal();
+        }
     }
 
-    /// Attach a decoded remote track. The task drains the engine sink into the
-    /// mixer until the track ends or the media session drops the handle.
-    pub(crate) fn attach(
+    /// Attach a decoded remote track using a pre-activated generation.
+    pub(crate) fn attach_with_epoch(
         &self,
         track_id: String,
+        epoch: u64,
         track: RtcAudioTrack,
         runtime: tokio::runtime::Handle,
     ) -> tokio::task::JoinHandle<()> {
         let clip = self.clone();
-        let epoch = ATTACH_SERIAL.fetch_add(1, Ordering::Relaxed) + 1;
         runtime.spawn(async move {
             // The sink produces no end callback; a clone of the track lets the
             // task notice `Ended` instead of waiting for a closed queue forever.
@@ -493,7 +490,7 @@ impl PlayoutClip {
                     // on the state tick loses no frame.
                     frame = stream.next() => match frame {
                         Some(frame) => {
-                            if !clip.push_frame(&track_id, epoch, frame.data.to_vec()) {
+                            if !clip.push_frame(&track_id, epoch, take_frame_data(frame)) {
                                 break;
                             }
                         }
@@ -517,16 +514,45 @@ impl Playout {
     /// endpoint falls back to the Windows default so the room stays audible;
     /// the caller reports the applied choice through its normal output event.
     pub(crate) fn start_with(device: Option<&str>, open: Arc<OpenSink>) -> Result<Self, String> {
-        let index = device
-            .filter(|id| !id.is_empty())
-            .and_then(resolve_output)
-            .unwrap_or(WAVE_MAPPER);
-        let sink = open(index, PLAYOUT_RATE)?;
+        Self::start_with_list(device, Arc::new(output_devices), open)
+    }
+
+    /// Test-only constructor with a fake device list, so a removed selection or
+    /// a duplicate name is exercised without real hardware.
+    #[cfg(test)]
+    pub(crate) fn start_with_devices(
+        device: Option<&str>,
+        devices: Arc<DeviceList>,
+        open: Arc<OpenSink>,
+    ) -> Result<Self, String> {
+        Self::start_with_list(device, devices, open)
+    }
+
+    fn start_with_list(
+        device: Option<&str>,
+        devices: Arc<DeviceList>,
+        open: Arc<OpenSink>,
+    ) -> Result<Self, String> {
+        // A saved device that no longer resolves keeps the room audible on the
+        // Windows default; the actual applied id is exposed to the caller so
+        // the UI is not told the saved device is running.
+        let (chosen, selection_error) = match choose_output(device, &devices()) {
+            Ok(chosen) => (chosen, None),
+            Err(reason) => (
+                ChosenOutput {
+                    index: WAVE_MAPPER,
+                    applied: None,
+                },
+                Some(reason),
+            ),
+        };
+        let sink = open(chosen.index, PLAYOUT_RATE)?;
         let (sender, receiver) = sync_channel(SOURCE_CHANNEL * 8);
         let metrics = Arc::new(Metrics::default());
         // A freshly opened sink is running until the thread proves otherwise;
         // the old `started < 250 ms` shortcut hid an immediate failure.
         metrics.running.store(true, Ordering::Relaxed);
+        metrics.installed_gen.store(1, Ordering::Release);
         let worker_metrics = metrics.clone();
         let state = StateSlot::default();
         let worker_state = state.clone();
@@ -534,6 +560,18 @@ impl Playout {
         let worker_tap = tap.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
+        let wake = Arc::new(WakeSignal::new());
+        let worker_wake = wake.clone();
+        let stability = Arc::new(Mutex::new(Stability {
+            since: Instant::now(),
+            generation: 1,
+        }));
+        let worker_stability = stability.clone();
+        let serial = MIXER_SERIAL.fetch_add(1, Ordering::Relaxed) + 1;
+        let owner = PlayoutOwner::new(serial);
+        let worker_owner = owner.clone();
+        let epochs = EpochTable::default();
+        let worker_epochs = epochs.clone();
         let thread = std::thread::Builder::new()
             .name("voxhold-playout".into())
             .spawn(move || {
@@ -544,12 +582,19 @@ impl Playout {
                     worker_state,
                     worker_tap,
                     worker_stop,
+                    worker_stability,
+                    worker_owner,
+                    worker_epochs,
+                    worker_wake,
                 )
             })
             .map_err(|error| format!("Не удалось запустить микшер: {error}"))?;
         let clip = PlayoutClip {
             sender: sender.clone(),
             metrics: metrics.clone(),
+            epochs: epochs.clone(),
+            owner: Some(owner.clone()),
+            wake: wake.clone(),
         };
         Ok(Self {
             sender,
@@ -558,44 +603,71 @@ impl Playout {
             state,
             tap,
             open,
-            serial: MIXER_SERIAL.fetch_add(1, Ordering::Relaxed) + 1,
+            serial,
+            owner,
+            epochs,
             stop,
+            wake,
             thread: Some(thread),
-            stability: Arc::new(Mutex::new(Stability {
-                since: Instant::now(),
-                blocks: 0,
-            })),
+            stability,
+            sink_gen: 1,
+            applied: chosen.applied,
+            selection_error,
+            devices,
         })
+    }
+
+    /// Stable id of the device this sink opened, or `None` for the default.
+    pub(crate) fn applied(&self) -> Option<String> {
+        self.applied.clone()
+    }
+
+    /// Why the requested saved id was replaced by the default, if it was.
+    pub(crate) fn selection_error(&self) -> Option<&'static str> {
+        self.selection_error
+    }
+
+    /// Resolve a request against the current device list without opening it.
+    pub(crate) fn resolve(&self, device: Option<&str>) -> Result<Option<String>, &'static str> {
+        choose_output(device, &(self.devices)()).map(|chosen| chosen.applied)
     }
 
     /// Switch the sink. The new device is opened on the media worker first, so
     /// a failure can be rolled back by the caller without touching the old
-    /// sink. Returns whether the request was queued.
-    pub(crate) fn switch_sink(&self, device: Option<&str>) -> Result<(), String> {
-        let index = match device.filter(|id| !id.is_empty()) {
-            Some(id) => {
-                resolve_output(id).ok_or("Выбранное устройство воспроизведения недоступно.")?
-            }
-            None => WAVE_MAPPER,
-        };
-        let sink = (self.open)(index, PLAYOUT_RATE)?;
+    /// sink. Returns the stable id that was actually opened (`None` for the
+    /// default); an unresolvable or ambiguous id is an error and leaves the old
+    /// sink untouched.
+    pub(crate) fn switch_sink(
+        &mut self,
+        device: Option<&str>,
+    ) -> Result<Option<String>, SwitchFailure> {
+        let chosen = choose_output(device, &(self.devices)()).map_err(SwitchFailure::Resolve)?;
+        let sink = (self.open)(chosen.index, PLAYOUT_RATE).map_err(SwitchFailure::Open)?;
+        let next_gen = self.sink_gen.saturating_add(1);
         self.sender
-            .try_send(Msg::Sink(sink))
-            .map_err(|_| "Микшер воспроизведения недоступен.".to_owned())?;
-        // The new device has to prove itself from scratch; the old sink's age
-        // and written blocks must not carry over.
+            .try_send(Msg::Sink(next_gen, sink))
+            .map_err(|_| SwitchFailure::Open("Микшер воспроизведения недоступен.".to_owned()))?;
+        self.wake.signal();
+        // The new device has to prove itself from scratch. Its per-sink block
+        // counter and installed generation are updated by the worker when the
+        // swap is installed, so the old sink's writes and elapsed time can
+        // never count toward the new proof.
+        self.sink_gen = next_gen;
+        self.applied = chosen.applied.clone();
+        self.selection_error = None;
         if let Ok(mut stability) = self.stability.lock() {
             *stability = Stability {
                 since: Instant::now(),
-                blocks: self.metrics.blocks_written.load(Ordering::Relaxed),
+                generation: next_gen,
             };
         }
-        Ok(())
+        Ok(chosen.applied)
     }
 
     pub(crate) fn set_state(&self, mut state: MixState) {
         state.sources.sort_by(|a, b| a.0.cmp(&b.0));
         self.state.store(state);
+        self.wake.signal();
     }
 
     pub(crate) fn clip(&self) -> PlayoutClip {
@@ -606,6 +678,33 @@ impl Playout {
         self.serial
     }
 
+    pub(crate) fn epochs(&self) -> &EpochTable {
+        &self.epochs
+    }
+
+    #[cfg(test)]
+    pub(crate) fn owner(&self) -> PlayoutOwner {
+        self.owner.clone()
+    }
+
+    /// Synchronously revoke playback ownership and wait briefly (~100 ms max)
+    /// for the playout thread to finish closing the sink before a replacement
+    /// or ADM fallback opens audio.
+    pub(crate) fn revoke_and_stop(&mut self) {
+        self.owner.revoke();
+        self.stop.store(true, Ordering::SeqCst);
+        self.wake.signal();
+        if let Some(thread) = self.thread.take() {
+            let deadline = Instant::now() + Duration::from_millis(100);
+            while !thread.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            if thread.is_finished() {
+                let _ = thread.join();
+            }
+        }
+    }
+
     /// Post-mix subscription for the W07 recorder. No consumer is wired in this
     /// stage; the seam is tested with the mixer's synthetic blocks.
     #[allow(dead_code)]
@@ -614,7 +713,11 @@ impl Playout {
     }
 
     pub(crate) fn stats(&self) -> PlayoutStats {
-        self.metrics.snapshot()
+        let mut stats = self.metrics.snapshot();
+        if self.metrics.installed_gen.load(Ordering::Acquire) != self.sink_gen {
+            stats.blocks_written = 0;
+        }
+        stats
     }
 
     pub(crate) fn running(&self) -> bool {
@@ -622,23 +725,28 @@ impl Playout {
     }
 
     /// A sink proves stability by living `STABLE_AFTER` and accepting
-    /// `STABLE_BLOCKS` whole blocks since the current sink was installed.
+    /// `STABLE_BLOCKS` whole blocks since the current sink was installed. The
+    /// generation check ensures a pending `Msg::Sink` cannot inherit the old
+    /// sink's blocks or elapsed time.
     pub(crate) fn stable(&self, now: Instant) -> bool {
+        if self.metrics.installed_gen.load(Ordering::Acquire) != self.sink_gen {
+            return false;
+        }
         let Ok(stability) = self.stability.lock() else {
             return false;
         };
-        now.duration_since(stability.since) >= STABLE_AFTER
-            && self
-                .metrics
-                .blocks_written
-                .load(Ordering::Relaxed)
-                .saturating_sub(stability.blocks)
-                >= STABLE_BLOCKS
+        stability.generation == self.sink_gen
+            && now.duration_since(stability.since) >= STABLE_AFTER
+            && self.metrics.sink_blocks.load(Ordering::Acquire) >= STABLE_BLOCKS
     }
 
     #[cfg(test)]
     pub(crate) fn written_blocks(&self) -> u64 {
-        self.metrics.blocks_written.load(Ordering::Relaxed)
+        if self.metrics.installed_gen.load(Ordering::Acquire) != self.sink_gen {
+            0
+        } else {
+            self.metrics.sink_blocks.load(Ordering::Acquire)
+        }
     }
 
     #[cfg(test)]
@@ -651,22 +759,24 @@ impl Playout {
     #[cfg(test)]
     pub(crate) fn test_stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.wake.signal();
     }
 }
 
 impl Drop for Playout {
     fn drop(&mut self) {
-        // Non-blocking: a full frame channel must not delay a leave. The thread
-        // observes the flag within one 2 ms tick and closes the sink.
+        // Non-blocking: revoke ownership immediately and signal stop without
+        // blocking a UI-driven teardown if the driver handle is wedged.
+        self.owner.revoke();
         self.stop.store(true, Ordering::SeqCst);
-        // Detach: closing the WinMM sink may wait a few milliseconds for the
-        // driver and must not delay a UI-driven leave.
+        self.wake.signal();
         if let Some(thread) = self.thread.take() {
             drop(thread);
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     mut sink: Box<dyn Sink>,
     receiver: Receiver<Msg>,
@@ -674,14 +784,18 @@ fn run(
     state: StateSlot,
     tap: Tap,
     stop: Arc<AtomicBool>,
+    stability: Arc<Mutex<Stability>>,
+    owner: PlayoutOwner,
+    mut epochs: EpochTable,
+    wake: Arc<WakeSignal>,
 ) {
     let mut mixer = Mixer::default();
     let mut pool = SourcePool::default();
-    let mut epochs = Epochs::default();
     let mut block = vec![0_i16; BLOCK_SAMPLES];
     let mut last_publish = Instant::now();
+    let mut stalled_since: Option<Instant> = None;
     'outer: loop {
-        if stop.load(Ordering::SeqCst) {
+        if stop.load(Ordering::SeqCst) || !owner.is_active() {
             break;
         }
         let mut stopped = false;
@@ -696,9 +810,21 @@ fn run(
                 Ok(Msg::Frame(id, epoch, frame)) => {
                     apply_frame(&mut epochs, &mut pool, &id, epoch, frame);
                 }
-                Ok(Msg::Sink(next)) => {
+                Ok(Msg::Sink(next_gen, next)) => {
                     let mut old = std::mem::replace(&mut sink, next);
                     old.close();
+                    stalled_since = None;
+                    // The reported proof belongs to the sink that is installed
+                    // now; reset the counter and anchor `since` to the actual
+                    // installation time before publishing `installed_gen`.
+                    metrics.sink_blocks.store(0, Ordering::Release);
+                    if let Ok(mut stability) = stability.lock() {
+                        *stability = Stability {
+                            since: Instant::now(),
+                            generation: next_gen,
+                        };
+                    }
+                    metrics.installed_gen.store(next_gen, Ordering::Release);
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     stopped = true;
@@ -738,6 +864,9 @@ fn run(
         // The device clock paces the mixer: one 10 ms block per free buffer.
         let mut filled = 0;
         while sink.writable() && filled < 2 {
+            if stop.load(Ordering::SeqCst) || !owner.is_active() {
+                break 'outer;
+            }
             let started = Instant::now();
             mixer.render(Bus::Voice, &mut pool, &mut block);
             mixer
@@ -745,10 +874,14 @@ fn run(
                 .record_latency(started.elapsed().as_micros() as u32);
             // W07's recorder receives the limited room mix here.
             tap.emit(&block);
+            if stop.load(Ordering::SeqCst) || !owner.is_active() {
+                break 'outer;
+            }
             if !sink.write(&block) {
                 break;
             }
-            metrics.blocks_written.fetch_add(1, Ordering::Relaxed);
+            stalled_since = None;
+            metrics.sink_blocks.fetch_add(1, Ordering::Release);
             filled += 1;
             // Without attached sources, keep the device alive with silence but
             // do not spin through the buffers faster than real time.
@@ -761,7 +894,24 @@ fn run(
             metrics.publish(&mixer, &pool, latency, !sink.failed());
             last_publish = Instant::now();
         }
-        std::thread::sleep(Duration::from_millis(2));
+        if sink.failed() || stop.load(Ordering::SeqCst) || !owner.is_active() {
+            break;
+        }
+        let wait_timeout = if !sink.writable() {
+            if sink.buffered_blocks() > 0 {
+                let started = *stalled_since.get_or_insert_with(Instant::now);
+                if started.elapsed() >= STALL_TIMEOUT {
+                    break;
+                }
+            } else {
+                stalled_since = None;
+            }
+            BLOCKED_WAIT
+        } else {
+            stalled_since = None;
+            IDLE_WAIT
+        };
+        sink.wait_writable(&wake, wait_timeout);
     }
     metrics.publish(&mixer, &pool, 0, false);
     sink.close();
@@ -770,4 +920,14 @@ fn run(
 mod session;
 
 #[cfg(test)]
+mod alloc_tests;
+#[cfg(test)]
+mod observability_tests;
+#[cfg(test)]
+mod output_tests;
+#[cfg(test)]
+mod single_path_tests;
+#[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wakeup_tests;

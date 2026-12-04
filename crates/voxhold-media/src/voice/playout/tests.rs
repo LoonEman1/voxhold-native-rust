@@ -1,4 +1,4 @@
-use super::*;
+﻿use super::*;
 
 use std::sync::atomic::AtomicUsize;
 
@@ -34,17 +34,23 @@ impl Sink for FakeSink {
         0
     }
 
+    fn wait_writable(&mut self, control: &WakeSignal, timeout: Duration) {
+        if !self.failed {
+            control.wait(timeout);
+        }
+    }
+
     fn close(&mut self) {}
 }
 
-fn good_sink(writes: Arc<Mutex<Vec<Vec<i16>>>>) -> Box<dyn Sink> {
+pub(super) fn good_sink(writes: Arc<Mutex<Vec<Vec<i16>>>>) -> Box<dyn Sink> {
     Box::new(FakeSink {
         writes,
         failed: false,
     })
 }
 
-fn failing_then_open(
+pub(super) fn failing_then_open(
     failures: usize,
     writes: Arc<Mutex<Vec<Vec<i16>>>>,
 ) -> (Arc<OpenSink>, Arc<AtomicUsize>) {
@@ -62,7 +68,7 @@ fn failing_then_open(
 
 /// A factory that always opens and whose sink reports failure immediately: it
 /// simulates a driver that accepts the handle and then dies.
-fn always_open_broken_sink() -> (Arc<OpenSink>, Arc<AtomicUsize>) {
+pub(super) fn always_open_broken_sink() -> (Arc<OpenSink>, Arc<AtomicUsize>) {
     let calls = Arc::new(AtomicUsize::new(0));
     let worker_calls = calls.clone();
     let open: OpenSink = Box::new(move |_index, _rate| {
@@ -75,12 +81,15 @@ fn always_open_broken_sink() -> (Arc<OpenSink>, Arc<AtomicUsize>) {
     (Arc::new(open), calls)
 }
 
-fn test_clip(capacity: usize) -> (PlayoutClip, Receiver<Msg>, Arc<Metrics>) {
+pub(super) fn test_clip(capacity: usize) -> (PlayoutClip, Receiver<Msg>, Arc<Metrics>) {
     let (sender, receiver) = sync_channel(capacity);
     let metrics = Arc::new(Metrics::default());
     let clip = PlayoutClip {
         sender,
         metrics: metrics.clone(),
+        epochs: EpochTable::default(),
+        owner: None,
+        wake: Arc::new(WakeSignal::new()),
     };
     (clip, receiver, metrics)
 }
@@ -237,14 +246,7 @@ fn a_stable_sink_clears_the_budget_so_a_single_later_failure_is_retried() {
     }
     let playout = harness.playout.as_ref().expect("the fourth open succeeded");
     assert_eq!(harness.recovery.failures(), 3);
-    let deadline = Instant::now() + Duration::from_millis(500);
-    while playout.written_blocks() < STABLE_BLOCKS && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    assert!(
-        playout.written_blocks() >= STABLE_BLOCKS,
-        "the fake sink accepted real blocks"
-    );
+    wait_for_blocks(playout, STABLE_BLOCKS);
     harness.now += STABLE_AFTER + Duration::from_millis(10);
     assert!(playout.stable(harness.now));
     harness.recovery.mark_stable();
@@ -472,7 +474,7 @@ fn a_closed_tap_is_distinguishable_from_an_empty_one() {
     assert!(matches!(receiver.try_recv(), TapRead::Closed));
 }
 
-fn wait_for_blocks(playout: &Playout, min: u64) {
+pub(super) fn wait_for_blocks(playout: &Playout, min: u64) {
     let deadline = Instant::now() + Duration::from_secs(2);
     while playout.written_blocks() < min && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(2));
@@ -483,7 +485,7 @@ fn wait_for_blocks(playout: &Playout, min: u64) {
     );
 }
 
-fn wait_until_dead(playout: &Playout) {
+pub(super) fn wait_until_dead(playout: &Playout) {
     let deadline = Instant::now() + Duration::from_secs(2);
     while playout.running() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(2));
@@ -491,7 +493,7 @@ fn wait_until_dead(playout: &Playout) {
     assert!(!playout.running(), "the sink thread must stop");
 }
 
-fn drain(events: &Events) -> (u32, Option<PlayoutStats>) {
+pub(super) fn drain(events: &Events) -> (u32, Option<PlayoutStats>) {
     let mut errors = 0;
     let mut last = None;
     while let Some(event) = events.poll(Duration::ZERO) {
@@ -506,7 +508,7 @@ fn drain(events: &Events) -> (u32, Option<PlayoutStats>) {
 
 /// A synthetic receiver for the attachment tests: no device and no network,
 /// but the same `RtcAudioTrack` the WebRTC callback hands to the worker.
-fn synthetic_track(id: &str) -> RtcAudioTrack {
+pub(super) fn synthetic_track(id: &str) -> RtcAudioTrack {
     let factory = PeerConnectionFactory::default();
     let source = libwebrtc::audio_source::native::NativeAudioSource::new(
         capture::source_options(),
@@ -518,9 +520,17 @@ fn synthetic_track(id: &str) -> RtcAudioTrack {
 }
 
 /// Builds a headless session whose first mixer uses the fake sink factory.
-fn session_with_mixer(open: Arc<OpenSink>) -> Session {
+pub(super) fn session_with_mixer(open: Arc<OpenSink>) -> Session {
     let playout = Playout::start_with(None, open.clone()).expect("the fake mixer opens");
     Session::test_headless(open).adopt_initial_playout(Some(playout))
+}
+
+pub(super) fn output_device(index: u32, name: &str, endpoint: Option<&str>) -> OutputDevice {
+    OutputDevice {
+        index,
+        name: name.to_owned(),
+        endpoint: endpoint.map(str::to_owned),
+    }
 }
 
 /// Aborted tasks finish on the runtime; a dropped-but-not-aborted handle would
@@ -729,8 +739,16 @@ async fn the_fifth_failure_emits_one_message_and_a_final_report() {
 async fn switching_the_device_reports_an_unstable_sink() {
     let writes = Arc::new(Mutex::new(Vec::new()));
     let (open, _calls) = failing_then_open(0, writes);
-    let playout = Playout::start_with(None, open.clone()).expect("the first sink opens");
+    let devices: Arc<DeviceList> = Arc::new(|| {
+        vec![
+            output_device(0, "First", Some("endpoint-first")),
+            output_device(1, "Second", Some("endpoint-second")),
+        ]
+    });
+    let playout = Playout::start_with_devices(Some("endpoint-first"), devices, open.clone())
+        .expect("the first sink opens");
     let mut session = Session::test_headless(open).adopt_initial_playout(Some(playout));
+    session.output = OutputState::new(Some("endpoint-first".into()));
     let events = session.events.clone();
     wait_for_blocks(session.playout.as_ref().unwrap(), STABLE_BLOCKS);
     session
@@ -742,8 +760,8 @@ async fn switching_the_device_reports_an_unstable_sink() {
     assert_eq!(session.playout_attempts.phase(), PlayoutPhase::Stable);
     let _ = drain(&events);
 
-    let result = session.switch_playout("", &events);
-    assert!(result.switched, "the system device opens");
+    let result = session.switch_playout("endpoint-second", &events);
+    assert!(result.switched, "the second device opens");
     assert_eq!(
         session.playout_attempts.phase(),
         PlayoutPhase::Unstable,
@@ -762,17 +780,27 @@ async fn switching_the_device_reports_an_unstable_sink() {
 fn switching_the_sink_restarts_the_stability_window() {
     let writes = Arc::new(Mutex::new(Vec::new()));
     let (open, _) = failing_then_open(0, writes);
-    let playout = Playout::start_with(None, open).expect("opens");
+    let mut playout = Playout::start_with(None, open).expect("opens");
     wait_for_blocks(&playout, STABLE_BLOCKS);
     playout.test_rewind_start(STABLE_AFTER + Duration::from_millis(10));
     assert!(playout.stable(Instant::now()));
+    let before = playout.written_blocks();
     playout.switch_sink(None).expect("a second device opens");
     assert!(
         !playout.stable(Instant::now()),
         "the new sink must prove itself from scratch"
     );
-    let baseline = playout.written_blocks();
-    wait_for_blocks(&playout, baseline + STABLE_BLOCKS);
+    // The reported counter belongs to the installed sink, so the worker's swap
+    // must drop it below the old device's total before the new one grows.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while playout.written_blocks() >= before && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        playout.written_blocks() < before,
+        "the previous sink's blocks must not carry over"
+    );
+    wait_for_blocks(&playout, STABLE_BLOCKS);
     playout.test_rewind_start(STABLE_AFTER + Duration::from_millis(10));
     assert!(playout.stable(Instant::now()));
 }

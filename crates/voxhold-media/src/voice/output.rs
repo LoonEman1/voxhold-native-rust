@@ -10,6 +10,9 @@ pub(super) struct SwitchResult {
     /// Device id that is actually open after the attempt. `None` means the
     /// Windows default endpoint. This is the applied value, not the request.
     pub(super) applied: Option<String>,
+    /// Specific resolution failure (duplicate name, missing device) so the
+    /// notice can ask for a re-selection instead of saying "unavailable".
+    pub(super) reason: Option<&'static str>,
 }
 
 /// Selected output, confirmed endpoint and whether playout is actually known
@@ -68,23 +71,117 @@ pub(super) fn activate_saved_output(
         .resolve(&id, false)
         .filter(|index| audio.activate(*index, false))
     {
-        Some(index) => Some(index),
-        None => {
-            controls.output = None;
-            events.push(Event::DeviceError {
-                message: "Выбранное устройство воспроизведения недоступно, используется системное.",
+        Some(index) => {
+            // Migrate an old `index:name` to the endpoint id the ADM actually
+            // opened, so a later enumeration cannot select another device.
+            controls.output = audio.device_id(index, false).or(Some(id));
+            // Report the canonical endpoint immediately so the panel does not
+            // wait for the next switch to learn what ADM is playing.
+            events.push(Event::Output {
+                applied: controls.output.clone(),
+                audible: true,
+                working: true,
+                error: None,
             });
+            Some(index)
+        }
+        None => {
+            let message = "Выбранное устройство воспроизведения недоступно, используется системное; выберите устройство повторно.";
+            controls.output = None;
+            events.push(Event::DeviceError { message });
             events.push(Event::Output {
                 applied: None,
                 audible: true,
                 working: true,
-                error: Some(
-                    "Выбранное устройство воспроизведения недоступно, используется системное.",
-                ),
+                error: Some(message),
             });
             None
         }
     }
+}
+
+/// Applied output id reported after an ADM switch. An explicit system-default
+/// request stays `None` even though the ADM is pointed at the current default
+/// GUID; only a non-empty saved endpoint is canonicalized to that GUID.
+pub(super) fn output_applied_id(requested: &str, endpoint: Option<String>) -> Option<String> {
+    if requested.is_empty() {
+        None
+    } else {
+        endpoint.or_else(|| Some(requested.to_owned()))
+    }
+}
+
+/// What the ADM path actually plays after a fallback/resume attempt.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct AdmFallbackOutcome {
+    /// Selected endpoint id only when that device was selected and started.
+    /// `None` means the Windows default or no audible path.
+    pub(super) applied: Option<String>,
+    pub(super) started: bool,
+}
+
+/// Apply and start the ADM for a fallback or resume. The selected device is
+/// tried first; if selecting or starting it fails, the Windows default is
+/// selected and started instead and the outcome reports `applied: None` for
+/// that default. A missing default resolution fails instead of guessing an
+/// index.
+pub(super) fn apply_adm_fallback(
+    audio: &dyn platform::AdmPlayout,
+    selected: Option<&str>,
+) -> AdmFallbackOutcome {
+    let (index, selected_id) = adm_fallback_output(
+        selected,
+        |id| audio.adm_resolve(id),
+        |index| audio.adm_device_id(index),
+    );
+    if let Some(index) = index {
+        if audio.adm_select(index) {
+            audio.adm_set_playout(true);
+            if audio.adm_start() {
+                return AdmFallbackOutcome {
+                    applied: selected_id,
+                    started: true,
+                };
+            }
+            if audio.adm_running() {
+                let _ = audio.adm_stop();
+            }
+        }
+    }
+    let Some(default) = audio.adm_default() else {
+        audio.adm_set_playout(true);
+        return AdmFallbackOutcome::default();
+    };
+    if !audio.adm_select(default) {
+        audio.adm_set_playout(true);
+        return AdmFallbackOutcome::default();
+    }
+    audio.adm_set_playout(true);
+    AdmFallbackOutcome {
+        applied: None,
+        started: audio.adm_start(),
+    }
+}
+
+/// Pick the ADM target for a software-to-ADM fallback. The saved output is
+/// applied when it still resolves; a missing or ambiguous selection falls back
+/// to the Windows default and is reported as `None` so the UI does not keep
+/// claiming the old device.
+pub(super) fn adm_fallback_output(
+    selected: Option<&str>,
+    resolve: impl FnOnce(&str) -> Option<u16>,
+    device_id: impl FnOnce(u16) -> Option<String>,
+) -> (Option<u16>, Option<String>) {
+    let Some(selected) = selected.filter(|id| !id.is_empty()) else {
+        return (None, None);
+    };
+    let Some(index) = resolve(selected) else {
+        return (None, None);
+    };
+    (
+        Some(index),
+        device_id(index).or_else(|| Some(selected.to_owned())),
+    )
 }
 
 /// The platform ADM is stale when it is no longer initialized, when its

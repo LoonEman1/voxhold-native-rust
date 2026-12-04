@@ -222,6 +222,7 @@ impl Voxhold {
         let p = self.palette;
         div()
             .id("server-picker")
+            .debug_selector(|| "server-picker".into())
             .absolute()
             .left(px(layout::RAIL_WIDTH))
             .top(px(10.))
@@ -836,5 +837,10 @@ impl Voxhold {
             })
             .child(badge)
             .into_any_element()
+    }
+
+    #[cfg(not(feature = "voxhold-media"))]
+    pub(super) fn voice_count(&self, _id: i64) -> usize {
+        0
     }
 }

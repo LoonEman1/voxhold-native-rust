@@ -695,6 +695,8 @@ impl Voxhold {
         Some(
             div()
                 .id("settings-backdrop")
+                .debug_selector(|| "settings-backdrop".into())
+                .occlude()
                 .absolute()
                 .size_full()
                 .bg(gpui::rgba(0x000000b0))

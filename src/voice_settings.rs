@@ -331,7 +331,7 @@ fn write_atomic(path: &Path, text: &str) -> bool {
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&temporary, path)
+        crate::file_io::replace_file(&temporary, path)
     })();
     if written.is_err() {
         let _ = std::fs::remove_file(&temporary);
@@ -544,6 +544,49 @@ pub fn migrate_legacy_input(input: &str, devices: &[Device]) -> Option<String> {
     }
 }
 
+/// Migrate a legacy WinMM `index:name` output preference to the stable endpoint
+/// id. The numeric index is ignored; only a unique name or prefix is accepted.
+/// Duplicate names stay untouched so the user chooses again.
+pub fn migrate_legacy_output(output: &str, devices: &[Device]) -> Option<String> {
+    if output.is_empty() {
+        return None;
+    }
+    let (index, name) = output.split_once(':')?;
+    if index.parse::<u32>().is_err() || name.is_empty() {
+        return None;
+    }
+    if devices
+        .iter()
+        .any(|device| !device.input && device.id == output)
+    {
+        return None;
+    }
+    let exact: Vec<_> = devices
+        .iter()
+        .filter(|device| !device.input && device.name == name)
+        .collect();
+    if let [device] = exact.as_slice() {
+        return Some(device.id.clone());
+    }
+    if !exact.is_empty() {
+        return None;
+    }
+    let prefix: Vec<_> = devices
+        .iter()
+        .filter(|device| !device.input && device.name.starts_with(name))
+        .collect();
+    match prefix.as_slice() {
+        [device] => Some(device.id.clone()),
+        _ => None,
+    }
+}
+
+/// New output endpoint ids pass through unchanged; only the legacy
+/// `index:name` form needs migration.
+pub fn migrate_saved_output(output: &str, devices: &[Device]) -> Option<String> {
+    migrate_legacy_output(output, devices)
+}
+
 /// Migrate either legacy form of a saved input: the WinMM `index:name` value
 /// or the older PnP interface id. New Core Audio endpoint ids pass through
 /// unchanged.
@@ -569,16 +612,24 @@ pub fn device_choices(
 ) -> (Vec<String>, Vec<String>, String) {
     let mut names = vec!["Системное по умолчанию".to_owned()];
     let mut ids = vec![String::new()];
-    let selected = if input { &prefs.input } else { &prefs.output };
+    let saved = if input { &prefs.input } else { &prefs.output };
+    // A legacy `index:name` can still be in the form before the device list
+    // migration runs; resolve it for display only, never mutate the caller.
+    let migrated = if input {
+        migrate_legacy_input(saved, devices)
+    } else {
+        migrate_legacy_output(saved, devices)
+    };
+    let selected = migrated.as_deref().unwrap_or(saved);
     let mut current = names[0].clone();
     for device in devices.iter().filter(|device| device.input == input) {
-        if device.id == *selected {
+        if device.id == selected {
             current = device.name.clone();
         }
         ids.push(device.id.clone());
         names.push(device.name.clone());
     }
-    if !selected.is_empty() && !ids.contains(selected) {
+    if !selected.is_empty() && !ids.iter().any(|id| id.as_str() == selected) {
         current = UNAVAILABLE_DEVICE.to_owned();
     }
     (names, ids, current)
@@ -919,5 +970,31 @@ mod tests {
         // The published contract stays the exact Go/frontend sentence.
         assert_eq!(UNAVAILABLE_DEVICE, "Устройство недоступно");
         assert_eq!(device_choices(&prefs, &devices, false).0[1], "Speakers");
+    }
+
+    #[test]
+    fn legacy_outputs_migrate_only_unambiguously_and_the_form_maps_them() {
+        let d = |id: &str, name: &str| Device {
+            id: id.into(),
+            name: name.into(),
+            input: false,
+        };
+        let duplicate = vec![d("spk-a", "Speakers"), d("spk-b", "Speakers")];
+        assert_eq!(
+            migrate_saved_output("0:Speakers", &duplicate),
+            None,
+            "duplicate output names stay for an explicit reselect"
+        );
+        assert_eq!(migrate_saved_output("0:", &duplicate), None);
+        let devices = vec![d("spk-guid", "USB DAC")];
+        assert_eq!(
+            migrate_saved_output("3:USB DAC", &devices),
+            Some("spk-guid".into())
+        );
+        let mut prefs = VoicePrefs::default();
+        prefs.output = "3:USB DAC".into();
+        let (_, ids, current) = device_choices(&prefs, &devices, false);
+        assert_eq!(ids, vec!["", "spk-guid"]);
+        assert_eq!(current, "USB DAC", "the legacy id maps to the GUID row");
     }
 }

@@ -310,7 +310,7 @@ pub(super) fn live(publisher: &mut Publisher, now: Instant) {
 }
 
 #[test]
-fn resolution_frame_rate_or_audio_scope_change_keeps_the_restart_path() {
+fn resolution_frame_rate_audio_flag_or_source_change_keeps_the_restart_path() {
     let now = Instant::now();
     let live_request = request();
     let variants = [
@@ -333,10 +333,6 @@ fn resolution_frame_rate_or_audio_scope_change_keeps_the_restart_path() {
             ..live_request.clone()
         },
         PublishRequest {
-            audio_scope: crate::system_audio::AudioScope::EverythingExceptSelf,
-            ..live_request.clone()
-        },
-        PublishRequest {
             source: ScreenSource { id: 9, ..source() },
             ..live_request.clone()
         },
@@ -356,6 +352,17 @@ fn resolution_frame_rate_or_audio_scope_change_keeps_the_restart_path() {
         assert_eq!(publisher.phase(), Phase::Live);
         assert_eq!(publisher.request(), Some(&live_request));
     }
+    // The scope is derived from the source kind now: a legacy raw value on its
+    // own is normalized, not a change that needs a new capture.
+    let legacy_scope_only = PublishRequest {
+        audio_scope: crate::system_audio::AudioScope::EverythingExceptSelf,
+        ..live_request.clone()
+    };
+    assert_eq!(
+        live_request.change_to(&legacy_scope_only),
+        QualityChange::Unchanged,
+        "the legacy Device value must not reopen the restart path"
+    );
     assert_eq!(
         live_request.change_to(&live_request),
         QualityChange::Unchanged
@@ -466,7 +473,7 @@ fn a_local_failure_after_the_stop_restores_the_previous_request_once() {
     let now = Instant::now();
     let mut publisher = publisher();
     live(&mut publisher, now);
-    let previous = publisher.request().cloned().expect("live request");
+    let previous = publisher.sharing().confirmed.expect("confirmed").request();
     let attempt = publisher.attempt;
 
     let changed = PublishRequest {
@@ -528,7 +535,7 @@ fn a_restore_after_a_sent_start_waits_for_the_stop_acknowledgement() {
     let now = Instant::now();
     let mut publisher = publisher();
     live(&mut publisher, now);
-    let previous = publisher.request().cloned().expect("live request");
+    let previous = publisher.sharing().confirmed.expect("confirmed").request();
     let changed = PublishRequest {
         quality: Quality {
             resolution: Resolution::P720,
@@ -628,10 +635,16 @@ fn the_confirmed_configuration_is_the_live_attempt_not_a_pending_change() {
     assert_eq!(live_confirmed.audio, request().audio);
     assert_eq!(
         live_confirmed.audio_scope,
-        crate::system_audio::AudioScope::Device,
+        request().effective_audio_scope(),
         "the confirmed scope is typed, not a display string"
     );
-    assert_eq!(live_confirmed.request(), request());
+    assert_eq!(
+        live_confirmed.request(),
+        PublishRequest {
+            audio_scope: request().effective_audio_scope(),
+            ..request()
+        }
+    );
 
     // A preflight for another audio scope is refused before any stop. The
     // confirmed configuration and the live request stay exactly as they were.
@@ -710,7 +723,7 @@ fn the_confirmed_configuration_is_the_live_attempt_not_a_pending_change() {
         .sharing()
         .confirmed
         .expect("the restored attempt is live");
-    assert_eq!(restored_confirmed.request(), request());
+    assert_eq!(restored_confirmed.request(), live_confirmed.request());
     assert_eq!(
         restored_confirmed.attempt, publisher.attempt,
         "the confirmed attempt follows the restored live attempt"

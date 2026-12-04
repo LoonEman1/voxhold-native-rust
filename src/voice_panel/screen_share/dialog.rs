@@ -437,7 +437,7 @@ impl VoicePanel {
         let audio_rate = format!("{} кбит/с", self.screen.audio_bitrate_kbps);
         let audio_status = self.screen.audio_status();
         let scope_sentence = self.screen.audio_scope_sentence();
-        let scope_choices = audio_scope::audio_scope_choices(self.screen.kind);
+        let scope_label = audio_scope::audio_scope_label(self.screen.kind);
         let quality_row = div()
             .flex()
             .flex_col()
@@ -540,26 +540,26 @@ impl VoicePanel {
                     ),
             )
             .when(audio_requested, |rows| {
-                let mut scope_row = div().flex().items_center().gap_2().child(
+                rows.child(
                     div()
-                        .w(px(92.))
-                        .text_size(px(12.))
-                        .text_color(rgb(c.muted))
-                        .child("Что звучит"),
-                );
-                for (scope, label) in scope_choices {
-                    let focus = row(self, &mut ring, ShareKey::AudioScope(scope));
-                    scope_row = scope_row.child(self.choice_enabled(
-                        label,
-                        self.screen.audio_scope == scope,
-                        audio_available,
-                        30.,
-                        focus,
-                        ShareKey::AudioScope(scope),
-                        cx,
-                    ));
-                }
-                rows.child(scope_row).child(
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w(px(92.))
+                                .text_size(px(12.))
+                                .text_color(rgb(c.muted))
+                                .child("Что звучит"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(c.fg))
+                                .child(scope_label),
+                        ),
+                )
+                .child(
                     div()
                         .text_size(px(10.))
                         .text_color(rgb(c.muted))
@@ -774,6 +774,7 @@ impl VoicePanel {
         Some(
             div()
                 .id("share-backdrop")
+                .occlude()
                 .absolute()
                 .left(px(area.x))
                 .top(px(area.y))
@@ -810,7 +811,6 @@ impl VoicePanel {
             ShareKey::Codec(intent) => self.select_screen_codec(intent, cx),
             ShareKey::EncoderBackend(backend) => self.select_encoder_backend(backend, cx),
             ShareKey::Audio => self.toggle_system_audio(cx),
-            ShareKey::AudioScope(scope) => self.select_audio_scope(scope, cx),
             ShareKey::AudioBitrateDown => self.change_audio_bitrate(false, cx),
             ShareKey::AudioBitrateUp => self.change_audio_bitrate(true, cx),
             ShareKey::Cancel => {
@@ -843,7 +843,6 @@ impl VoicePanel {
                     | ShareKey::BitrateUp
                     | ShareKey::Codec(_)
                     | ShareKey::Audio
-                    | ShareKey::AudioScope(_)
                     | ShareKey::AudioBitrateDown
                     | ShareKey::AudioBitrateUp
             )

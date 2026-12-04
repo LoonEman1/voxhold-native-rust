@@ -32,6 +32,73 @@ fn planes(buffer: &I420Buffer) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     (luma, chroma(data_u, stride_u), chroma(data_v, stride_v))
 }
 
+fn bgra_to_yuv(red: u32, green: u32, blue: u32) -> (u8, u8, u8) {
+    let (red, green, blue) = (red as i32, green as i32, blue as i32);
+    let y = ((66 * red + 129 * green + 25 * blue + 128) >> 8) + 16;
+    let u = ((-38 * red - 74 * green + 112 * blue + 128) >> 8) + 128;
+    let v = ((112 * red - 94 * green - 18 * blue + 128) >> 8) + 128;
+    (
+        y.clamp(0, 255) as u8,
+        u.clamp(0, 255) as u8,
+        v.clamp(0, 255) as u8,
+    )
+}
+
+fn convert_bgra_to_i420_box(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    stride: u32,
+    output: &mut I420Buffer,
+) {
+    let (out_w, out_h) = (output.width(), output.height());
+    let (stride_y, stride_u, stride_v) = output.strides();
+    let (stride_y, stride_u, stride_v) = (stride_y as usize, stride_u as usize, stride_v as usize);
+    let bounds = ScaleBounds::new(
+        (width, height),
+        (out_w, out_h),
+        (
+            output.chroma_width() as usize,
+            output.chroma_height() as usize,
+        ),
+    );
+    let (data_y, data_u, data_v) = output.data_mut();
+    let box_mean = |x0: u32, x1: u32, y0: u32, y1: u32| -> (u32, u32, u32) {
+        let mut red = 0_u32;
+        let mut green = 0_u32;
+        let mut blue = 0_u32;
+        let mut samples = 0_u32;
+        let columns = (x1 - x0) as usize;
+        for y in y0..y1 {
+            let mut at = y as usize * stride as usize + x0 as usize * 4;
+            for _ in 0..columns {
+                blue += u32::from(bgra[at]);
+                green += u32::from(bgra[at + 1]);
+                red += u32::from(bgra[at + 2]);
+                samples += 1;
+                at += 4;
+            }
+        }
+        let samples = samples.max(1);
+        (red / samples, green / samples, blue / samples)
+    };
+    for (chroma_row, &(y0, y1)) in bounds.chroma_rows().iter().enumerate() {
+        for (chroma_column, &(x0, x1)) in bounds.chroma_columns().iter().enumerate() {
+            let (red, green, blue) = box_mean(x0, x1, y0, y1);
+            let (_, u, v) = bgra_to_yuv(red, green, blue);
+            data_u[chroma_row * stride_u + chroma_column] = u;
+            data_v[chroma_row * stride_v + chroma_column] = v;
+        }
+    }
+    for (out_row, &(y0, y1)) in bounds.luma_rows().iter().enumerate() {
+        for (out_column, &(x0, x1)) in bounds.luma_columns().iter().enumerate() {
+            let (red, green, blue) = box_mean(x0, x1, y0, y1);
+            let (y, _, _) = bgra_to_yuv(red, green, blue);
+            data_y[out_row * stride_y + out_column] = y;
+        }
+    }
+}
+
 #[test]
 fn a_solid_colour_keeps_its_bt601_planes() {
     let source = solid(2, 2, 8, [0, 0, 255, 255]); // BGRA red

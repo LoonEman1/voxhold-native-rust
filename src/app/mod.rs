@@ -76,6 +76,8 @@ mod update_tests;
 mod update_view;
 #[cfg(all(feature = "voxhold-media", test))]
 mod voice_cue_tests;
+#[cfg(all(feature = "voxhold-media", test))]
+mod voice_device_load_tests;
 #[cfg(test)]
 mod voice_dock_tests;
 #[cfg(test)]
@@ -275,6 +277,41 @@ pub(crate) struct CueCall {
     pub(crate) cue: crate::ui_sounds::VoiceCue,
     pub(crate) volume: i64,
     pub(crate) output: String,
+}
+
+const DELETED_ID_LIMIT: usize = 4096;
+
+/// Bounded FIFO set of deleted message ids so a long session never leaks
+/// unboundedly while still rejecting late/stale echoes of recent deletions.
+#[derive(Default)]
+struct BoundedDeletedIds {
+    ids: std::collections::HashSet<i64>,
+    order: std::collections::VecDeque<i64>,
+}
+
+impl BoundedDeletedIds {
+    pub(super) fn contains(&self, id: &i64) -> bool {
+        self.ids.contains(id)
+    }
+
+    pub(super) fn insert(&mut self, id: i64) -> bool {
+        if !self.ids.insert(id) {
+            return false;
+        }
+        self.order.push_back(id);
+        while self.ids.len() > DELETED_ID_LIMIT {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.ids.remove(&oldest);
+        }
+        true
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.ids.clear();
+        self.order.clear();
+    }
 }
 
 pub(crate) struct Voxhold {
@@ -647,7 +684,7 @@ pub(crate) struct Voxhold {
     pending_anchor: Option<(i64, gpui::Pixels)>,
     /// Deleting a message is terminal: a late page or a repeated event must not
     /// bring the row back.
-    deleted_ids: std::collections::HashSet<i64>,
+    deleted_ids: BoundedDeletedIds,
     _activation_subscription: gpui::Subscription,
     _appearance_subscription: gpui::Subscription,
 }
@@ -924,6 +961,7 @@ impl Voxhold {
             voice_cue_calls: Vec::new(),
             #[cfg(feature = "voxhold-media")]
             voice_unconfirmed: std::collections::HashSet::new(),
+            #[cfg(feature = "voxhold-media")]
             voice_rooms: std::collections::HashMap::new(),
             #[cfg(feature = "voxhold-media")]
             voice_streams: std::collections::HashMap::new(),

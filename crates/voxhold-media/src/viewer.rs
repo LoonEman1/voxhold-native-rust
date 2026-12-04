@@ -1,44 +1,34 @@
-//! Deterministic state machine for watching one screen publication.
-//!
-//! The runtime owns sockets and media engines; this module only decides when a
-//! watch starts, when the previous attempt must be left first, which signaling
-//! belongs to the current attempt and when a viewer is closed. It takes the
-//! clock as an argument, so switching publications, the five-second leave wait
-//! and the recovery deadline are testable without WebRTC or timers.
+//! Deterministic state machine for watching one screen publication (testable without WebRTC/timers).
 
 use crate::Candidate;
 use crate::catalog::StreamCatalog;
 use crate::controller::{Publication, Signal};
 use crate::publisher::CodecSnapshot;
+use crate::viewer_audio::StreamAudioConfig;
 use serde_json::{Value, json};
 use std::{
     collections::{HashSet, VecDeque},
     time::{Duration, Instant},
 };
 
-/// Go waits this long for `stream.left` before it abandons the switch.
+/// Go waits this long for `stream.left` before abandoning the switch.
 pub const LEAVE_TIMEOUT: Duration = Duration::from_secs(5);
-/// Go re-arms this deadline on every viewing attempt and recovery request.
+/// Go re-arms this deadline on every attempt and recovery request.
 pub const START_TIMEOUT: Duration = Duration::from_secs(15);
 /// Two recovery requests, then the third failure ends the viewer.
 pub const MAX_RETRIES: u8 = 2;
-/// A close from the attempt we just left can arrive late. Until the new
-/// attempt has produced a signal of its own, one untagged close is ignored.
+/// Grace before ignoring an untagged close from the attempt just left.
 const STALE_CLOSE_GRACE: Duration = Duration::from_secs(5);
-/// Completed ICE generations are remembered long enough to reject stragglers,
-/// but the set stays bounded across a long viewing session.
+/// Completed ICE generations TTL and capacity bound.
 const RETIRED_UFRAG_TTL: Duration = Duration::from_secs(600);
 const RETIRED_UFRAG_CAPACITY: usize = 64;
-/// Keyframe request ids of the current attempt remembered for error routing.
-/// The decoder budget permits two per stall cycle and a long session may run
-/// several cycles, so the set is bounded instead of growing forever.
+/// Bounded keyframe request ids of the current attempt.
 const KEYFRAME_REQUEST_CAPACITY: usize = 8;
 
 mod stats;
 use stats::StatsWatch;
 
-/// Decoding capability of this build: the catalogue check before
-/// `stream.watch` and the offer profile check after it.
+/// Decoding capability checks before `stream.watch` and after the offer.
 mod codec;
 
 #[derive(Clone, Debug)]
@@ -46,7 +36,7 @@ struct Intent {
     selection: u64,
     attempt: u64,
     publication: Publication,
-    muted: bool,
+    audio: StreamAudioConfig,
 }
 
 #[derive(Clone, Debug)]
@@ -92,6 +82,10 @@ pub enum Outcome {
     Mute {
         selection: u64,
         muted: bool,
+    },
+    Audio {
+        selection: u64,
+        config: StreamAudioConfig,
     },
     Status {
         selection: u64,
@@ -205,7 +199,17 @@ impl Viewer {
     }
 
     pub fn muted(&self) -> bool {
-        self.intent.as_ref().is_some_and(|intent| intent.muted)
+        self.intent
+            .as_ref()
+            .is_some_and(|intent| intent.audio.muted)
+    }
+
+    pub fn audio_config(&self, selection: u64) -> StreamAudioConfig {
+        self.intent
+            .as_ref()
+            .filter(|i| i.selection == selection)
+            .map(|i| i.audio)
+            .unwrap_or_default()
     }
 
     /// A `stream.leave` is still waiting for its acknowledgement.
@@ -307,7 +311,7 @@ impl Viewer {
             selection,
             attempt: self.attempt,
             publication: current,
-            muted: false,
+            audio: StreamAudioConfig::default(),
         });
         self.retries = 0;
         if self.joined && self.snapshot_ready {
@@ -324,7 +328,7 @@ impl Viewer {
             selection,
             attempt: self.attempt,
             publication,
-            muted: false,
+            audio: StreamAudioConfig::default(),
         });
         self.active = None;
         self.pending_leave = None;
@@ -370,7 +374,7 @@ impl Viewer {
         if intent.selection != selection {
             return Vec::new();
         }
-        intent.muted = muted;
+        intent.audio.muted = muted;
         if self
             .active
             .as_ref()
@@ -380,6 +384,20 @@ impl Viewer {
         } else {
             Vec::new()
         }
+    }
+
+    pub fn set_audio(&mut self, selection: u64, config: StreamAudioConfig) -> Vec<Outcome> {
+        let config = config.normalized();
+        let Some(intent) = self.intent.as_mut().filter(|i| i.selection == selection) else {
+            return Vec::new();
+        };
+        intent.audio = config;
+        self.active
+            .as_ref()
+            .is_some_and(|a| a.selection == selection)
+            .then(|| Outcome::Audio { selection, config })
+            .into_iter()
+            .collect()
     }
 
     /// `stream.*` events. Signaling from an attempt that is no longer active
@@ -947,7 +965,7 @@ impl Viewer {
 
     fn start(&mut self, intent: Intent, publication: Publication, now: Instant) -> Vec<Outcome> {
         let selection = intent.selection;
-        let muted = intent.muted;
+        let muted = intent.audio.muted;
         let mut request = self.signal(
             "stream.watch",
             json!({
@@ -1117,42 +1135,37 @@ pub fn same_identity(left: &Publication, right: &Publication) -> bool {
         && left.publisher_connection_id == right.publisher_connection_id
 }
 
-/// A push event may carry an explicit watch id either inside its data or as
-/// the top-level request id. Publisher connection ids are deliberately not
-/// accepted: they identify a publisher, not one viewing attempt.
 fn explicit_watch_tag<'a>(request_id: &'a str, data: &'a Value) -> Option<&'a str> {
-    data.get("watch_id")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .or_else(|| {
-            data.get("request_id")
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-        })
+    let field = |k| {
+        data.get(k)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    };
+    field("watch_id")
+        .or_else(|| field("request_id"))
         .or_else(|| (!request_id.is_empty()).then_some(request_id))
 }
 
-/// Every tag that is present must name the current attempt. A conflicting old
-/// top-level id cannot be hidden by an empty `data`.
 fn watch_tags_match(request_id: &str, data: &Value, watch_request: &str) -> bool {
-    let tags = [
-        data.get("watch_id").and_then(Value::as_str),
-        data.get("request_id").and_then(Value::as_str),
+    let field = |k| data.get(k).and_then(Value::as_str);
+    [
+        field("watch_id"),
+        field("request_id"),
         (!request_id.is_empty()).then_some(request_id),
-    ];
-    tags.into_iter()
-        .flatten()
-        .filter(|value| !value.is_empty())
-        .all(|tag| tag == watch_request)
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|value| !value.is_empty())
+    .all(|tag| tag == watch_request)
 }
 
 fn sdp_ufrags(sdp: &str) -> Vec<String> {
     let mut ufrags = Vec::new();
     for line in sdp.replace("\r\n", "\n").lines() {
-        if let Some(ufrag) = line.strip_prefix("a=ice-ufrag:") {
-            if !ufrags.iter().any(|value| value == ufrag) {
-                ufrags.push(ufrag.to_owned());
-            }
+        if let Some(ufrag) = line.strip_prefix("a=ice-ufrag:")
+            && !ufrags.iter().any(|value| value == ufrag)
+        {
+            ufrags.push(ufrag.to_owned());
         }
     }
     ufrags
@@ -1169,17 +1182,14 @@ fn candidate_ufrag(candidate: &str) -> Option<&str> {
 }
 
 pub fn request_number(request_id: &str) -> Option<u64> {
-    request_id
-        .strip_prefix("native-stream-")
-        .and_then(|number| number.parse::<u64>().ok())
+    request_id.strip_prefix("native-stream-")?.parse().ok()
 }
 
-/// Reasons that end the viewer for good instead of one bounded recovery.
 pub fn final_close(reason: &str) -> bool {
-    let reason = reason.to_lowercase();
+    let r = reason.to_lowercase();
     ["permission", "access", "stopped", "replaced", "e2ee"]
         .iter()
-        .any(|needle| reason.contains(needle))
+        .any(|n| r.contains(n))
 }
 
 #[cfg(test)]

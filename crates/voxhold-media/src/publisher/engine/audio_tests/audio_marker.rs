@@ -3,8 +3,15 @@
 //! A constant tone proves that a frequency is present, not how many times it
 //! is present. These markers are short impulse-like sine bursts with known
 //! positions; the counter finds the burst envelope at the marker frequency and
-//! returns one peak per audible copy. The module is test-only and keeps the
-//! fixtures short and synthetic: no device, no server and no recorded audio.
+//! returns one peak per *separated* copy. An in-phase copy has no valley and is
+//! measured by the energy comparison in the tests instead. The module is
+//! test-only and keeps the fixtures short and synthetic: no device, no server
+//! and no recorded audio.
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use crate::system_audio::{AudioProducer, BLOCK_FRAMES, BLOCK_SAMPLES, CHANNELS, SAMPLE_RATE};
 
@@ -55,24 +62,57 @@ impl Burst {
 
 /// A producer that plays a fixed burst script and then silence. Two bursts at
 /// the same frequency are two copies of one marker, at known offsets.
+///
+/// A gated producer stays silent, without advancing its timeline, until the
+/// decoder reader confirms that the `NativeAudioStream` exists. The script then
+/// starts at its prelude regardless of how slowly the answer/`on_track` path
+/// took, so the first burst cannot be lost to startup.
 pub(crate) struct MarkerProducer {
     bursts: Vec<Burst>,
     frame: u64,
     max_ms: u32,
+    gate: Option<Arc<AtomicBool>>,
 }
 
 impl MarkerProducer {
+    /// Create an immediately active producer for synchronous mixer tests.
     pub(crate) fn new(bursts: Vec<Burst>, max_ms: u32) -> Self {
         Self {
             bursts,
             frame: 0,
             max_ms,
+            gate: None,
         }
+    }
+
+    /// Create a producer that starts only after the returned gate is set by
+    /// the decoder reader. The script stays silent and its timeline stays at
+    /// zero until then.
+    pub(crate) fn gated(bursts: Vec<Burst>, max_ms: u32) -> (Self, Arc<AtomicBool>) {
+        let gate = Arc::new(AtomicBool::new(false));
+        (
+            Self {
+                bursts,
+                frame: 0,
+                max_ms,
+                gate: Some(gate.clone()),
+            },
+            gate,
+        )
     }
 }
 
 impl AudioProducer for MarkerProducer {
     fn next_block(&mut self) -> Option<Vec<i16>> {
+        // Not started yet: keep the timeline at zero so the prelude is measured
+        // from the moment the decoder is actually listening.
+        if self
+            .gate
+            .as_ref()
+            .is_some_and(|gate| !gate.load(Ordering::Acquire))
+        {
+            return Some(vec![0_i16; BLOCK_SAMPLES]);
+        }
         let start = self.frame * u64::from(BLOCK_FRAMES as u32);
         let block_ms = start * 1000 / u64::from(SAMPLE_RATE);
         self.frame += 1;
@@ -112,16 +152,27 @@ pub(crate) struct Copies {
     pub(crate) starts_ms: Vec<u32>,
 }
 
-const WINDOW_MS: u32 = 20;
+const WINDOW_MS: u32 = 10;
 const HOP_MS: u32 = 5;
-/// Two peaks closer than this belong to one burst. It is larger than the
-/// window so a single marker cannot be counted twice, and smaller than the
-/// deliberate copy offset used by the caller.
-const MERGE_MS: u32 = 60;
+/// A window counts as a marker only if its power is at least this fraction of
+/// the strongest window. At 15 % an attenuated copy (half amplitude, a quarter
+/// of the power) is still above the floor while leakage from an unrelated
+/// frequency stays far below it.
+const THRESHOLD_RATIO: f64 = 0.15;
+/// Two candidate peaks belong to one burst unless the power between them drops
+/// below this fraction of the weaker peak for long enough. A single burst has a
+/// broad plateau with no dip, and an in-phase copy within one period produces no
+/// dip at all; a close copy that is separated by silence has a valley near zero.
+const VALLEY_RATIO: f64 = 0.2;
+/// A decoded burst can lose one Opus frame in the middle (a 5 ms hole). Only a
+/// low-power valley at least this wide splits one marker into two copies.
+const MIN_GAP_MS: u32 = 15;
 
 /// Count bursts of `frequency` in decoded mono PCM. The threshold is relative
 /// to the strongest window, so the absolute Opus gain does not matter; silence
-/// has no peak at all.
+/// has no peak at all. Peaks are split by a valley, not by a fixed distance, so
+/// a short copy separated by a real gap is two bursts while a plateau (or an
+/// in-phase copy) is one.
 pub(crate) fn count_bursts(samples: &[i16], frequency: f64) -> Copies {
     let window = (u64::from(SAMPLE_RATE) * u64::from(WINDOW_MS) / 1000) as usize;
     let hop = (u64::from(SAMPLE_RATE) * u64::from(HOP_MS) / 1000) as usize;
@@ -150,9 +201,10 @@ pub(crate) fn count_bursts(samples: &[i16], frequency: f64) -> Copies {
     if max <= 1.0e-9 {
         return Copies::default();
     }
-    let threshold = max * 0.25;
-    let radius = (MERGE_MS / HOP_MS) as usize;
-    let mut peaks: Vec<(u32, f64)> = Vec::new();
+    let threshold = max * THRESHOLD_RATIO;
+    // Local maxima one hop apart. A flat plateau yields several equal
+    // candidates; the valley merge below collapses them again.
+    let mut peaks: Vec<(usize, f64)> = Vec::new();
     for (index, (power, energy)) in windows.iter().copied().enumerate() {
         // A tone must dominate its own window. Without this check, leakage from
         // another marker frequency becomes a "copy" when this frequency is
@@ -160,26 +212,41 @@ pub(crate) fn count_bursts(samples: &[i16], frequency: f64) -> Copies {
         if power < threshold || energy <= 1.0e-9 || power / energy < 0.10 {
             continue;
         }
-        let low = index.saturating_sub(radius);
-        let high = (index + radius + 1).min(windows.len());
-        if windows[low..high].iter().any(|(other, _)| *other > power) {
+        let low = index.saturating_sub(1);
+        let high = (index + 2).min(windows.len());
+        if windows[low..high]
+            .iter()
+            .any(|(other, _)| *other > power + 1.0e-12)
+        {
             continue;
         }
-        let center = index as u32 * HOP_MS + WINDOW_MS / 2;
-        peaks.push((center, power));
+        peaks.push((index, power));
     }
-    peaks.sort_by_key(|(at, _)| *at);
     let mut merged: Vec<(u32, f64)> = Vec::new();
-    for (at, power) in peaks {
-        match merged.last_mut() {
-            Some((last_at, last_power)) if at.saturating_sub(*last_at) <= MERGE_MS => {
-                if power > *last_power + 1.0e-9 {
-                    *last_at = at;
-                    *last_power = power;
+    let mut previous: Option<usize> = None;
+    for (index, power) in peaks {
+        if let Some(prev) = previous {
+            let weaker = power.min(merged.last().map(|(_, value)| *value).unwrap_or(0.0));
+            let floor = weaker * VALLEY_RATIO;
+            let low = windows[prev + 1..index]
+                .iter()
+                .filter(|(value, _)| *value < floor)
+                .count() as u32
+                * HOP_MS;
+            if low < MIN_GAP_MS {
+                // One burst with a broad top (or a one-frame dropout): keep the
+                // stronger centre.
+                if let Some(last) = merged.last_mut() {
+                    if power > last.1 {
+                        *last = (index as u32 * HOP_MS + WINDOW_MS / 2, power);
+                    }
                 }
+                previous = Some(index);
+                continue;
             }
-            _ => merged.push((at, power)),
         }
+        merged.push((index as u32 * HOP_MS + WINDOW_MS / 2, power));
+        previous = Some(index);
     }
     Copies {
         count: merged.len(),
@@ -210,14 +277,31 @@ pub(crate) fn rms(samples: &[i16]) -> f64 {
     if samples.is_empty() {
         return 0.0;
     }
-    let energy: f64 = samples
+    (energy(samples) / samples.len() as f64).sqrt()
+}
+
+/// Sum of squared samples in the 0..=1 scale. Unlike a time-window metric it
+/// does not need the decoded copy to be aligned with the rendered reference:
+/// silence adds almost nothing, so the ratio of two runs measures the copy.
+pub(crate) fn energy(samples: &[i16]) -> f64 {
+    samples
         .iter()
         .map(|sample| {
             let value = f64::from(*sample) / 32_768.0;
             value * value
         })
-        .sum();
-    (energy / samples.len() as f64).sqrt()
+        .sum()
+}
+
+/// Strongest non-overlapping window RMS. A dropped Opus frame removes some
+/// samples but leaves several steady windows in a burst, so this ratio is more
+/// robust than total energy for an in-phase copy.
+pub(crate) fn peak_window_rms(samples: &[i16], window_ms: u32) -> f64 {
+    let window = (u64::from(SAMPLE_RATE) * u64::from(window_ms) / 1000) as usize;
+    if window == 0 {
+        return 0.0;
+    }
+    samples.chunks(window).map(rms).fold(0.0_f64, f64::max)
 }
 
 /// Render a script to mono PCM without any codec. Used to calibrate the
@@ -262,6 +346,50 @@ mod tests {
         assert!(
             counted.starts_ms[0].abs_diff(120) <= 25 && counted.starts_ms[1].abs_diff(620) <= 25,
             "both copy offsets are reported: {counted:?}"
+        );
+    }
+
+    #[test]
+    fn a_close_copy_separated_by_silence_and_an_attenuated_copy_are_counted() {
+        // 30 ms bursts leave a 20 ms valley, so a 50 ms copy is two bursts even
+        // though 50 ms is exactly in phase at 400 Hz.
+        let copy = render_mono(
+            &[
+                Burst::new(100, 30, 400.0, 0.08),
+                Burst::new(150, 30, 400.0, 0.08),
+            ],
+            400,
+        );
+        let counted = count_bursts(&copy, 400.0);
+        assert_eq!(
+            counted.count, 2,
+            "a 50 ms copy separated by silence is two bursts: {counted:?}"
+        );
+
+        // A half-amplitude copy carries a quarter of the power; the relative
+        // threshold must still find it.
+        let attenuated = render_mono(
+            &[
+                Burst::new(100, 30, 400.0, 0.08),
+                Burst::new(150, 30, 400.0, 0.04),
+            ],
+            400,
+        );
+        let counted = count_bursts(&attenuated, 400.0);
+        assert_eq!(counted.count, 2, "an attenuated copy: {counted:?}");
+
+        // A burst at another marker frequency is not a copy of this one.
+        let other = render_mono(
+            &[
+                Burst::new(100, 30, 400.0, 0.08),
+                Burst::new(150, 30, 2000.0, 0.08),
+            ],
+            400,
+        );
+        assert_eq!(
+            count_bursts(&other, 400.0).count,
+            1,
+            "leakage from the 2 kHz marker must not count"
         );
     }
 

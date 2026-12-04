@@ -101,6 +101,15 @@ impl VoicePanel {
         let mut ring = Vec::new();
         if self.has_audio() {
             ring.push(("stream-audio", self.player_actions[0].clone()));
+            if self.stream_audio.popover_open {
+                ring.push(("stream-audio-slider", self.player_actions[10].clone()));
+                if self.stream_audio.mode == voxhold_media::ViewerAudioMode::MutedOnFailure {
+                    ring.push((
+                        "stream-audio-allow-adm-100",
+                        self.player_actions[11].clone(),
+                    ));
+                }
+            }
         }
         ring.push(("stream-exit-full", self.player_actions[1].clone()));
         ring
@@ -299,6 +308,14 @@ impl VoicePanel {
                 self.toggle_stream_mute(cx);
                 true
             }
+            Some("stream-audio-badge") => {
+                self.toggle_stream_audio_popover(cx);
+                true
+            }
+            Some("stream-audio-allow-adm-100") => {
+                self.allow_stream_adm_100(cx);
+                true
+            }
             Some("pip-settings") => self.pip_toggle_settings(window, cx),
             Some("pip-close") => {
                 self.pip_close_role(window, cx);
@@ -337,6 +354,9 @@ impl VoicePanel {
     /// Drop panel/tab state that no longer has a surface, and return focus
     /// from a settings dialog that just closed.
     pub(super) fn sync_pip(&mut self, window: &mut Window) {
+        if !self.viewer_in_room() && !self.fullscreen_player() {
+            self.stream_audio.popover_open = false;
+        }
         if !self.pip_active() {
             self.pip_settings = false;
             self.pip_restore_focus = false;
@@ -376,7 +396,7 @@ impl VoicePanel {
         }
     }
 
-    fn pip_panel_button(
+    pub(super) fn pip_panel_button(
         &self,
         id: &'static str,
         label: String,
@@ -390,7 +410,7 @@ impl VoicePanel {
         let mut button = div()
             .id(id)
             .debug_selector(move || format!("{selector}").into())
-            .h(px(26.))
+            .h(px(22.))
             .w_full()
             .rounded(px(7.))
             .border_1()
@@ -445,7 +465,7 @@ impl VoicePanel {
         let settings = local(geometry.settings);
         let close = local(geometry.close);
         let corner = local(geometry.corner);
-        let panel_rect = local(geometry.panel);
+        let panel_rect = picture;
 
         let image = match role {
             PipRole::Viewer => self.frame.clone(),
@@ -464,7 +484,14 @@ impl VoicePanel {
             .w(px(picture.w))
             .h(px(picture.h))
             .overflow_hidden()
-            .bg(rgb(0x080808));
+            .bg(rgb(0x080808))
+            .on_click(
+                cx.listener(move |panel, event: &gpui::ClickEvent, window, _| {
+                    if role == PipRole::Viewer && event.click_count() == 2 {
+                        panel.player_double_click(window);
+                    }
+                }),
+            );
         if let Some(image) = image {
             picture_div = picture_div.child(
                 img(image)
@@ -491,21 +518,36 @@ impl VoicePanel {
                     .child(status),
             );
         }
+        if role == PipRole::Viewer {
+            if let Some(chip) = self.pip_adm_fallback_chip(cx) {
+                picture_div = picture_div.child(chip);
+            }
+        }
 
-        let mut card = div()
-            .id("stream-pip")
-            .debug_selector(|| "voice-pip".into())
-            .key_context("VoiceRoom")
-            .track_focus(&self.focus)
-            .absolute()
-            .left(px(player.x))
-            .top(px(player.y))
-            .w(px(player.w))
-            .h(px(player.h))
-            .rounded(px(12.))
-            .bg(rgb(c.surface))
-            .border_1()
-            .border_color(rgb(c.line))
+        let show_fullscreen_button = role == PipRole::Viewer && self.player_open;
+        let header_w = if show_fullscreen_button {
+            (header.w - 24.).max(0.)
+        } else {
+            header.w
+        };
+        let mut card = self
+            .attach_player_drag_handlers(
+                div()
+                    .id("stream-pip")
+                    .debug_selector(|| "voice-pip".into())
+                    .key_context("VoiceRoom")
+                    .track_focus(&self.focus)
+                    .absolute()
+                    .left(px(player.x))
+                    .top(px(player.y))
+                    .w(px(player.w))
+                    .h(px(player.h))
+                    .rounded(px(12.))
+                    .bg(rgb(c.surface))
+                    .border_1()
+                    .border_color(rgb(c.line)),
+                cx,
+            )
             .child(
                 div()
                     .id("pip-header")
@@ -513,7 +555,7 @@ impl VoicePanel {
                     .absolute()
                     .left(px(header.x))
                     .top(px(header.y))
-                    .w(px(header.w))
+                    .w(px(header_w))
                     .h(px(header.h))
                     .flex()
                     .items_center()
@@ -538,6 +580,31 @@ impl VoicePanel {
                             .child(title),
                     ),
             )
+            .when(show_fullscreen_button, |card| {
+                card.child(
+                    div()
+                        .id("pip-fullscreen")
+                        .debug_selector(|| "pip-fullscreen".into())
+                        .occlude()
+                        .absolute()
+                        .left(px((player.w - 26.).max(0.)))
+                        .top(px(4.))
+                        .w(px(22.))
+                        .h(px(22.))
+                        .rounded(px(5.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(
+                            cx.listener(|panel, _, window, _| {
+                                panel.player_toggle_fullscreen(window)
+                            }),
+                        )
+                        .child(img("icons/maximize.svg").w(px(12.)).h(px(12.))),
+                )
+            })
             .child(picture_div);
 
         if tabs {
@@ -659,11 +726,10 @@ impl VoicePanel {
         card = card.child(settings_button).child(close_button);
 
         if self.pip_settings && role == PipRole::Viewer {
-            let audio = self.has_audio();
-            let muted = self.stream_muted;
             let mut panel = div()
                 .id("pip-settings-panel")
                 .debug_selector(|| "pip-settings-panel".into())
+                .occlude()
                 .absolute()
                 .left(px(panel_rect.x + 6.))
                 .top(px(panel_rect.y + 6.))
@@ -673,48 +739,34 @@ impl VoicePanel {
                 .bg(gpui::rgba(0x101010f2))
                 .border_1()
                 .border_color(rgb(c.line))
-                .p(px(8.))
+                .p(px(5.))
                 .flex()
                 .flex_col()
-                .gap(px(6.))
+                .gap(px(3.))
                 .child(
                     div()
                         .text_size(px(10.))
                         .text_color(rgb(c.muted))
                         .child("Настройки просмотра"),
                 );
-            if audio {
-                // The same mute path as the room player. It changes only this
-                // viewer's output, never the publication's own sound.
-                panel = panel.child(self.pip_panel_button(
-                    "pip-settings-audio",
-                    if muted {
-                        "Звук: выключен".into()
-                    } else {
-                        "Звук: включён".into()
-                    },
-                    false,
-                    6,
-                    cx,
-                ));
-            } else {
-                // No audio track: the honest available action is the full
-                // screen picture, not a dead volume control.
-                panel = panel.child(self.pip_panel_button(
+            for element in self.pip_audio_controls(cx) {
+                panel = panel.child(element);
+            }
+            panel = panel
+                .child(self.pip_panel_button(
                     "pip-settings-fullscreen",
                     "На весь экран".into(),
                     false,
                     7,
                     cx,
+                ))
+                .child(self.pip_panel_button(
+                    "pip-settings-leave",
+                    "Выйти из просмотра".into(),
+                    true,
+                    8,
+                    cx,
                 ));
-            }
-            panel = panel.child(self.pip_panel_button(
-                "pip-settings-leave",
-                "Выйти из просмотра".into(),
-                true,
-                8,
-                cx,
-            ));
             card = card.child(panel);
         }
 

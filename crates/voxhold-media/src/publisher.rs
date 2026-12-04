@@ -222,6 +222,7 @@ pub struct Publisher {
     deadline: Option<Instant>,
     stop_deadline: Option<Instant>,
     status: String,
+    audio_notice: Option<String>,
     error: Option<String>,
     stats: Option<engine::PublishStats>,
     /// Picker ids at or below this number belong to a session that already
@@ -269,6 +270,7 @@ impl Publisher {
             deadline: None,
             stop_deadline: None,
             status: String::new(),
+            audio_notice: None,
             error: None,
             stats: None,
             stale_before: 0,
@@ -404,7 +406,11 @@ impl Publisher {
         self.bitrate_deadline = None;
         // Keep the confirmed live request. If the new attempt fails locally
         // after the old stream was stopped, it is restored once.
-        self.rollback = self.request.clone();
+        self.rollback = self
+            .confirmed
+            .as_ref()
+            .map(Confirmed::request)
+            .or_else(|| self.request.clone());
         self.rollback_used = false;
         self.preflighting = false;
         self.pending_restart = Some(request);
@@ -671,6 +677,25 @@ impl Publisher {
                 cpu_available,
             } => self.on_encoder_lost(&message, cpu_available, now),
             EngineEvent::EncoderOpened(identity) => self.on_encoder_opened(identity, now),
+            EngineEvent::AudioNotice(message) => {
+                if message.is_empty() {
+                    self.audio_notice = None;
+                    if self.phase == Phase::Live {
+                        self.status = "В эфире".into();
+                        return vec![Outcome::State(self.sharing())];
+                    }
+                    return Vec::new();
+                }
+                // A local audio boundary is not an attempt failure: keep the
+                // track and the phase, and show the notice while live.
+                self.audio_notice = Some(message.clone());
+                if self.phase == Phase::Live {
+                    self.status = message;
+                    vec![Outcome::State(self.sharing())]
+                } else {
+                    Vec::new()
+                }
+            }
             EngineEvent::Error(message) => self.fail_local(&message, now),
             EngineEvent::Closed => self.fail_local("Соединение трансляции закрыто.", now),
         }
@@ -922,7 +947,10 @@ impl Publisher {
         }
         self.phase = Phase::Live;
         self.deadline = None;
-        self.status = "В эфире".into();
+        self.status = self
+            .audio_notice
+            .clone()
+            .unwrap_or_else(|| "В эфире".into());
         // Only an attempt that really reached the air becomes the confirmed
         // configuration. A preflight or an in-flight restart never does. The
         // audio flag is the track the engine actually opened, not merely the
@@ -965,6 +993,7 @@ impl Publisher {
         }
         self.phase = Phase::Failed;
         self.status = message.to_owned();
+        self.audio_notice = None;
         self.error = Some(message.to_owned());
         self.cpu_fallback = cpu_fallback;
         self.hardware = None;
@@ -1023,6 +1052,7 @@ impl Publisher {
         self.stop_deadline = None;
         self.stats = None;
         self.error = None;
+        self.audio_notice = None;
         self.restarting = false;
         self.preflighting = false;
         self.pending_bitrate = None;
@@ -1069,6 +1099,7 @@ impl Publisher {
         self.deadline = None;
         self.stop_deadline = None;
         self.status.clear();
+        self.audio_notice = None;
         self.error = None;
         self.stats = None;
         self.cpu_fallback = None;
@@ -1095,6 +1126,9 @@ mod live_change;
 pub mod preflight;
 mod reason;
 mod recovery;
+
+#[cfg(test)]
+mod plan_audio_test_support;
 
 #[cfg(test)]
 mod tests;

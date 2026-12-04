@@ -80,6 +80,23 @@ pub(crate) fn menu_action(command: usize) -> Option<TrayAction> {
     }
 }
 
+/// Decode registered window messages handled by `tray_proc` (`TaskbarCreated`
+/// and secondary single-instance activation).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn window_message_action(
+    msg: u32,
+    taskbar_msg: u32,
+    activate_msg: u32,
+) -> Option<TrayAction> {
+    if taskbar_msg != 0 && msg == taskbar_msg {
+        Some(TrayAction::Restore)
+    } else if activate_msg != 0 && msg == activate_msg {
+        Some(TrayAction::Open)
+    } else {
+        None
+    }
+}
+
 static CHANNEL: OnceLock<UnboundedSender<TrayAction>> = OnceLock::new();
 static RECEIVER: OnceLock<Mutex<Option<UnboundedReceiver<TrayAction>>>> = OnceLock::new();
 
@@ -145,6 +162,9 @@ impl Voxhold {
             // The icon must not appear until the window procedure is live:
             // otherwise the cross would hide the window with no way back.
             let proc_installed = install_window_proc(hwnd);
+            if proc_installed && !self.quitting {
+                crate::single_instance::publish_process_window(hwnd);
+            }
             self.notification_tray.set_proc_available(proc_installed);
             register_tray_after_proc(&mut self.notification_tray, hwnd, proc_installed);
             if self.notification_tray.is_registered() {
@@ -283,10 +303,13 @@ impl Voxhold {
     /// an already visible and active window is a no-op, so a duplicate tray
     /// click cannot pull focus from another application.
     pub(super) fn show_main_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !needs_show(self.hidden_to_tray, self.window_active) {
+        if self.quitting {
             return;
         }
         let hwnd = window_hwnd(window);
+        if !needs_show(self.hidden_to_tray, self.window_active) && !is_window_iconic(hwnd) {
+            return;
+        }
         show_window(hwnd);
         if !cfg!(test) {
             window.activate_window();
@@ -339,6 +362,9 @@ impl Voxhold {
     pub(super) fn finish_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.quitting = true;
         let hwnd = window_hwnd(window);
+        if !cfg!(test) {
+            crate::single_instance::clear_process_window();
+        }
         // Retirement is permanent: a late balloon or `TaskbarCreated` queued
         // behind the close must not recreate an icon after `NIM_DELETE`.
         self.notification_tray.shut_down(hwnd);
@@ -564,10 +590,11 @@ unsafe extern "system" fn tray_proc(
         return 0;
     }
     let taskbar = taskbar_created_message();
-    if taskbar != 0 && msg == taskbar {
-        // Explorer restarted: the old icon is gone with it. Ask the UI task
-        // to re-register; a failure there restores the hidden window.
-        post(TrayAction::Restore);
+    let activate = crate::single_instance::process_activate_msg();
+    if let Some(action) = window_message_action(msg, taskbar, activate) {
+        // `TaskbarCreated` re-registers the icon; `activate_msg` from a
+        // secondary launch brings the existing window forward.
+        post(action);
         return 0;
     }
     if msg == WM_NCDESTROY {
@@ -575,6 +602,7 @@ unsafe extern "system" fn tray_proc(
             let _ = RemoveWindowSubclass(hwnd, Some(tray_proc), SUBCLASS_ID);
         }
         clear_proc_hwnd(hwnd as isize);
+        crate::single_instance::clear_process_window_if(hwnd as isize);
         // The icon outlives this message only as a stale flag. Invalidate it
         // on the UI task; a closed channel simply drops the notification.
         post(TrayAction::WindowGone(hwnd as isize));
@@ -681,6 +709,16 @@ fn is_foreground_window(hwnd: isize) -> bool {
 
 #[cfg(any(not(windows), test))]
 fn is_foreground_window(_hwnd: isize) -> bool {
+    false
+}
+
+#[cfg(all(windows, not(test)))]
+fn is_window_iconic(hwnd: isize) -> bool {
+    hwnd != 0 && unsafe { IsIconic(hwnd.null()) != 0 }
+}
+
+#[cfg(any(not(windows), test))]
+fn is_window_iconic(_hwnd: isize) -> bool {
     false
 }
 
@@ -811,3 +849,7 @@ mod tests {
         assert_eq!(point_from_wparam(0), Some((0, 0)));
     }
 }
+
+#[cfg(test)]
+#[path = "tray_tests.rs"]
+mod tray_tests;

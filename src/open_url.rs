@@ -4,23 +4,29 @@
 
 use url::Url;
 
-/// Whether the href may be opened by the shell.
-pub fn openable(href: &str) -> bool {
-    let Ok(url) = Url::parse(href) else {
-        return false;
-    };
-    matches!(url.scheme(), "http" | "https")
+/// Parse an http/https URL with a non-empty host and no embedded credentials.
+fn parse_openable_url(href: &str) -> Option<Url> {
+    let url = Url::parse(href).ok()?;
+    let valid = matches!(url.scheme(), "http" | "https")
         && url.username().is_empty()
         && url.password().is_none()
-        && url.host_str().is_some_and(|host| !host.is_empty())
+        && url.host_str().is_some_and(|host| !host.is_empty());
+    valid.then_some(url)
+}
+
+/// Whether the href may be opened by the shell.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn openable(href: &str) -> bool {
+    parse_openable_url(href).is_some()
 }
 
 /// Open the link in the default browser. The error text matches Go and never
 /// contains the URL.
 pub fn open(href: &str) -> Result<(), String> {
-    if !openable(href) {
+    let Some(url) = parse_openable_url(href) else {
         return Err("Не удалось открыть ссылку.".into());
-    }
+    };
+    let canonical = url.as_str();
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -41,7 +47,7 @@ pub fn open(href: &str) -> Result<(), String> {
             value.encode_wide().chain(std::iter::once(0)).collect()
         };
         let operation = wide(std::ffi::OsStr::new("open"));
-        let target = wide(std::ffi::OsStr::new(href));
+        let target = wide(std::ffi::OsStr::new(canonical));
         let result = unsafe {
             ShellExecuteW(
                 std::ptr::null_mut(),
@@ -61,7 +67,7 @@ pub fn open(href: &str) -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
-        let _ = href;
+        let _ = canonical;
         Err("Не удалось открыть ссылку.".into())
     }
 }
@@ -80,5 +86,12 @@ mod tests {
         assert!(!openable("/relative/path"));
         assert!(!openable(""));
         assert!(!openable("https://"));
+        assert!(!openable("https://user:pass@example.com/a"));
+    }
+
+    #[test]
+    fn canonical_url_strips_whitespace_and_control_chars() {
+        let parsed = parse_openable_url("  https://example.com/a\t?q=1\n ").unwrap();
+        assert_eq!(parsed.as_str(), "https://example.com/a?q=1");
     }
 }

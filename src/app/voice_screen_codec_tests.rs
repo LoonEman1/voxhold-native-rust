@@ -528,9 +528,12 @@ async fn a_picker_start_sends_the_selected_explicit_codec(cx: &mut TestAppContex
     visual.simulate_keystrokes("enter");
     let requests = visual
         .update(|_window, app| voice.update(app, |panel, _| panel.test_take_screen_requests()));
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    let (kind, picker, request) = &requests[0];
+    assert_eq!((*kind, *picker), ("publish", 7));
     assert_eq!(
-        requests,
-        vec![("publish", 7, Some(Codec::Vp9))],
+        request.as_ref().map(|request| request.codec),
+        Some(Codec::Vp9),
         "a picker Start must publish the codec the dialog shows"
     );
 }

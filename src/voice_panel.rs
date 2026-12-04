@@ -109,6 +109,8 @@ pub struct VoicePanel {
     status: String,
     error: String,
     controls: Controls,
+    /// Applied endpoint report: outer `None` = no report, inner `None` = default.
+    applied_output: Option<Option<String>>,
     /// Saved room output percentage. The ADM path sends `None`; the software
     /// mixer and an unknown path keep the stored value.
     saved_output_gain: Option<f64>,
@@ -195,7 +197,7 @@ pub struct VoicePanel {
     /// Audio-output notice for the player. Unlike a stream failure it keeps the
     /// decoded picture and the call alive.
     stream_audio_error: String,
-    stream_muted: bool,
+    stream_audio: player_audio::PlayerAudioState,
     /// Monotonic selection id. Every frame and status is tagged with it so a
     /// late update from A can never touch the player showing B.
     stream_selection: u64,
@@ -351,6 +353,7 @@ impl VoicePanel {
             error: String::new(),
             saved_output_gain: controls.output_gain,
             controls,
+            applied_output: None,
             applied_audio: None,
             self_muted: false,
             server_muted: false,
@@ -390,7 +393,7 @@ impl VoicePanel {
             stream_status: String::new(),
             stream_error: String::new(),
             stream_audio_error: String::new(),
-            stream_muted: false,
+            stream_audio: player_audio::PlayerAudioState::default(),
             stream_selection: 0,
             watching_selection: None,
             stream_connected: false,
@@ -418,7 +421,7 @@ impl VoicePanel {
             screen_focus: (0..3).map(|_| cx.focus_handle()).collect(),
             picker_focus: (0..32).map(|_| cx.focus_handle()).collect(),
             member_focus: (0..16).map(|_| cx.focus_handle()).collect(),
-            player_actions: (0..9).map(|_| cx.focus_handle()).collect(),
+            player_actions: (0..13).map(|_| cx.focus_handle()).collect(),
             room_size: (0.0, 0.0),
             scale: 1.0,
             room_scroll: 0.0,
@@ -592,8 +595,11 @@ impl VoicePanel {
         }
     }
 
-    pub fn set_room_size(&mut self, width: f32, height: f32) {
-        self.room_size = (width.max(1.0), height.max(1.0));
+    pub fn set_room_size(&mut self, width: f32, height: f32) -> bool {
+        let next = (width.max(1.0), height.max(1.0));
+        let changed = self.room_size != next;
+        self.room_size = next;
+        changed
     }
 
     #[cfg(test)]
@@ -794,6 +800,7 @@ impl VoicePanel {
         self.close_player(window);
         self.reset_screen(window);
         self.call_channel = 0;
+        self.ptt_blocked = false;
         // A failed refresh or an explicit leave ends the flight without a
         // `token_rotated`; the next call must not inherit a stale gate.
         self.rotation_in_flight = false;
@@ -1017,7 +1024,6 @@ impl VoicePanel {
         self.clear_player_frame(window);
         self.watching = Some(publication.clone());
         self.watching_selection = Some(selection);
-        self.stream_muted = false;
         self.last_frame_at = None;
         // One ticker belongs to one player. A repeated watch replaces it; the
         // old task sees the moved epoch and stops at its next wake.
@@ -1026,18 +1032,9 @@ impl VoicePanel {
         if let Some(handle) = &self.handle {
             handle.watch_stream(selection, publication);
         }
+        self.begin_watch_audio(selection);
         self.wake.notify_one();
         cx.notify();
-    }
-
-    #[cfg(test)]
-    pub fn stream_muted(&self) -> bool {
-        self.stream_muted
-    }
-
-    #[cfg(test)]
-    pub fn player_open(&self) -> bool {
-        self.player_open
     }
 
     /// The sidebar dock renders outside the room pane, but its focus handles
@@ -1182,6 +1179,7 @@ mod pip;
 #[cfg(test)]
 pub(crate) use pip::PipRole;
 mod player;
+mod player_audio;
 mod player_frame;
 mod screen_share;
 use screen_share::ScreenShareUi;

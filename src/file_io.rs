@@ -106,7 +106,7 @@ impl Drop for PartFile {
 /// Go `replaceDownloadedFile`: `MoveFileEx(MOVEFILE_REPLACE_EXISTING)` on
 /// Windows so an existing target is replaced in one step.
 #[cfg(windows)]
-fn replace_file(part: &Path, target: &Path) -> std::io::Result<()> {
+pub(crate) fn replace_file(part: &Path, target: &Path) -> std::io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
 
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
@@ -148,20 +148,130 @@ fn replace_file(part: &Path, target: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(windows))]
-fn replace_file(part: &Path, target: &Path) -> std::io::Result<()> {
+pub(crate) fn replace_file(part: &Path, target: &Path) -> std::io::Result<()> {
     std::fs::rename(part, target)
+}
+
+/// Write `data` to a unique sibling temporary file in `path`'s directory,
+/// flush/sync it, and atomically replace `path` via [`replace_file`]. A failed
+/// write or replace removes the temporary file and leaves `path` untouched.
+pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let dir = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "target has no file name")
+        })?;
+    let mut attempt = 0u32;
+    let temp = loop {
+        let candidate = dir.join(format!(".{name}.{}.{attempt}.tmp", std::process::id()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(data).and_then(|_| file.sync_all()) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(error);
+                }
+                break candidate;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                attempt += 1;
+                if attempt > 16 {
+                    return Err(error);
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    let result = replace_file(&temp, path);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
+}
+
+const MAX_FILE_NAME_CHARS: usize = 180;
+const MAX_EXTENSION_CHARS: usize = 16;
+
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn cap_file_name_length(name: &str) -> String {
+    if name.chars().count() <= MAX_FILE_NAME_CHARS {
+        return name.to_string();
+    }
+    if let Some((stem, ext)) = name.rsplit_once('.') {
+        let ext_chars = ext.chars().count();
+        if !stem.is_empty()
+            && !ext.is_empty()
+            && ext_chars <= MAX_EXTENSION_CHARS
+            && 1 + ext_chars < MAX_FILE_NAME_CHARS
+        {
+            let stem_budget = MAX_FILE_NAME_CHARS - 1 - ext_chars;
+            let truncated_stem: String = stem.chars().take(stem_budget).collect();
+            let trimmed_stem =
+                truncated_stem.trim_end_matches(|ch: char| ch == '.' || ch.is_whitespace());
+            let final_stem = if trimmed_stem.is_empty() {
+                "attachment"
+            } else {
+                trimmed_stem
+            };
+            return format!("{final_stem}.{ext}");
+        }
+    }
+    let truncated: String = name.chars().take(MAX_FILE_NAME_CHARS).collect();
+    let trimmed = truncated.trim_end_matches(|ch: char| ch == '.' || ch.is_whitespace());
+    if trimmed.is_empty() {
+        "attachment".into()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Sanitize a server-provided filename into one path component. The user still
 /// chooses the directory in the save dialog.
 pub fn safe_file_name(name: &str) -> String {
-    let base = name
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(name)
-        .trim()
-        .trim_matches('.')
-        .to_string();
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
     let cleaned: String = base
         .chars()
         .map(|ch| match ch {
@@ -170,10 +280,20 @@ pub fn safe_file_name(name: &str) -> String {
             other => other,
         })
         .collect();
-    if cleaned.is_empty() {
+    let trimmed = cleaned.trim_matches(|ch: char| ch == '.' || ch.is_whitespace());
+    if trimmed.is_empty() {
+        return "attachment".into();
+    }
+    let safe = if is_windows_reserved_name(trimmed) {
+        format!("_{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    let capped = cap_file_name_length(&safe);
+    if capped.is_empty() || is_windows_reserved_name(&capped) {
         "attachment".into()
     } else {
-        cleaned
+        capped
     }
 }
 
@@ -305,5 +425,80 @@ mod tests {
         assert_eq!(safe_file_name("C:\\tmp\\photo.png"), "photo.png");
         assert_eq!(safe_file_name("a:b?c*"), "a_b_c_");
         assert_eq!(safe_file_name("   "), "attachment");
+        assert_eq!(safe_file_name("..."), "attachment");
+    }
+
+    #[test]
+    fn windows_reserved_device_names_are_rejected() {
+        for reserved in [
+            "CON", "con", "Prn", "AUX", "nul", "COM1", "com9", "LPT1", "lpt9",
+        ] {
+            let clean = safe_file_name(reserved);
+            assert!(
+                !is_windows_reserved_name(&clean),
+                "bare {reserved} -> {clean}"
+            );
+            assert_ne!(clean.to_ascii_uppercase(), reserved.to_ascii_uppercase());
+
+            let with_ext = format!("{reserved}.txt");
+            let clean_ext = safe_file_name(&with_ext);
+            assert!(
+                !is_windows_reserved_name(&clean_ext),
+                "with ext {with_ext} -> {clean_ext}"
+            );
+            assert!(clean_ext.ends_with(".txt"));
+        }
+        assert_eq!(safe_file_name("con.tar.gz"), "_con.tar.gz");
+        assert_eq!(safe_file_name("COM1 .log"), "_COM1 .log");
+        assert_eq!(safe_file_name("console.txt"), "console.txt");
+        assert_eq!(safe_file_name("COM0.txt"), "COM0.txt");
+        assert_eq!(safe_file_name("COM10.txt"), "COM10.txt");
+    }
+
+    #[test]
+    fn trailing_dots_spaces_and_control_chars_are_normalized() {
+        assert_eq!(safe_file_name("report.pdf..  "), "report.pdf");
+        assert_eq!(safe_file_name("file\x07\x1fname.txt "), "file__name.txt");
+        assert_eq!(safe_file_name("a\nb\rc.log."), "a_b_c.log");
+        assert_eq!(safe_file_name("  . . "), "attachment");
+    }
+
+    #[test]
+    fn long_file_names_are_capped_preserving_valid_extension() {
+        let long_png = format!("{}.png", "a".repeat(250));
+        let clean_png = safe_file_name(&long_png);
+        assert_eq!(clean_png.chars().count(), MAX_FILE_NAME_CHARS);
+        assert!(clean_png.ends_with(".png"));
+
+        let long_utf8 = format!("{}.webp", "я".repeat(250));
+        let clean_utf8 = safe_file_name(&long_utf8);
+        assert_eq!(clean_utf8.chars().count(), MAX_FILE_NAME_CHARS);
+        assert!(clean_utf8.ends_with(".webp"));
+
+        let no_ext = "b".repeat(250);
+        let clean_no_ext = safe_file_name(&no_ext);
+        assert_eq!(clean_no_ext.chars().count(), MAX_FILE_NAME_CHARS);
+
+        let huge_ext = format!("stem.{}", "x".repeat(200));
+        let clean_huge_ext = safe_file_name(&huge_ext);
+        assert_eq!(clean_huge_ext.chars().count(), MAX_FILE_NAME_CHARS);
+    }
+
+    #[test]
+    fn write_atomic_creates_replaces_and_leaves_no_temp_files() {
+        let dir = temp_dir();
+        let nested = dir.join("nested").join("config.json");
+        write_atomic(&nested, b"first").unwrap();
+        assert_eq!(std::fs::read(&nested).unwrap(), b"first");
+        write_atomic(&nested, b"second").unwrap();
+        assert_eq!(std::fs::read(&nested).unwrap(), b"second");
+        let entries: Vec<_> = std::fs::read_dir(nested.parent().unwrap())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["config.json".to_string()]);
+        assert!(write_atomic(&dir, b"fail").is_err());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

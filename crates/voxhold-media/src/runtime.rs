@@ -12,6 +12,7 @@ use crate::{
     controller::{Action, Publication, Signal, VoiceController},
     stream::StreamViewer,
     viewer::{Outcome as ViewerOutcome, Viewer},
+    viewer_audio::StreamAudioConfig,
     voice::CaptureGate,
 };
 use std::{
@@ -330,7 +331,35 @@ impl VoiceHandle {
         if let Ok(mut slot) = self.requests.stream_mute.lock() {
             *slot = Some((selection, muted));
         }
+        if let Ok(mut slot) = self.requests.stream_audio.lock() {
+            if let Some((pending_selection, config)) = slot.as_mut() {
+                if *pending_selection == selection {
+                    config.muted = muted;
+                }
+            }
+        }
         self.requests.wake();
+    }
+
+    pub fn set_stream_muted(&self, selection: u64, muted: bool) {
+        self.stream_mute(selection, muted);
+    }
+
+    pub fn set_stream_audio(&self, selection: u64, percent: u16, muted: bool) {
+        self.set_stream_audio_config(selection, StreamAudioConfig::clamped(percent, muted));
+    }
+
+    pub fn set_stream_audio_config(&self, selection: u64, config: StreamAudioConfig) {
+        let config = config.normalized();
+        if let Ok(mut slot) = self.requests.stream_audio.lock() {
+            *slot = Some((selection, config));
+        }
+        self.requests.wake();
+    }
+
+    #[doc(hidden)]
+    pub fn take_stream_audio_for_tests(&self) -> Option<(u64, StreamAudioConfig)> {
+        self.requests.stream_audio.lock().ok()?.take()
     }
 
     pub fn leave(&self) {
@@ -513,12 +542,6 @@ impl Live {
         .await;
     }
 
-    fn clear_frame(&self) {
-        if let Ok(mut frame) = self.frame.lock() {
-            frame.take();
-        }
-    }
-
     async fn drain_voice_media(
         &mut self,
         controller: &mut VoiceController,
@@ -536,6 +559,20 @@ impl Live {
                 self.updates.push(VoiceUpdate::InputApplied {
                     generation: *generation,
                     input: input.clone(),
+                    error: error.map(str::to_owned),
+                });
+            }
+            if let Event::Output {
+                applied,
+                audible,
+                working,
+                error,
+            } = &event
+            {
+                self.updates.push(VoiceUpdate::Output {
+                    applied: applied.clone(),
+                    audible: *audible,
+                    working: *working,
                     error: error.map(str::to_owned),
                 });
             }
@@ -626,6 +663,21 @@ impl Live {
                     }
                     Vec::new()
                 }
+                EngineEffect::AudioMode {
+                    attempt,
+                    revision,
+                    mode,
+                } => {
+                    if let Some(selection) = viewer.watching().map(|watching| watching.selection) {
+                        self.updates.push(VoiceUpdate::StreamAudioMode {
+                            selection,
+                            attempt,
+                            revision,
+                            mode,
+                        });
+                    }
+                    Vec::new()
+                }
             };
             match self.apply(outcomes, viewer).await {
                 Ok(true) => {}
@@ -692,11 +744,13 @@ impl Live {
                     // Defensive: the viewer starts only after the previous
                     // attempt closed, but an engine must never be dropped on the
                     // signaling thread if that ever changes.
-                    match StreamViewer::start(
+                    let mut audio = viewer.audio_config(selection);
+                    audio.muted = muted;
+                    match StreamViewer::start_with_audio(
                         self.servers.clone(),
                         self.policy.clone(),
                         self.output.clone(),
-                        muted,
+                        audio,
                         attempt,
                     ) {
                         Ok(engine) => {
@@ -771,6 +825,13 @@ impl Live {
                                     status: message,
                                 });
                             }
+                        }
+                    }
+                }
+                ViewerOutcome::Audio { selection, config } => {
+                    if self.stream_selection == Some(selection) {
+                        if let Some(stream) = &mut self.stream {
+                            stream.set_audio(config);
                         }
                     }
                 }

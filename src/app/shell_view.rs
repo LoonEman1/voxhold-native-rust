@@ -36,12 +36,17 @@ impl Render for Voxhold {
                     "escape" => {
                         if s.media.viewer.is_some() {
                             s.close_viewer(window);
+                            #[cfg(feature = "voxhold-media")]
+                            s.sync_push_to_talk_block(cx);
                             cx.notify();
                             cx.stop_propagation();
                             return;
                         }
                         if s.recordings_dialog.is_some() {
                             s.close_recordings(true, window, cx);
+                            #[cfg(feature = "voxhold-media")]
+                            s.sync_push_to_talk_block(cx);
+                            cx.notify();
                             cx.stop_propagation();
                             return;
                         }
@@ -51,6 +56,9 @@ impl Render for Voxhold {
                             return;
                         }
                         if s.member_menu.take().is_some() || s.channel_menu.take().is_some() {
+                            s.end_slider_drag();
+                            #[cfg(feature = "voxhold-media")]
+                            s.sync_push_to_talk_block(cx);
                             cx.notify();
                             cx.stop_propagation();
                             return;
@@ -62,11 +70,17 @@ impl Render for Voxhold {
                         }
                         if s.active_settings.is_some() {
                             s.close_settings(true, window, cx);
+                            #[cfg(feature = "voxhold-media")]
+                            s.sync_push_to_talk_block(cx);
+                            cx.notify();
                             cx.stop_propagation();
                             return;
                         }
                         if s.update.panel_open {
                             s.close_update_panel(cx);
+                            #[cfg(feature = "voxhold-media")]
+                            s.sync_push_to_talk_block(cx);
+                            cx.notify();
                             cx.stop_propagation();
                             return;
                         }
@@ -78,6 +92,8 @@ impl Render for Voxhold {
                         s.confirm_delete = None;
                         s.show_channels = false;
                         s.show_servers = false;
+                        #[cfg(feature = "voxhold-media")]
+                        s.sync_push_to_talk_block(cx);
                         cx.notify();
                         cx.stop_propagation();
                     }
@@ -113,13 +129,24 @@ impl Render for Voxhold {
                     }
                 }),
             )
-            .on_mouse_move(cx.listener(|s, event: &gpui::MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|s, event: &gpui::MouseMoveEvent, window, cx| {
                 #[cfg(feature = "voxhold-media")]
                 s.voice_pointer_moved(
                     event.position,
                     event.pressed_button == Some(MouseButton::Left),
                     cx,
                 );
+                #[cfg(feature = "voxhold-media")]
+                if let Some(voice) = &s.voice {
+                    if voice.read(cx).stream_audio_dragging() {
+                        let pressed = event.pressed_button == Some(MouseButton::Left);
+                        let x: f32 = event.position.x.into();
+                        voice.update(cx, |panel, cx| {
+                            panel.stream_audio_pointer_moved(x, pressed, cx);
+                        });
+                    }
+                }
+                s.slider_pointer_moved(event, window, cx);
                 if let Some(drag) = s.scrollbar_drag {
                     if event.pressed_button != Some(MouseButton::Left) {
                         s.scrollbar_drag = None;
@@ -169,6 +196,13 @@ impl Render for Voxhold {
                 cx.listener(|s, _, _, cx| {
                     #[cfg(feature = "voxhold-media")]
                     s.voice_pointer_released(cx);
+                    #[cfg(feature = "voxhold-media")]
+                    if let Some(voice) = &s.voice {
+                        if voice.read(cx).stream_audio_dragging() {
+                            voice.update(cx, |panel, cx| panel.stream_audio_pointer_up(cx));
+                        }
+                    }
+                    s.end_slider_drag();
                     if s.scrollbar_drag.take().is_some() {
                         s.history_list.scrollbar_drag_ended();
                         cx.notify();
@@ -263,6 +297,10 @@ impl Render for Voxhold {
         self.sync_push_to_talk_block(cx);
         #[cfg(feature = "voxhold-media")]
         self.refresh_voice_call(window, cx);
+        if self.fullscreen_player_open(cx) || self.media.viewer.is_some() {
+            self.update.hover = false;
+            self.hovered_message = 0;
+        }
         if !mobile {
             root = root.child(
                 div()
@@ -297,11 +335,11 @@ impl Render for Voxhold {
             self.personal_center(window, cx)
         } else if voice_room {
             div().into_any_element()
-        } else if thread_active {
+        } else if let Some(thread) = self.thread.clone().filter(|_| thread_active) {
             div()
                 .flex_1()
                 .min_h(px(0.))
-                .child(self.thread.clone().expect("thread"))
+                .child(thread)
                 .into_any_element()
         } else {
             self.render_history(window, cx, l.chat, mobile, false)
@@ -765,8 +803,9 @@ impl Render for Voxhold {
                 let area = layout::Rect::new(0., 0., l.chat.w, room_height);
                 let split = layout::voice_chat_layout(area, room_chat);
                 voice.update(cx, |panel, cx| {
-                    panel.set_room_size(split.room.w, split.room.h);
-                    cx.notify();
+                    if panel.set_room_size(split.room.w, split.room.h) {
+                        cx.notify();
+                    }
                 });
                 chat = chat.child(
                     div()
@@ -988,27 +1027,29 @@ impl Render for Voxhold {
                     ),
             );
         }
-        if !mobile && self.show_servers {
-            root = root.child(self.server_picker(cx));
-        }
         // The floating player and the compact PiP sit above the channel
         // content but below every modal layer painted later in this function.
+        // The fullscreen stream player renders at the top layer below.
+        let fullscreen_player = self.fullscreen_player_open(cx);
         #[cfg(feature = "voxhold-media")]
-        if let Some(voice) = self.voice.clone() {
-            let area =
-                crate::voice_room::Rect::new(0., 0., vw, if mobile { l.bottom.y } else { vh });
-            let scale = window.scale_factor();
-            let overlay = voice.update(cx, |panel, cx| {
-                panel.set_player_layout(area, scale);
-                panel.player_overlay(window, cx)
-            });
-            if let Some(overlay) = overlay {
-                root = root.child(overlay);
+        if !fullscreen_player {
+            if let Some(voice) = self.voice.clone() {
+                let area =
+                    crate::voice_room::Rect::new(0., 0., vw, if mobile { l.bottom.y } else { vh });
+                let scale = window.scale_factor();
+                let overlay = voice.update(cx, |panel, cx| {
+                    panel.set_player_layout(area, scale);
+                    panel.player_overlay(window, cx)
+                });
+                if let Some(overlay) = overlay {
+                    root = root.child(overlay);
+                }
             }
         }
         self.ensure_viewer_scale(window, cx);
         let popup_open = self.show_search
             || self.update.panel_open
+            || (!mobile && self.show_servers)
             || self.message_menu.is_some()
             || self.member_menu.is_some()
             || self.channel_menu.is_some()
@@ -1018,20 +1059,39 @@ impl Render for Voxhold {
                 div()
                     .id("overlay-backdrop")
                     .debug_selector(|| "overlay-backdrop".into())
+                    .occlude()
                     .absolute()
                     .size_full()
-                    .on_click(cx.listener(|s, _, _, cx| s.dismiss_overlays(cx)))
+                    .on_mouse_move(cx.listener(|s, event: &gpui::MouseMoveEvent, window, cx| {
+                        s.slider_pointer_moved(event, window, cx)
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|s, _, _, _| s.end_slider_drag()),
+                    )
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.show_servers = false;
+                        s.dismiss_overlays(cx);
+                        #[cfg(feature = "voxhold-media")]
+                        s.sync_push_to_talk_block(cx);
+                    }))
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(|s, _, _, cx| s.dismiss_overlays(cx)),
+                        cx.listener(|s, _, _, cx| {
+                            s.show_servers = false;
+                            s.end_slider_drag();
+                            s.dismiss_overlays(cx);
+                            #[cfg(feature = "voxhold-media")]
+                            s.sync_push_to_talk_block(cx);
+                        }),
                     ),
             );
         }
-        if matches!(self.update.phase, crate::update::UpdatePhase::Installing) {
-            root = root.child(self.update_install_overlay());
-        }
         // The popup sits above the backdrop so a click inside it is not a
         // dismiss, and below the modal layers that follow.
+        if !mobile && self.show_servers {
+            root = root.child(self.server_picker(cx));
+        }
         if self.update.panel_open {
             root = root.child(self.update_panel(l.chat, mobile, cx));
         }
@@ -1070,6 +1130,46 @@ impl Render for Voxhold {
         if let Some(layer) = self.viewer_layer(window, cx) {
             root = root.child(layer);
         }
+        #[cfg(feature = "voxhold-media")]
+        if fullscreen_player {
+            if let Some(voice) = self.voice.clone() {
+                let area = crate::voice_room::Rect::new(0., 0., vw, vh);
+                let scale = window.scale_factor();
+                if let Some(overlay) = voice.update(cx, |panel, cx| {
+                    panel.fullscreen_player_overlay(area, scale, window, cx)
+                }) {
+                    root = root.child(overlay);
+                }
+            }
+        }
+        if matches!(self.update.phase, crate::update::UpdatePhase::Installing) {
+            root = root.child(self.update_install_overlay());
+        }
         root.into_any_element()
     }
 }
+
+#[cfg(not(feature = "voxhold-media"))]
+impl Voxhold {
+    pub(super) fn voice_room_visible(&self) -> bool {
+        false
+    }
+
+    pub(super) fn voice_chat_available(&self, _channel: i64) -> bool {
+        false
+    }
+
+    pub(super) fn toggle_voice_chat(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+
+    pub(super) fn fullscreen_player_open(&self, _cx: &gpui::App) -> bool {
+        false
+    }
+
+    pub(super) fn screen_share_modal_open(&self, _cx: &gpui::App) -> bool {
+        false
+    }
+}
+
+#[cfg(test)]
+#[path = "overlay_occlusion_tests.rs"]
+mod overlay_occlusion_tests;

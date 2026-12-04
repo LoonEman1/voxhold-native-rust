@@ -1146,3 +1146,40 @@ async fn a_room_resize_requests_only_the_changed_picture_surface(cx: &mut TestAp
         });
     });
 }
+
+#[gpui::test]
+async fn the_applied_room_output_reaches_the_settings_row(cx: &mut TestAppContext) {
+    let (mut visual, view, voice) = fixture(cx);
+    visual.update(|window, app| {
+        view.update(app, |v, cx| {
+            v.active_settings = Some(SettingsKind::Personal);
+            v.personal.as_mut().unwrap().dialog.active = 1;
+            v.voice_settings.path = None;
+            v.voice_settings.prefs.output = "3:USB DAC".into();
+            cx.notify();
+        });
+        voice.update(app, |panel, cx| {
+            panel.test_apply_update(
+                VoiceUpdate::Output {
+                    applied: Some("spk-guid".into()),
+                    audible: true,
+                    working: true,
+                    error: None,
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    visual.update(|_window, app| {
+        view.update(app, |v, cx| {
+            let epoch = v.voice_settings.meter_epoch;
+            let session = v.session_generation;
+            assert!(v.voice_meter_tick(epoch, session, cx));
+            assert_eq!(
+                v.voice_settings.prefs.output, "spk-guid",
+                "the row follows the endpoint the engine applied"
+            );
+        });
+    });
+}

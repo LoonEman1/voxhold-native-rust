@@ -10,7 +10,7 @@
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -38,8 +38,16 @@ use crate::publisher::{Codec, PublishRequest, Quality, Resolution};
 use crate::screen_capture::{ScreenSource, SourceKind};
 use crate::system_audio::{AudioProducer, BLOCK_FRAMES, BLOCK_SAMPLES, CHANNELS, SAMPLE_RATE};
 
-mod audio_marker;
+pub(crate) mod audio_marker;
+mod decoded_copies;
 use audio_marker::{Burst, MarkerProducer, count_bursts};
+
+/// The audio pump starts before the answer and the decoder reader attaches only
+/// after the answer plus `on_track`. A generous silent prelude keeps the first
+/// burst out of that startup window on a slow CI, and the run is long enough to
+/// capture the copy and a tail.
+const MARKER_PRELUDE_MS: u32 = 800;
+const MARKER_RUN_MS: u64 = 2_000;
 
 type Candidates = Arc<Mutex<Vec<(String, String, i32)>>>;
 
@@ -200,6 +208,7 @@ struct Run {
 
 async fn run(
     audio: Option<Box<dyn AudioProducer>>,
+    audio_gate: Option<Arc<AtomicBool>>,
     with_audio_line: bool,
     duration: Duration,
 ) -> Result<Run, String> {
@@ -315,8 +324,15 @@ async fn run(
                 if audio_reader.is_none() {
                     let store = decoded.clone();
                     let counter = decoded_frames.clone();
+                    let gate = audio_gate.clone();
                     audio_reader = Some(tokio::spawn(async move {
                         let mut stream = NativeAudioStream::new(track, SAMPLE_RATE as i32, 2);
+                        // The decoder exists now; release a gated script so its
+                        // prelude is measured from this instant, not from the
+                        // engine start or the answer.
+                        if let Some(gate) = gate {
+                            gate.store(true, Ordering::Release);
+                        }
                         while let Some(frame) = stream.next().await {
                             let channels = frame.num_channels as usize;
                             let mut samples = store.lock().unwrap();
@@ -442,6 +458,7 @@ fn the_audio_m_line_follows_video_and_carries_both_tones() {
     block_on(async {
         let run = run(
             Some(Box::new(ToneProducer::new(&[400.0, 800.0]))),
+            None,
             true,
             Duration::from_millis(1600),
         )
@@ -520,7 +537,7 @@ fn the_audio_m_line_follows_video_and_carries_both_tones() {
 #[test]
 fn without_audio_the_answer_has_no_audio_m_line() {
     block_on(async {
-        let run = run(None, false, Duration::from_millis(700))
+        let run = run(None, None, false, Duration::from_millis(700))
             .await
             .expect("run");
         assert_eq!(run.answer.matches("m=video").count(), 1);
@@ -545,6 +562,7 @@ fn silence_keeps_the_audio_track_flowing() {
     block_on(async {
         let run = run(
             Some(Box::new(SilentProducer)),
+            None,
             true,
             Duration::from_millis(1800),
         )
@@ -607,6 +625,7 @@ fn the_system_audio_and_a_microphone_are_different_tracks() {
     block_on(async {
         let system = run(
             Some(Box::new(ToneProducer::new(&[400.0]))),
+            None,
             true,
             Duration::from_millis(1200),
         )
@@ -614,6 +633,7 @@ fn the_system_audio_and_a_microphone_are_different_tracks() {
         .expect("system audio run");
         let microphone = microphone_run(
             Box::new(ToneProducer::new(&[2000.0])),
+            None,
             Duration::from_millis(1200),
         )
         .await
@@ -666,23 +686,27 @@ fn the_system_audio_and_a_microphone_are_different_tracks() {
 fn a_copy_inside_one_track_is_counted_at_the_decoder() {
     block_on(async {
         let script = |copy: bool| {
-            let mut bursts = vec![Burst::new(300, 60, 400.0, 0.08)];
+            let mut bursts = vec![Burst::new(MARKER_PRELUDE_MS, 60, 400.0, 0.08)];
             if copy {
-                bursts.push(Burst::new(800, 60, 400.0, 0.08));
+                bursts.push(Burst::new(MARKER_PRELUDE_MS + 500, 60, 400.0, 0.08));
             }
-            MarkerProducer::new(bursts, 1_400)
+            MarkerProducer::gated(bursts, MARKER_PRELUDE_MS + 700)
         };
+        let (one, gate) = script(false);
         let one = run(
-            Some(Box::new(script(false))),
+            Some(Box::new(one)),
+            Some(gate),
             true,
-            Duration::from_millis(1_500),
+            Duration::from_millis(MARKER_RUN_MS),
         )
         .await
         .expect("single marker run");
+        let (two, gate) = script(true);
         let two = run(
-            Some(Box::new(script(true))),
+            Some(Box::new(two)),
+            Some(gate),
             true,
-            Duration::from_millis(1_500),
+            Duration::from_millis(MARKER_RUN_MS),
         )
         .await
         .expect("copied marker run");
@@ -705,11 +729,26 @@ fn simultaneous_system_and_microphone_tracks_stay_separate() {
     block_on(async {
         // The markers are quiet and occupy different frequencies, so a copy in
         // the other track is counted by frequency rather than by level.
-        let system = MarkerProducer::new(vec![Burst::new(300, 60, 400.0, 0.08)], 1_400);
-        let microphone = MarkerProducer::new(vec![Burst::new(300, 60, 2000.0, 0.08)], 1_400);
+        let (system, system_gate) = MarkerProducer::gated(
+            vec![Burst::new(MARKER_PRELUDE_MS, 60, 400.0, 0.08)],
+            MARKER_PRELUDE_MS + 700,
+        );
+        let (microphone, microphone_gate) = MarkerProducer::gated(
+            vec![Burst::new(MARKER_PRELUDE_MS, 60, 2000.0, 0.08)],
+            MARKER_PRELUDE_MS + 700,
+        );
         let (system, microphone) = tokio::join!(
-            run(Some(Box::new(system)), true, Duration::from_millis(1_500)),
-            microphone_run(Box::new(microphone), Duration::from_millis(1_500)),
+            run(
+                Some(Box::new(system)),
+                Some(system_gate),
+                true,
+                Duration::from_millis(MARKER_RUN_MS)
+            ),
+            microphone_run(
+                Box::new(microphone),
+                Some(microphone_gate),
+                Duration::from_millis(MARKER_RUN_MS)
+            ),
         );
         let system = system.expect("system audio run");
         let microphone = microphone.expect("microphone run");
@@ -749,6 +788,7 @@ struct MicrophoneRun {
 /// no screen engine. Proves the two paths cannot bleed into each other.
 async fn microphone_run(
     producer: Box<dyn AudioProducer>,
+    audio_gate: Option<Arc<AtomicBool>>,
     duration: Duration,
 ) -> Result<MicrophoneRun, String> {
     let factory = PeerConnectionFactory::default();
@@ -836,6 +876,9 @@ async fn microphone_run(
     let sink = decoded.clone();
     let reader = tokio::spawn(async move {
         let mut stream = NativeAudioStream::new(track, SAMPLE_RATE as i32, 2);
+        if let Some(gate) = audio_gate {
+            gate.store(true, Ordering::Release);
+        }
         while let Some(frame) = stream.next().await {
             let channels = frame.num_channels as usize;
             let mut samples = sink.lock().unwrap();

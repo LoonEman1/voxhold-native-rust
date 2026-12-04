@@ -52,6 +52,9 @@ pub enum Event {
     /// compares this identity with the attempt's plan before any GPU status is
     /// shown; the confirmation also needs delivered encoded frames.
     EncoderOpened(HardwareEncoderIdentity),
+    /// A local, non-terminal boundary of the audio track. A monitor refresh
+    /// uses it when it cannot confirm a new source; the track stays on air.
+    AudioNotice(String),
     Error(String),
     Closed,
 }

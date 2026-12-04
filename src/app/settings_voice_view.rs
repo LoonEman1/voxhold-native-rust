@@ -95,6 +95,7 @@ pub(super) fn adjacent_device_ids(ids: &[String], selected: &str) -> (String, St
 /// The measured mixer line shown in the voice tab. It depends on both the
 /// applied path and the live report: a stale `running` snapshot after a death
 /// or an ADM fallback must not keep claiming a working software mixer.
+#[cfg(feature = "voxhold-media")]
 pub(super) fn mixer_status_line(
     stats: Option<voxhold_media::mixer::PlayoutStats>,
     software_mixer: bool,
@@ -156,6 +157,7 @@ impl Voxhold {
         let capabilities = capabilities_for(applied.map(|(capture, ..)| capture));
         // A stale applied snapshot must not keep promising a mixer that stopped:
         // the panel combines it with the live playout report.
+        #[cfg_attr(not(feature = "voxhold-media"), allow(unused_variables))]
         let mixer_was_software = applied.is_some_and(|(_, _, _, _, mixer)| mixer);
         #[cfg(feature = "voxhold-media")]
         let software_mixer = self
@@ -163,6 +165,7 @@ impl Voxhold {
             .as_ref()
             .is_some_and(|panel| panel.read(cx).software_mixer());
         #[cfg(not(feature = "voxhold-media"))]
+        #[allow(unused_variables)]
         let software_mixer = false;
         #[cfg(feature = "voxhold-media")]
         let mixer_stats = mixer_status_line(
@@ -172,6 +175,7 @@ impl Voxhold {
             software_mixer,
         );
         #[cfg(not(feature = "voxhold-media"))]
+        #[allow(unused_variables)]
         let mixer_stats: Option<String> = None;
         let level = self.voice_settings.preview_level.clamp(0.0, 1.0);
         let threshold = (prefs.noise_mode == "threshold").then_some(prefs.noise_gate);

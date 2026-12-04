@@ -163,23 +163,8 @@ pub fn save_prefs(path: Option<&Path>, prefs: &UpdatePrefs) -> std::io::Result<(
     let Some(path) = path else {
         return Ok(());
     };
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let temporary = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec_pretty(prefs).map_err(std::io::Error::other)?;
-    let result = (|| -> std::io::Result<()> {
-        use std::io::Write;
-        let mut file = std::fs::File::create(&temporary)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temporary, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
+    crate::file_io::write_atomic(path, &bytes)
 }
 
 /// Which action a failed state retries.

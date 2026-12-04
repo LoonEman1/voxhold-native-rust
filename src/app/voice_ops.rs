@@ -279,6 +279,7 @@ impl Voxhold {
                 },
             )
             .detach();
+            cx.observe(&panel, |_, _, cx| cx.notify()).detach();
             self.voice = Some(panel);
             self.install_voice_call_handler(cx);
         }
@@ -452,7 +453,10 @@ impl Voxhold {
     /// lost session.
     pub(super) fn abandon_voice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(panel) = self.voice.take() {
-            panel.update(cx, |panel, cx| panel.leave_in_window(window, cx));
+            panel.update(cx, |panel, cx| {
+                panel.set_push_to_talk_blocked(false);
+                panel.leave_in_window(window, cx);
+            });
         }
         self.voice_channel = 0;
         self.voice_room = 0;
@@ -623,6 +627,18 @@ impl Voxhold {
                 .any(|channel| channel.id == self.voice_room && channel.kind == "voice")
     }
 
+    pub(super) fn fullscreen_player_open(&self, cx: &gpui::App) -> bool {
+        self.voice
+            .as_ref()
+            .is_some_and(|panel| panel.read(cx).fullscreen_player_active())
+    }
+
+    pub(super) fn screen_share_modal_open(&self, cx: &gpui::App) -> bool {
+        self.voice
+            .as_ref()
+            .is_some_and(|panel| panel.read(cx).screen_share_open())
+    }
+
     /// True when a modal or the image viewer owns the keyboard, so a PTT press
     /// must not open the microphone. The screen picker lives inside the panel,
     /// so it is asked there too.
@@ -634,14 +650,13 @@ impl Voxhold {
             || self.editing.is_some()
             || self.confirm_delete.is_some()
             || self.show_search
+            || self.update.panel_open
+            || (self.show_servers && self.viewport.0 > layout::MOBILE_MAX_WIDTH)
+            || matches!(self.update.phase, crate::update::UpdatePhase::Installing)
             || self.message_menu.is_some()
             || self.member_menu.is_some()
             || self.channel_menu.is_some()
-            || self.forward.is_some()
-            || self
-                .voice
-                .as_ref()
-                .is_some_and(|panel| panel.read(cx).screen_share_open())
+            || self.screen_share_modal_open(cx)
     }
 
     pub(super) fn sync_push_to_talk_block(&self, cx: &mut Context<Self>) {
@@ -693,6 +708,7 @@ impl Voxhold {
         let key = event.keystroke.key.to_lowercase();
         let modifiers = event.keystroke.modifiers;
         let prefs = self.voice_settings.prefs.clone();
+        self.sync_push_to_talk_block(cx);
         let blocked = self.voice_keyboard_blocked(cx);
         if key == "escape" {
             if panel.update(cx, |panel, _| panel.player_escape(window)) {
@@ -847,15 +863,21 @@ impl Voxhold {
                 panel.player_pointer_up();
                 cx.notify();
             });
+            cx.notify();
             return;
         }
         let (x, y) = (position.x.into(), position.y.into());
         panel.update(cx, |panel, cx| panel.player_pointer_moved(x, y, cx));
+        cx.notify();
     }
 
     pub(super) fn voice_pointer_released(&mut self, cx: &mut Context<Self>) {
         if let Some(panel) = &self.voice {
+            let was_dragging = panel.read(cx).player_dragging();
             panel.update(cx, |panel, _| panel.player_pointer_up());
+            if was_dragging {
+                cx.notify();
+            }
         }
     }
 }

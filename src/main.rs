@@ -30,6 +30,7 @@ mod search;
 mod server_settings;
 mod session_store;
 mod settings;
+mod single_instance;
 #[cfg(test)]
 mod test_support;
 mod theme;
@@ -120,6 +121,13 @@ fn parse_args() -> (
 }
 
 fn main() {
+    match single_instance::acquire_current() {
+        single_instance::InstanceLock::Primary(guard) => {
+            single_instance::install_process_guard(guard);
+        }
+        single_instance::InstanceLock::Secondary => return,
+        single_instance::InstanceLock::Bypassed => {}
+    }
     let (server, layout_path, width, height, handshake, operation) = parse_args();
     let instance_path = instance_prefs::InstancePrefs::default_path();
     let session_path = session_store::SessionStore::default_path();
@@ -204,6 +212,7 @@ fn main() {
             .expect("failed to open window");
             cx.activate(true);
         });
+    single_instance::release_process_guard();
 }
 
 #[cfg(test)]

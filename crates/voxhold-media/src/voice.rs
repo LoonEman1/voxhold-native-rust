@@ -30,6 +30,7 @@ use crate::{
     capture::{self, ECHO_CANCELLATION_AVAILABLE, MicCapture},
     dsp::{AudioParams, NoiseMode},
     video::VideoStore,
+    viewer_audio::ViewerAudioSlot,
 };
 
 mod output;
@@ -42,6 +43,8 @@ mod playout;
 use playout::{Playout, PlayoutMode, RetryAt, SinkRecovery, TrackSet};
 mod steps;
 use steps::Step;
+mod viewer_playout;
+use viewer_playout::ViewerAudioRuntime;
 #[cfg(test)]
 mod loopback;
 mod stats;
@@ -55,14 +58,11 @@ const ICE_CAPACITY: usize = 64;
 const COMPLETED_UFRAG_CAPACITY: usize = 16;
 const SIGNAL_TIMEOUT: Duration = Duration::from_secs(8);
 pub(crate) const SPEAKING_THRESHOLD: f64 = 0.018;
-/// A recovery attempt is only cleared after this much uninterrupted capture.
-/// One delivered block is not proof that a driver recovered.
+/// Stable capture proof window before clearing recovery attempts.
 const INPUT_STABLE_CAPTURE: Duration = Duration::from_secs(5);
-/// The system WinMM input may open without ever delivering PCM. Bound those
-/// reopens so the ladder always reaches the platform ADM.
+/// Bounded system WinMM input reopen attempts before ADM fallback.
 const MAX_SYSTEM_INPUT_ATTEMPTS: u8 = 2;
-/// How long the platform ADM may take to report its first audio-source stats
-/// after the device was opened.
+/// Grace period for platform ADM to report its first audio-source stats.
 const INPUT_CAPTURE_GRACE: Duration = Duration::from_secs(5);
 
 mod capture_gate;
@@ -73,10 +73,13 @@ pub async fn run(
     events: Arc<Events>,
     capture: Arc<CaptureGate>,
     video: Arc<VideoStore>,
+    viewer_audio: ViewerAudioSlot,
     stop: Arc<tokio::sync::Notify>,
 ) {
     let mut session: Option<Session> = None;
+    let mut viewer_rt: Option<ViewerAudioRuntime> = None;
     let track_notify = Arc::new(Notify::new());
+    let audio_notify = viewer_audio.notifier();
     let mut stats = time::interval(Duration::from_millis(250));
     stats.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     loop {
@@ -84,6 +87,7 @@ pub async fn run(
             &mut commands,
             &stop,
             &track_notify,
+            &audio_notify,
             &mut stats,
             session.is_some(),
         )
@@ -92,9 +96,19 @@ pub async fn run(
             Step::Stopped | Step::Closed => break,
             Step::Stats => {
                 if let Some(session) = &mut session {
-                    session.tick_playout(&events);
-                    session.check_devices(&events);
+                    if let Some(rt) = &mut viewer_rt {
+                        session.tick_viewer_playout(rt, &events);
+                        session.check_viewer_devices(rt, &events);
+                    } else {
+                        session.tick_playout(&events);
+                        session.check_devices(&events);
+                    }
                     session.sample_levels(&events).await;
+                }
+            }
+            Step::ViewerAudio => {
+                if let (Some(session), Some(rt)) = (&mut session, &mut viewer_rt) {
+                    session.apply_viewer_audio(rt, &events);
                 }
             }
             Step::Command(command) => {
@@ -104,6 +118,7 @@ pub async fn run(
                         ice_transport_policy,
                         controls,
                     } => {
+                        drop(viewer_rt.take());
                         session.take();
                         Session::new(
                             ice_servers,
@@ -123,30 +138,41 @@ pub async fn run(
                         ice_transport_policy,
                         output,
                     } => {
+                        drop(viewer_rt.take());
                         session.take();
-                        let controls = Controls {
-                            output,
-                            ..Controls::default()
-                        };
-                        Session::new(
+                        Session::start_viewer(
                             ice_servers,
                             &ice_transport_policy,
-                            controls,
+                            output,
                             &events,
                             capture.clone(),
                             track_notify.clone(),
-                            Some(video.clone()),
+                            video.clone(),
+                            viewer_audio.clone(),
                         )
-                        .map(|new_session| {
+                        .map(|(new_session, rt)| {
                             session = Some(new_session);
+                            viewer_rt = Some(rt);
                         })
                     }
                     Command::Stop => {
+                        drop(viewer_rt.take());
                         session.take();
                         Ok(())
                     }
                     command => match session.as_mut() {
-                        Some(session) => session.apply(command, &events).await,
+                        Some(session) => match (command, viewer_rt.as_mut()) {
+                            (Command::ViewAudio { muted }, Some(rt)) => {
+                                rt.slot.set_muted(muted);
+                                session.apply_viewer_audio(rt, &events);
+                                Ok(())
+                            }
+                            (Command::ViewOutput { output }, Some(rt)) => {
+                                session.switch_viewer_output(rt, output, &events, None);
+                                Ok(())
+                            }
+                            (command, _) => session.apply(command, &events).await,
+                        },
                         None => Err("Голосовое соединение ещё не открыто."),
                     },
                 };
@@ -156,11 +182,16 @@ pub async fn run(
             }
             Step::Tracks => {
                 if let Some(session) = &mut session {
-                    session.pump_track_arrivals();
+                    if let Some(rt) = &mut viewer_rt {
+                        session.pump_viewer_tracks(rt);
+                    } else {
+                        session.pump_track_arrivals();
+                    }
                 }
             }
         }
     }
+    drop(viewer_rt.take());
 }
 
 struct Session {
@@ -202,6 +233,9 @@ struct Session {
     /// Test-only guard: the headless session must never touch platform audio.
     #[cfg(test)]
     test_no_adm: bool,
+    /// Test-only injectable ADM playout for fallback/resume tests.
+    #[cfg(test)]
+    test_adm: Option<Arc<dyn platform::AdmPlayout>>,
     /// Suspend released the sink; only an explicit resume reopens it.
     playout_suspended: bool,
     /// Successful software-sink reopens in this session.
@@ -244,19 +278,13 @@ struct Session {
     /// watchdog starts its startup grace from this point, not from the device
     /// switch.
     input_connected: bool,
-    /// Both software and platform fallbacks failed. Retry only on an explicit
-    /// device selection, not every two seconds.
+    /// Both fallbacks failed; retry only on explicit device selection.
     input_recovery_failed: bool,
-    /// The selected id was already reopened once in this failure episode. If
-    /// it stays silent, the next recovery must use the system input.
+    /// Selected id was reopened once in this episode; next fallback uses system input.
     input_reopen_attempted: bool,
-    /// System WinMM reopens in this failure episode. A driver can open the
-    /// system device and never deliver PCM, so this is bounded separately
-    /// from the selected-device retry; after the limit the ladder must reach
-    /// the platform ADM.
+    /// Bounded system WinMM reopens before falling back to platform ADM.
     input_system_attempts: u8,
-    /// Start of the current uninterrupted progress run. A single block must
-    /// not clear the recovery counters; only sustained capture does.
+    /// Start of the uninterrupted capture run required to clear recovery counters.
     input_stable_since: Option<std::time::Instant>,
     output: OutputState,
     device_check: std::time::Instant,
@@ -266,11 +294,32 @@ impl Session {
     fn new(
         servers: Vec<IceServer>,
         transport_policy: &str,
-        mut controls: Controls,
+        controls: Controls,
         events: &Arc<Events>,
         capture: Arc<CaptureGate>,
         track_notify: Arc<Notify>,
         viewer: Option<Arc<VideoStore>>,
+    ) -> Result<Self, &'static str> {
+        let viewer = viewer.map(|v| (v, Arc::new(Mutex::new(None))));
+        Self::build(
+            servers,
+            transport_policy,
+            controls,
+            events,
+            capture,
+            track_notify,
+            viewer,
+        )
+    }
+
+    pub(super) fn build(
+        servers: Vec<IceServer>,
+        transport_policy: &str,
+        mut controls: Controls,
+        events: &Arc<Events>,
+        capture: Arc<CaptureGate>,
+        track_notify: Arc<Notify>,
+        viewer: Option<(Arc<VideoStore>, Arc<Mutex<Option<RtcAudioTrack>>>)>,
     ) -> Result<Self, &'static str> {
         let audio = PlatformAudio::new(false)?;
         let room_session = viewer.is_none();
@@ -284,6 +333,14 @@ impl Session {
         if room_session {
             match Playout::start_with(controls.output.as_deref(), playout_open.clone()) {
                 Ok(started) => {
+                    // The saved id may be a legacy `index:name` migrated to the
+                    // current endpoint, or a removed device that fell back to
+                    // the Windows default. In both cases the stored preference
+                    // must describe the path that is actually open.
+                    // The missing/ambiguous report is emitted by
+                    // `adopt_initial_playout`, which every initial sink goes
+                    // through (including the headless tests).
+                    controls.output = started.applied();
                     audio.set_playout(false);
                     initial_playout = Some(started);
                     software_playout = true;
@@ -299,8 +356,12 @@ impl Session {
         // opens the recording device itself; the platform ADM recording side
         // stays closed unless that path falls back.
         let mut input_index = None;
-        let output_index =
-            output::activate_saved_output(&audio, &mut controls, initial_playout.is_none(), events);
+        let output_index = output::activate_saved_output(
+            &audio,
+            &mut controls,
+            room_session && initial_playout.is_none(),
+            events,
+        );
         let mut input_opened = None;
         let output = OutputState::new(controls.output.clone());
         let factory = &audio.0;
@@ -344,11 +405,18 @@ impl Session {
             }));
         })));
         let mut mic: Option<MicCapture> = None;
-        let (sender, viewer) = if let Some(video) = viewer {
+        let (sender, viewer) = if let Some((video, audio_arrived)) = viewer {
             let (track_tx, track_rx) = watch::channel(None);
-            peer.on_track(Some(Box::new(move |event| {
-                if let MediaStreamTrack::Video(track) = event.track {
+            let audio_notify = track_notify.clone();
+            peer.on_track(Some(Box::new(move |event| match event.track {
+                MediaStreamTrack::Video(track) => {
                     let _ = track_tx.send(Some(track));
+                }
+                MediaStreamTrack::Audio(track) => {
+                    if let Ok(mut slot) = audio_arrived.lock() {
+                        *slot = Some(track);
+                    }
+                    audio_notify.notify_one();
                 }
             })));
             let task = tokio::spawn(crate::video::consume(
@@ -541,6 +609,8 @@ impl Session {
             adm_playout_started_at: std::time::Instant::now(),
             #[cfg(test)]
             test_no_adm: false,
+            #[cfg(test)]
+            test_adm: None,
             playout_suspended: false,
             playout_reconnects: 0,
             playout_open,
@@ -567,10 +637,12 @@ impl Session {
             output,
             device_check: std::time::Instant::now(),
         };
-        // The very first sink enters the same stability machine as a reopened
-        // one; without this the phase stays `Opening` forever and the budget is
-        // never cleared for a normal call.
-        Ok(session.adopt_initial_playout(initial_playout))
+        // Enters the same stability machine as a reopened sink.
+        if session.viewer.is_some() {
+            Ok(session)
+        } else {
+            Ok(session.adopt_initial_playout(initial_playout))
+        }
     }
 
     async fn apply(&mut self, command: Command, events: &Events) -> Result<(), &'static str> {
@@ -606,37 +678,7 @@ impl Session {
                 Ok(())
             }
             Command::ViewOutput { output } => {
-                if !self.output.needs_switch(&output) {
-                    return Ok(());
-                }
-                // The preference is recorded even when the switch fails. The
-                // applied endpoint and working flag stay separate, so a later
-                // repeat of the same device still starts the path again.
-                self.output.request(output.clone());
-                self.controls.output = output.clone();
-                let result = match &output {
-                    Some(id) if !id.is_empty() => self.switch_device(id, false, events),
-                    _ => self.switch_device("", false, events),
-                };
-                if result.switched || result.audible {
-                    self.output.confirmed(result.applied.clone());
-                } else {
-                    self.output.failed();
-                    self.output_index = None;
-                }
-                let error = if result.switched {
-                    None
-                } else if result.audible {
-                    Some("Не удалось переключить устройство воспроизведения, прежнее работает.")
-                } else {
-                    Some("Не удалось переключить звук и восстановить прежнее устройство.")
-                };
-                events.push(Event::Output {
-                    applied: result.applied,
-                    audible: result.audible,
-                    working: result.switched || result.audible,
-                    error,
-                });
+                self.apply_legacy_view_output(output, events);
                 Ok(())
             }
             Command::Volume {
@@ -722,13 +764,16 @@ impl Session {
                 self.output.failed();
                 self.output_index = None;
             }
+            if result.switched {
+                self.controls.output = result.applied.clone();
+            }
             if !result.switched {
                 events.push(Event::DeviceError {
-                    message: if result.audible {
+                    message: result.reason.unwrap_or(if result.audible {
                         "Не удалось переключить устройство воспроизведения, прежнее работает."
                     } else {
                         "Не удалось переключить звук и восстановить прежнее устройство."
-                    },
+                    }),
                 });
             }
         }
@@ -736,10 +781,19 @@ impl Session {
     }
 
     fn switch_device(&mut self, id: &str, input: bool, events: &Events) -> SwitchResult {
-        // The room playout is not the ADM: switching its sink is a WinMM open,
-        // and the previous device stays open until the new one succeeded.
-        if !input && self.playout.is_some() {
-            return self.switch_playout(id, events);
+        // The room playout is not the ADM: while software playout owns the
+        // room, switching output never falls through into ADM (even if `playout`
+        // is temporarily `None` during retry backoff or suspend).
+        if !input && self.playout_mode == PlayoutMode::Software {
+            if self.playout.is_some() {
+                return self.switch_playout(id, events);
+            }
+            return SwitchResult {
+                switched: false,
+                audible: false,
+                applied: self.output.applied.clone(),
+                reason: None,
+            };
         }
         let opened_id = if input {
             self.input_opened.clone()
@@ -751,6 +805,7 @@ impl Session {
                 switched: false,
                 audible: self.audio.running(input),
                 applied: opened_id,
+                reason: None,
             };
         };
         let previous = if input {
@@ -776,10 +831,17 @@ impl Session {
                 switched: true,
                 audible: running,
                 applied: opened_id,
+                reason: None,
             };
         }
         if self.audio.apply(index, input, running) {
-            let applied = (!id.is_empty()).then(|| id.to_owned());
+            // Report the endpoint the ADM really opened, not an obsolete
+            // `index:name` that may point at another device later.
+            let applied = if input {
+                (!id.is_empty()).then(|| id.to_owned())
+            } else {
+                output::output_applied_id(id, self.audio.device_id(index, false))
+            };
             if input {
                 self.input_index = Some(index);
                 self.input_opened = applied.clone();
@@ -790,6 +852,7 @@ impl Session {
                 switched: true,
                 audible: running,
                 applied,
+                reason: None,
             };
         }
         // Restore the previous device by its GUID/name, not the saved numeric
@@ -812,6 +875,7 @@ impl Session {
             switched: false,
             audible,
             applied: audible.then_some(opened_id.clone()).flatten(),
+            reason: None,
         }
     }
 
@@ -864,7 +928,9 @@ impl Session {
             .map_err(|_| "Не удалось применить локальный ответ WebRTC.")?;
         events.push(Event::Answer { sdp });
         self.update_bitrate();
-        self.apply_audio_controls();
+        if self.viewer.is_none() {
+            self.apply_audio_controls();
+        }
         for _ in 0..self.pending_ice.len() {
             let Some(candidate) = self.pending_ice.pop_front() else {
                 break;
@@ -904,7 +970,9 @@ impl Drop for Session {
         if let Ok(mut tracks) = self.playout_tracks.lock() {
             tracks.detach();
         }
-        self.playout.take();
+        if let Some(mut playout) = self.playout.take() {
+            playout.revoke_and_stop();
+        }
         if let Some(mut mic) = self.mic.take() {
             mic.stop();
         }

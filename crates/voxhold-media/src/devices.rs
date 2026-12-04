@@ -76,6 +76,58 @@ mod windows {
         (!id.is_empty()).then_some(id)
     }
 
+    /// Same query for a render endpoint. `waveOutMessage` takes the device id
+    /// cast to a handle, exactly like `waveInMessage` above.
+    fn query_output_id(index: u32, size_message: u32, id_message: u32) -> Option<String> {
+        use windows::Win32::Media::Audio::{HWAVEOUT, waveOutMessage};
+        let handle = HWAVEOUT(index as usize as *mut core::ffi::c_void);
+        let mut size = 0_u32;
+        unsafe {
+            if waveOutMessage(
+                Some(handle),
+                size_message,
+                &mut size as *mut u32 as usize,
+                0,
+            ) != 0
+                || size == 0
+            {
+                return None;
+            }
+        }
+        let mut buffer = vec![0_u16; (size as usize).div_ceil(2)];
+        unsafe {
+            if waveOutMessage(
+                Some(handle),
+                id_message,
+                buffer.as_mut_ptr() as usize,
+                size as usize,
+            ) != 0
+            {
+                return None;
+            }
+        }
+        let end = buffer
+            .iter()
+            .position(|value| *value == 0)
+            .unwrap_or(buffer.len());
+        let id = String::from_utf16_lossy(&buffer[..end]);
+        (!id.is_empty()).then_some(id)
+    }
+
+    /// Stable Core Audio endpoint id for a WinMM output index. The ADM exposes
+    /// this same value as `playout_device_guid`; the saved output preference
+    /// must use it because WinMM indexes are reused and reordered.
+    pub fn output_endpoint_id(index: u32) -> Option<String> {
+        use windows::Win32::Media::Multimedia::{
+            DRV_QUERYFUNCTIONINSTANCEID, DRV_QUERYFUNCTIONINSTANCEIDSIZE,
+        };
+        query_output_id(
+            index,
+            DRV_QUERYFUNCTIONINSTANCEIDSIZE,
+            DRV_QUERYFUNCTIONINSTANCEID,
+        )
+    }
+
     /// Stable Core Audio endpoint id for a WinMM input index. This is the
     /// value the ADM exposes as `recording_device_guid`. WinMM indexes are
     /// reused after a USB change, so the saved preference must use this id
@@ -171,8 +223,9 @@ mod windows {
                     == 0
                 {
                     let name = label(&caps.name);
+                    let id = output_endpoint_id(index).unwrap_or_else(|| format!("{index}:{name}"));
                     devices.push(AudioDevice {
-                        id: format!("{index}:{name}"),
+                        id,
                         name,
                         input: false,
                     });
@@ -201,6 +254,11 @@ pub(crate) fn endpoint_id(index: u32) -> Option<String> {
 }
 
 #[cfg(windows)]
+pub(crate) fn output_endpoint_id(index: u32) -> Option<String> {
+    windows::output_endpoint_id(index)
+}
+
+#[cfg(windows)]
 pub(crate) fn legacy_interface_id(index: u32) -> Option<String> {
     windows::legacy_interface_id(index)
 }
@@ -226,6 +284,11 @@ pub fn canonical_input_id(id: &str) -> Option<String> {
 
 #[cfg(not(windows))]
 pub(crate) fn endpoint_id(_index: u32) -> Option<String> {
+    None
+}
+
+#[cfg(not(windows))]
+pub(crate) fn output_endpoint_id(_index: u32) -> Option<String> {
     None
 }
 

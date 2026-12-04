@@ -14,6 +14,7 @@ pub(super) enum Step {
     Command(Command),
     Stats,
     Tracks,
+    ViewerAudio,
     Stopped,
     Closed,
 }
@@ -22,6 +23,7 @@ pub(super) async fn next_step(
     commands: &mut mpsc::Receiver<Command>,
     stop: &Notify,
     tracks: &Notify,
+    audio_notify: &Notify,
     stats: &mut Interval,
     stats_enabled: bool,
 ) -> Step {
@@ -29,6 +31,7 @@ pub(super) async fn next_step(
         biased;
         _ = stop.notified() => Step::Stopped,
         _ = tracks.notified() => Step::Tracks,
+        _ = audio_notify.notified() => Step::ViewerAudio,
         command = commands.recv() => match command {
             Some(command) => Step::Command(command),
             None => Step::Closed,
@@ -69,11 +72,20 @@ mod tests {
             }
             let stop = Notify::new();
             let tracks = Notify::new();
+            let audio_notify = Notify::new();
             stop.notify_one();
             let mut stats = idle_stats();
             // The offers are still queued, yet the close is processed first.
             assert!(matches!(
-                next_step(&mut receiver, &stop, &tracks, &mut stats, false).await,
+                next_step(
+                    &mut receiver,
+                    &stop,
+                    &tracks,
+                    &audio_notify,
+                    &mut stats,
+                    false
+                )
+                .await,
                 Step::Stopped
             ));
             assert_eq!(receiver.len(), 8, "the stop must not drain the queue");
@@ -101,19 +113,68 @@ mod tests {
                 .unwrap();
             let stop = Notify::new();
             let tracks = Notify::new();
+            let audio_notify = Notify::new();
             let mut stats = idle_stats();
             assert!(matches!(
-                next_step(&mut receiver, &stop, &tracks, &mut stats, false).await,
+                next_step(
+                    &mut receiver,
+                    &stop,
+                    &tracks,
+                    &audio_notify,
+                    &mut stats,
+                    false
+                )
+                .await,
                 Step::Command(Command::Offer { sdp }) if sdp == "first"
             ));
             drop(commands);
             assert!(matches!(
-                next_step(&mut receiver, &stop, &tracks, &mut stats, false).await,
+                next_step(
+                    &mut receiver,
+                    &stop,
+                    &tracks,
+                    &audio_notify,
+                    &mut stats,
+                    false
+                )
+                .await,
                 Step::Command(Command::Ice(_))
             ));
             assert!(matches!(
-                next_step(&mut receiver, &stop, &tracks, &mut stats, false).await,
+                next_step(
+                    &mut receiver,
+                    &stop,
+                    &tracks,
+                    &audio_notify,
+                    &mut stats,
+                    false
+                )
+                .await,
                 Step::Closed
+            ));
+        });
+    }
+
+    #[test]
+    fn audio_notify_wakes_viewer_audio_step() {
+        runtime().block_on(async {
+            let (_commands, mut receiver) = mpsc::channel(8);
+            let stop = Notify::new();
+            let tracks = Notify::new();
+            let audio_notify = Notify::new();
+            let mut stats = idle_stats();
+            audio_notify.notify_one();
+            assert!(matches!(
+                next_step(
+                    &mut receiver,
+                    &stop,
+                    &tracks,
+                    &audio_notify,
+                    &mut stats,
+                    false
+                )
+                .await,
+                Step::ViewerAudio
             ));
         });
     }

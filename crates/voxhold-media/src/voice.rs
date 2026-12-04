@@ -30,6 +30,7 @@ use crate::{
     capture::{self, ECHO_CANCELLATION_AVAILABLE, MicCapture},
     dsp::{AudioParams, NoiseMode},
     video::VideoStore,
+    viewer_audio::ViewerAudioSlot,
 };
 
 mod output;
@@ -42,6 +43,8 @@ mod playout;
 use playout::{Playout, PlayoutMode, RetryAt, SinkRecovery, TrackSet};
 mod steps;
 use steps::Step;
+mod viewer_playout;
+use viewer_playout::ViewerAudioRuntime;
 #[cfg(test)]
 mod loopback;
 mod stats;
@@ -73,10 +76,13 @@ pub async fn run(
     events: Arc<Events>,
     capture: Arc<CaptureGate>,
     video: Arc<VideoStore>,
+    viewer_audio: ViewerAudioSlot,
     stop: Arc<tokio::sync::Notify>,
 ) {
     let mut session: Option<Session> = None;
+    let mut viewer_rt: Option<ViewerAudioRuntime> = None;
     let track_notify = Arc::new(Notify::new());
+    let audio_notify = viewer_audio.notifier();
     let mut stats = time::interval(Duration::from_millis(250));
     stats.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     loop {
@@ -84,6 +90,7 @@ pub async fn run(
             &mut commands,
             &stop,
             &track_notify,
+            &audio_notify,
             &mut stats,
             session.is_some(),
         )
@@ -92,9 +99,19 @@ pub async fn run(
             Step::Stopped | Step::Closed => break,
             Step::Stats => {
                 if let Some(session) = &mut session {
-                    session.tick_playout(&events);
-                    session.check_devices(&events);
+                    if let Some(rt) = &mut viewer_rt {
+                        session.tick_viewer_playout(rt, &events);
+                        session.check_viewer_devices(rt, &events);
+                    } else {
+                        session.tick_playout(&events);
+                        session.check_devices(&events);
+                    }
                     session.sample_levels(&events).await;
+                }
+            }
+            Step::ViewerAudio => {
+                if let (Some(session), Some(rt)) = (&mut session, &mut viewer_rt) {
+                    session.apply_viewer_audio(rt, &events);
                 }
             }
             Step::Command(command) => {
@@ -104,6 +121,7 @@ pub async fn run(
                         ice_transport_policy,
                         controls,
                     } => {
+                        drop(viewer_rt.take());
                         session.take();
                         Session::new(
                             ice_servers,
@@ -123,30 +141,41 @@ pub async fn run(
                         ice_transport_policy,
                         output,
                     } => {
+                        drop(viewer_rt.take());
                         session.take();
-                        let controls = Controls {
-                            output,
-                            ..Controls::default()
-                        };
-                        Session::new(
+                        Session::start_viewer(
                             ice_servers,
                             &ice_transport_policy,
-                            controls,
+                            output,
                             &events,
                             capture.clone(),
                             track_notify.clone(),
-                            Some(video.clone()),
+                            video.clone(),
+                            viewer_audio.clone(),
                         )
-                        .map(|new_session| {
+                        .map(|(new_session, rt)| {
                             session = Some(new_session);
+                            viewer_rt = Some(rt);
                         })
                     }
                     Command::Stop => {
+                        drop(viewer_rt.take());
                         session.take();
                         Ok(())
                     }
                     command => match session.as_mut() {
-                        Some(session) => session.apply(command, &events).await,
+                        Some(session) => match (command, viewer_rt.as_mut()) {
+                            (Command::ViewAudio { muted }, Some(rt)) => {
+                                rt.slot.set_muted(muted);
+                                session.apply_viewer_audio(rt, &events);
+                                Ok(())
+                            }
+                            (Command::ViewOutput { output }, Some(rt)) => {
+                                session.switch_viewer_output(rt, output, &events, None);
+                                Ok(())
+                            }
+                            (command, _) => session.apply(command, &events).await,
+                        },
                         None => Err("Голосовое соединение ещё не открыто."),
                     },
                 };
@@ -156,11 +185,16 @@ pub async fn run(
             }
             Step::Tracks => {
                 if let Some(session) = &mut session {
-                    session.pump_track_arrivals();
+                    if let Some(rt) = &mut viewer_rt {
+                        session.pump_viewer_tracks(rt);
+                    } else {
+                        session.pump_track_arrivals();
+                    }
                 }
             }
         }
     }
+    drop(viewer_rt.take());
 }
 
 struct Session {
@@ -269,11 +303,24 @@ impl Session {
     fn new(
         servers: Vec<IceServer>,
         transport_policy: &str,
-        mut controls: Controls,
+        controls: Controls,
         events: &Arc<Events>,
         capture: Arc<CaptureGate>,
         track_notify: Arc<Notify>,
         viewer: Option<Arc<VideoStore>>,
+    ) -> Result<Self, &'static str> {
+        let viewer = viewer.map(|v| (v, Arc::new(Mutex::new(None))));
+        Self::build(servers, transport_policy, controls, events, capture, track_notify, viewer)
+    }
+
+    pub(super) fn build(
+        servers: Vec<IceServer>,
+        transport_policy: &str,
+        mut controls: Controls,
+        events: &Arc<Events>,
+        capture: Arc<CaptureGate>,
+        track_notify: Arc<Notify>,
+        viewer: Option<(Arc<VideoStore>, Arc<Mutex<Option<RtcAudioTrack>>>)>,
     ) -> Result<Self, &'static str> {
         let audio = PlatformAudio::new(false)?;
         let room_session = viewer.is_none();
@@ -310,8 +357,12 @@ impl Session {
         // opens the recording device itself; the platform ADM recording side
         // stays closed unless that path falls back.
         let mut input_index = None;
-        let output_index =
-            output::activate_saved_output(&audio, &mut controls, initial_playout.is_none(), events);
+        let output_index = output::activate_saved_output(
+            &audio,
+            &mut controls,
+            room_session && initial_playout.is_none(),
+            events,
+        );
         let mut input_opened = None;
         let output = OutputState::new(controls.output.clone());
         let factory = &audio.0;
@@ -355,11 +406,18 @@ impl Session {
             }));
         })));
         let mut mic: Option<MicCapture> = None;
-        let (sender, viewer) = if let Some(video) = viewer {
+        let (sender, viewer) = if let Some((video, audio_arrived)) = viewer {
             let (track_tx, track_rx) = watch::channel(None);
-            peer.on_track(Some(Box::new(move |event| {
-                if let MediaStreamTrack::Video(track) = event.track {
+            let audio_notify = track_notify.clone();
+            peer.on_track(Some(Box::new(move |event| match event.track {
+                MediaStreamTrack::Video(track) => {
                     let _ = track_tx.send(Some(track));
+                }
+                MediaStreamTrack::Audio(track) => {
+                    if let Ok(mut slot) = audio_arrived.lock() {
+                        *slot = Some(track);
+                    }
+                    audio_notify.notify_one();
                 }
             })));
             let task = tokio::spawn(crate::video::consume(
@@ -583,7 +641,11 @@ impl Session {
         // The very first sink enters the same stability machine as a reopened
         // one; without this the phase stays `Opening` forever and the budget is
         // never cleared for a normal call.
-        Ok(session.adopt_initial_playout(initial_playout))
+        if session.viewer.is_some() {
+            Ok(session)
+        } else {
+            Ok(session.adopt_initial_playout(initial_playout))
+        }
     }
 
     async fn apply(&mut self, command: Command, events: &Events) -> Result<(), &'static str> {
@@ -619,45 +681,7 @@ impl Session {
                 Ok(())
             }
             Command::ViewOutput { output } => {
-                if !self.output.needs_switch(&output) {
-                    return Ok(());
-                }
-                // The preference is recorded even when the switch fails. The
-                // applied endpoint and working flag stay separate, so a later
-                // repeat of the same device still starts the path again.
-                self.output.request(output.clone());
-                self.controls.output = output.clone();
-                let result = match &output {
-                    Some(id) if !id.is_empty() => self.switch_device(id, false, events),
-                    _ => self.switch_device("", false, events),
-                };
-                if result.switched || result.audible {
-                    self.output.confirmed(result.applied.clone());
-                } else {
-                    self.output.failed();
-                    self.output_index = None;
-                }
-                if result.switched {
-                    // A legacy id was migrated to the endpoint actually opened.
-                    self.controls.output = result.applied.clone();
-                }
-                let error = if result.switched {
-                    None
-                } else {
-                    result.reason.or_else(|| {
-                        Some(if result.audible {
-                            "Не удалось переключить устройство воспроизведения, прежнее работает."
-                        } else {
-                            "Не удалось переключить звук и восстановить прежнее устройство."
-                        })
-                    })
-                };
-                events.push(Event::Output {
-                    applied: result.applied,
-                    audible: result.audible,
-                    working: result.switched || result.audible,
-                    error,
-                });
+                self.apply_legacy_view_output(output, events);
                 Ok(())
             }
             Command::Volume {
@@ -907,7 +931,9 @@ impl Session {
             .map_err(|_| "Не удалось применить локальный ответ WebRTC.")?;
         events.push(Event::Answer { sdp });
         self.update_bitrate();
-        self.apply_audio_controls();
+        if self.viewer.is_none() {
+            self.apply_audio_controls();
+        }
         for _ in 0..self.pending_ice.len() {
             let Some(candidate) = self.pending_ice.pop_front() else {
                 break;

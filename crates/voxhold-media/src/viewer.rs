@@ -10,6 +10,7 @@ use crate::Candidate;
 use crate::catalog::StreamCatalog;
 use crate::controller::{Publication, Signal};
 use crate::publisher::CodecSnapshot;
+use crate::viewer_audio::StreamAudioConfig;
 use serde_json::{Value, json};
 use std::{
     collections::{HashSet, VecDeque},
@@ -46,7 +47,7 @@ struct Intent {
     selection: u64,
     attempt: u64,
     publication: Publication,
-    muted: bool,
+    audio: StreamAudioConfig,
 }
 
 #[derive(Clone, Debug)]
@@ -93,6 +94,7 @@ pub enum Outcome {
         selection: u64,
         muted: bool,
     },
+    Audio { selection: u64, config: StreamAudioConfig },
     Status {
         selection: u64,
         text: String,
@@ -205,7 +207,11 @@ impl Viewer {
     }
 
     pub fn muted(&self) -> bool {
-        self.intent.as_ref().is_some_and(|intent| intent.muted)
+        self.intent.as_ref().is_some_and(|intent| intent.audio.muted)
+    }
+
+    pub fn audio_config(&self, selection: u64) -> StreamAudioConfig {
+        self.intent.as_ref().filter(|i| i.selection == selection).map(|i| i.audio).unwrap_or_default()
     }
 
     /// A `stream.leave` is still waiting for its acknowledgement.
@@ -307,7 +313,7 @@ impl Viewer {
             selection,
             attempt: self.attempt,
             publication: current,
-            muted: false,
+            audio: StreamAudioConfig::default(),
         });
         self.retries = 0;
         if self.joined && self.snapshot_ready {
@@ -324,7 +330,7 @@ impl Viewer {
             selection,
             attempt: self.attempt,
             publication,
-            muted: false,
+            audio: StreamAudioConfig::default(),
         });
         self.active = None;
         self.pending_leave = None;
@@ -370,7 +376,7 @@ impl Viewer {
         if intent.selection != selection {
             return Vec::new();
         }
-        intent.muted = muted;
+        intent.audio.muted = muted;
         if self
             .active
             .as_ref()
@@ -380,6 +386,13 @@ impl Viewer {
         } else {
             Vec::new()
         }
+    }
+
+    pub fn set_audio(&mut self, selection: u64, config: StreamAudioConfig) -> Vec<Outcome> {
+        let config = config.normalized();
+        let Some(intent) = self.intent.as_mut().filter(|i| i.selection == selection) else { return Vec::new(); };
+        intent.audio = config;
+        self.active.as_ref().is_some_and(|a| a.selection == selection).then(|| Outcome::Audio { selection, config }).into_iter().collect()
     }
 
     /// `stream.*` events. Signaling from an attempt that is no longer active
@@ -947,7 +960,7 @@ impl Viewer {
 
     fn start(&mut self, intent: Intent, publication: Publication, now: Instant) -> Vec<Outcome> {
         let selection = intent.selection;
-        let muted = intent.muted;
+        let muted = intent.audio.muted;
         let mut request = self.signal(
             "stream.watch",
             json!({

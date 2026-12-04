@@ -235,6 +235,12 @@ async fn run_session(
                         return end;
                     }
                 }
+                Pending::StreamAudio(selection, config) => {
+                    let outcomes = viewer.set_audio(selection, config);
+                    if let Err(end) = live.apply(outcomes, viewer).await {
+                        return end;
+                    }
+                }
                 Pending::Controls(controls, self_muted) => {
                     let output = controls.output.clone();
                     let actions = controller.update_controls(controls, self_muted);
@@ -581,6 +587,9 @@ pub(super) fn run(
                     }
                     Pending::StreamMute(selection, muted) => {
                         let _ = viewer.set_muted(selection, muted);
+                    }
+                    Pending::StreamAudio(selection, config) => {
+                        let _ = viewer.set_audio(selection, config);
                     }
                     Pending::Screen(ScreenCommand::Stop) => {
                         // The user stopped the broadcast while the call is

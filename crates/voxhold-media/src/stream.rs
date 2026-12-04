@@ -1,7 +1,10 @@
 //! One WebRTC engine per viewing attempt. The deterministic decisions live in
 //! `viewer`; this file only drives the media engine and reports what it sees.
 
-use crate::{Candidate, Command, Event, IceServer, Media, VideoFrame};
+use crate::{
+    Candidate, Command, Event, IceServer, Media, VideoFrame,
+    viewer_audio::{StreamAudioConfig, ViewerAudioMode, ViewerAudioSlot},
+};
 use std::time::Duration;
 
 /// An engine event that belongs to the current attempt. Signaling is returned
@@ -45,6 +48,9 @@ pub enum EngineUpdate {
 pub struct StreamViewer {
     media: Media,
     muted: bool,
+    audio: StreamAudioConfig,
+    audio_mode: Option<(u64, ViewerAudioMode)>,
+    pending_audio_mode: Option<(u64, ViewerAudioMode)>,
     /// The last output requested from the player versus the endpoint it has
     /// actually confirmed. A failed switch leaves `applied` on the previous
     /// device so the same request can be retried instead of being dropped.
@@ -72,7 +78,26 @@ impl StreamViewer {
         muted: bool,
         attempt: u64,
     ) -> Result<Self, String> {
-        let media = Media::new().map_err(|error| format!("{error:?}"))?;
+        Self::start_with_audio(
+            servers,
+            policy,
+            output,
+            StreamAudioConfig::clamped(100, muted),
+            attempt,
+        )
+    }
+
+    /// Start a viewer engine with an explicit initial `StreamAudioConfig`.
+    pub fn start_with_audio(
+        servers: Vec<IceServer>,
+        policy: String,
+        output: Option<String>,
+        audio: StreamAudioConfig,
+        attempt: u64,
+    ) -> Result<Self, String> {
+        let audio = audio.normalized();
+        let viewer_audio = ViewerAudioSlot::new(audio);
+        let media = Media::new_with_viewer_audio(viewer_audio).map_err(|error| format!("{error:?}"))?;
         media
             .command(Command::ViewStart {
                 ice_servers: servers,
@@ -80,14 +105,12 @@ impl StreamViewer {
                 output: output.clone(),
             })
             .map_err(|error| format!("{error:?}"))?;
-        if muted {
-            media
-                .command(Command::ViewAudio { muted: true })
-                .map_err(|error| format!("{error:?}"))?;
-        }
         Ok(Self {
             media,
-            muted,
+            muted: audio.muted,
+            audio,
+            audio_mode: None,
+            pending_audio_mode: None,
             requested_output: output.clone(),
             applied_output: output,
             output_working: true,
@@ -128,6 +151,7 @@ impl StreamViewer {
             events: events.clone(),
             capture: std::sync::Arc::new(crate::voice::CaptureGate::default()),
             video: video.clone(),
+            viewer_audio: ViewerAudioSlot::default(),
             stop: std::sync::Arc::new(tokio::sync::Notify::new()),
             worker: None,
         };
@@ -135,6 +159,9 @@ impl StreamViewer {
             Self {
                 media,
                 muted: false,
+                audio: StreamAudioConfig::default(),
+                audio_mode: None,
+                pending_audio_mode: None,
                 requested_output: None,
                 applied_output: None,
                 output_working: true,
@@ -181,10 +208,14 @@ impl StreamViewer {
                 events,
                 capture: std::sync::Arc::new(crate::voice::CaptureGate::default()),
                 video,
+                viewer_audio: ViewerAudioSlot::default(),
                 stop: std::sync::Arc::new(tokio::sync::Notify::new()),
                 worker: Some(worker),
             },
             muted: false,
+            audio: StreamAudioConfig::default(),
+            audio_mode: None,
+            pending_audio_mode: None,
             requested_output: None,
             applied_output: None,
             output_working: true,
@@ -194,11 +225,31 @@ impl StreamViewer {
     }
 
     pub fn set_muted(&mut self, muted: bool) -> Result<(), String> {
-        self.media
-            .command(Command::ViewAudio { muted })
-            .map_err(|error| format!("{error:?}"))?;
+        self.media.viewer_audio().set_muted(muted);
+        self.audio.muted = muted;
         self.muted = muted;
         Ok(())
+    }
+
+    /// Update the stream viewer's 0–200% audio config through the coalesced
+    /// `ViewerAudioSlot` without flooding `mpsc::try_send` or recreating the peer.
+    pub fn set_audio(&mut self, config: StreamAudioConfig) {
+        let config = config.normalized();
+        self.media.viewer_audio().set(config);
+        self.audio = config;
+        self.muted = config.muted;
+    }
+
+    pub fn audio(&self) -> StreamAudioConfig {
+        self.audio
+    }
+
+    pub fn audio_mode(&self) -> Option<(u64, ViewerAudioMode)> {
+        self.audio_mode
+    }
+
+    pub fn take_audio_mode(&mut self) -> Option<(u64, ViewerAudioMode)> {
+        self.pending_audio_mode.take()
     }
 
     /// The output device setting is shared with the voice session, so a
@@ -247,6 +298,7 @@ impl StreamViewer {
     /// Synchronously silence and stop the stream player's audio path before
     /// its engine is dropped on the background release thread.
     pub fn revoke_audio(&self) {
+        self.media.viewer_audio().set_muted(true);
         let _ = self.media.command(Command::ViewAudio { muted: true });
         self.media.stop();
     }
@@ -278,82 +330,91 @@ impl StreamViewer {
         height: u32,
         request: &mut bool,
     ) -> Option<EngineUpdate> {
-        let Some(event) = self.media.poll(Duration::ZERO) else {
-            // No engine event: a player request or a new picture surface is
-            // the only remaining reason to touch the decoder.
-            if !*request && (width, height) == self.viewport {
-                return None;
-            }
-            if !self.media.read_video(frame, width, height) {
-                // Nothing newer was decoded, or the surface could not be
-                // read. Keep the request: it means "prepare the next
-                // picture", so it is served by the next decoded frame instead
-                // of forcing the player to ask again.
-                return None;
-            }
-            // Only a completed read counts. A failed attempt leaves the
-            // viewport unchanged so the next poll retries it.
-            *request = false;
-            self.viewport = (width, height);
-            return Some(EngineUpdate::Repaint);
-        };
-        match event {
-            Event::Frame => {
-                if *request || (width, height) != self.viewport {
-                    if !self.media.read_video(frame, width, height) {
-                        // The frame was decoded even if the picture cannot be
-                        // prepared or was already read before the event arrived.
-                        // Keep the request and viewport for the next poll.
-                        return Some(EngineUpdate::Decoded);
-                    }
-                    *request = false;
-                    // The fresh frame now owns the picture surface, so the
-                    // idle path must use this size as its baseline. Without
-                    // it a later smaller viewport looks unchanged and the
-                    // stale larger texture survives a fullscreen exit.
-                    self.viewport = (width, height);
-                    return Some(EngineUpdate::Frame);
+        loop {
+            let Some(event) = self.media.poll(Duration::ZERO) else {
+                // No engine event: a player request or a new picture surface is
+                // the only remaining reason to touch the decoder.
+                if !*request && (width, height) == self.viewport {
+                    return None;
                 }
-                // Video arrived, but no picture was requested. Still report
-                // the decode so the state machine confirms the connection;
-                // the picture is prepared on the next request or resize.
-                Some(EngineUpdate::Decoded)
-            }
-            Event::Answer { sdp } => Some(EngineUpdate::Answer(sdp)),
-            Event::Ice(candidate) => Some(EngineUpdate::Ice(candidate)),
-            Event::State { state } => Some(EngineUpdate::State(state)),
-            Event::VideoStats {
-                bytes_received,
-                frames_decoded,
-            } => Some(EngineUpdate::Stats {
-                attempt: self.attempt,
-                bytes_received,
-                frames_decoded,
-            }),
-            Event::Error { message } => Some(EngineUpdate::Error(message.into())),
-            Event::Output {
-                applied,
-                audible,
-                working,
-                error,
-            } => {
-                self.applied_output = applied.clone();
-                self.requested_output = applied.clone();
-                self.output_working = working;
-                Some(EngineUpdate::Output {
+                if !self.media.read_video(frame, width, height) {
+                    // Nothing newer was decoded, or the surface could not be
+                    // read. Keep the request: it means "prepare the next
+                    // picture", so it is served by the next decoded frame instead
+                    // of forcing the player to ask again.
+                    return None;
+                }
+                // Only a completed read counts. A failed attempt leaves the
+                // viewport unchanged so the next poll retries it.
+                *request = false;
+                self.viewport = (width, height);
+                return Some(EngineUpdate::Repaint);
+            };
+            match event {
+                Event::Frame => {
+                    if *request || (width, height) != self.viewport {
+                        if !self.media.read_video(frame, width, height) {
+                            // The frame was decoded even if the picture cannot be
+                            // prepared or was already read before the event arrived.
+                            // Keep the request and viewport for the next poll.
+                            return Some(EngineUpdate::Decoded);
+                        }
+                        *request = false;
+                        // The fresh frame now owns the picture surface, so the
+                        // idle path must use this size as its baseline. Without
+                        // it a later smaller viewport looks unchanged and the
+                        // stale larger texture survives a fullscreen exit.
+                        self.viewport = (width, height);
+                        return Some(EngineUpdate::Frame);
+                    }
+                    // Video arrived, but no picture was requested. Still report
+                    // the decode so the state machine confirms the connection;
+                    // the picture is prepared on the next request or resize.
+                    return Some(EngineUpdate::Decoded);
+                }
+                Event::Answer { sdp } => return Some(EngineUpdate::Answer(sdp)),
+                Event::Ice(candidate) => return Some(EngineUpdate::Ice(candidate)),
+                Event::State { state } => return Some(EngineUpdate::State(state)),
+                Event::VideoStats {
+                    bytes_received,
+                    frames_decoded,
+                } => {
+                    return Some(EngineUpdate::Stats {
+                        attempt: self.attempt,
+                        bytes_received,
+                        frames_decoded,
+                    });
+                }
+                Event::Error { message } => return Some(EngineUpdate::Error(message.into())),
+                Event::Output {
                     applied,
                     audible,
                     working,
-                    error: error.map(str::to_owned),
-                })
+                    error,
+                } => {
+                    self.applied_output = applied.clone();
+                    self.requested_output = applied.clone();
+                    self.output_working = working;
+                    return Some(EngineUpdate::Output {
+                        applied,
+                        audible,
+                        working,
+                        error: error.map(str::to_owned),
+                    });
+                }
+                Event::ViewerAudioMode { revision, mode } => {
+                    self.audio_mode = Some((revision, mode));
+                    self.pending_audio_mode = Some((revision, mode));
+                    continue;
+                }
+                Event::Track { .. }
+                | Event::Level { .. }
+                | Event::InputLevel { .. }
+                | Event::Audio { .. }
+                | Event::Playout(_)
+                | Event::InputApplied { .. }
+                | Event::DeviceError { .. } => return None,
             }
-            Event::Track { .. }
-            | Event::Level { .. }
-            | Event::InputLevel { .. }
-            | Event::Audio { .. }
-            | Event::Playout(_)
-            | Event::InputApplied { .. }
-            | Event::DeviceError { .. } => None,
         }
     }
 }
@@ -597,5 +658,29 @@ mod tests {
             commands.try_recv(),
             Ok(Command::ViewOutput { output: Some(output) }) if output == "usb-a"
         ));
+    }
+
+    #[test]
+    fn rapid_audio_updates_coalesce_without_flooding_commands() {
+        let (mut viewer, mut commands, events, _video) = headless(None);
+        for percent in 0..=200_u16 {
+            viewer.set_audio(StreamAudioConfig::clamped(percent, false));
+        }
+        assert!(
+            commands.try_recv().is_err(),
+            "set_audio must coalesce via ViewerAudioSlot instead of mpsc"
+        );
+        assert_eq!(viewer.audio(), StreamAudioConfig::clamped(200, false));
+        events.push(Event::ViewerAudioMode {
+            revision: 201,
+            mode: ViewerAudioMode::Software,
+        });
+        let mut frame = VideoFrame::default();
+        let mut request = false;
+        assert!(viewer.poll(&mut frame, 1, 1, &mut request).is_none());
+        assert_eq!(
+            viewer.take_audio_mode(),
+            Some((201, ViewerAudioMode::Software))
+        );
     }
 }

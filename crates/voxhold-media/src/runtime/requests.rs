@@ -4,6 +4,7 @@ use super::recovery::{PublishRecovery, Rotation};
 use super::*;
 use crate::publisher::PublishRequest;
 use crate::screen_capture::SourceKind;
+use crate::viewer_audio::StreamAudioConfig;
 
 /// Selecting and closing a stream share one last-value slot. A stale close can
 /// therefore never overtake a newer watch intent.
@@ -187,6 +188,7 @@ pub(super) struct Requests {
     pub(super) local_mutes: Mutex<VecDeque<(String, bool)>>,
     pub(super) stream: Mutex<StreamRequests>,
     pub(super) stream_mute: Mutex<Option<(u64, bool)>>,
+    pub(super) stream_audio: Mutex<Option<(u64, StreamAudioConfig)>>,
     /// Screen-share actions in order. Low frequency (a few per minute), so a
     /// small bounded queue keeps open→publish→cancel ordering.
     pub(super) screen: Mutex<VecDeque<ScreenCommand>>,
@@ -229,6 +231,7 @@ pub(super) enum Pending {
     Input(InputRequest),
     Controls(Controls, bool),
     StreamMute(u64, bool),
+    StreamAudio(u64, StreamAudioConfig),
     LocalMute(String, bool),
     /// `true` = resumed, `false` = suspended.
     Power(bool),
@@ -287,6 +290,11 @@ impl Requests {
         if let Ok(mut mute) = self.stream_mute.lock() {
             if let Some((selection, muted)) = mute.take() {
                 return Some(Pending::StreamMute(selection, muted));
+            }
+        }
+        if let Ok(mut audio) = self.stream_audio.lock() {
+            if let Some((selection, config)) = audio.take() {
+                return Some(Pending::StreamAudio(selection, config));
             }
         }
         let item = self.local_mutes.lock().ok()?.pop_front();

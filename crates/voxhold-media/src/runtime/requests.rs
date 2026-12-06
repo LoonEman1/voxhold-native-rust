@@ -361,6 +361,12 @@ impl Requests {
         }
     }
 
+    pub(super) fn rotation_aborted(&self) {
+        if let Ok(mut rotation) = self.rotation.lock() {
+            rotation.abort();
+        }
+    }
+
     /// Stop, Leave or a newer publish supersedes the captured broadcast.
     pub(super) fn cancel_publish_recovery(&self) {
         self.publish_cancel_epoch.fetch_add(1, Ordering::SeqCst);

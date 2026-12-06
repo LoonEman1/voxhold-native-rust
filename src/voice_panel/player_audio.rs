@@ -257,15 +257,15 @@ impl VoicePanel {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(
-                        img(if muted {
+                    .child(super::view::vector_icon(
+                        if muted {
                             "icons/headphones-off.svg"
                         } else {
                             "icons/volume.svg"
-                        })
-                        .w(px(16.))
-                        .h(px(16.)),
-                    ),
+                        },
+                        16.,
+                        rgb(if muted { c.danger } else { c.fg }),
+                    )),
             )
             .on_click(cx.listener(|panel, _, _, cx| panel.toggle_stream_mute(cx)))
             .into_any_element();

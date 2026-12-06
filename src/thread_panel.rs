@@ -758,7 +758,7 @@ impl Render for ThreadPanel {
                         .id("thread-latest")
                         .cursor_pointer()
                         .text_size(px(12.))
-                        .text_color(crate::ink(p.lime))
+                        .text_color(crate::ink(p.story_accent))
                         .on_click(cx.listener(|s, _, _, cx| s.load(0, cx)))
                         .child("К последним"),
                 );
@@ -895,7 +895,8 @@ impl Render for ThreadPanel {
                         .h(px(38.))
                         .rounded(px(10.))
                         .bg(crate::ink(p.lime))
-                        .text_color(crate::ink(0x10100f))
+                        .hover(|s| s.bg(crate::ink(p.accent_button_hover)))
+                        .text_color(crate::ink(p.accent_button_ink))
                         .font_weight(gpui::FontWeight::BOLD)
                         .flex()
                         .items_center()

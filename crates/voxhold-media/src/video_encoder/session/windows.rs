@@ -27,11 +27,12 @@ use std::{
 
 use windows::{
     Win32::{
-        Foundation::E_FAIL,
+        Foundation::{E_FAIL, VARIANT_TRUE},
         Media::MediaFoundation::{
-            CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncVideoForceKeyFrame, ICodecAPI,
-            IMFActivate, IMFAttributes, IMFMediaEventGenerator, IMFMediaType, IMFSample,
-            IMFTransform, METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE,
+            CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncMPVDefaultBPictureCount,
+            CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
+            IMFAttributes, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform,
+            METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE,
             MF_E_NOTACCEPTING, MF_EVENT_FLAG_NO_WAIT, MF_EVENT_MFT_INPUT_STREAM_ID, MF_MT_SUBTYPE,
             MFCreateMemoryBuffer, MFCreateSample, MFSampleExtension_CleanPoint,
             MFT_ENUM_ADAPTER_LUID, MFT_ENUM_HARDWARE_VENDOR_ID_Attribute,
@@ -39,7 +40,7 @@ use windows::{
             MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_STREAMING,
             MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
         },
-        System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VT_UI4},
+        System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VT_BOOL, VT_UI4},
     },
     core::{Error, GUID, Interface, Result as WinResult},
 };
@@ -48,8 +49,8 @@ use crate::screen_capture::CapturedImage;
 use crate::video_encoder::{
     AdapterInfo, AdapterLuid, Codec, EncodeQuery, EncoderReason, av1, h264,
     windows::{
-        EVENT_POLL, Stage, StageError, classify, codec_format, configure_types_for, enumerate_mfts,
-        receive_output, sample_bytes, sequence_header, unlock_async,
+        EVENT_POLL, ReceiveOutcome, Stage, StageError, classify, codec_format, configure_types_for,
+        enumerate_mfts, receive_output, sample_bytes, sequence_header, unlock_async,
     },
 };
 use tokio::sync::mpsc as input_queue;
@@ -61,13 +62,13 @@ use super::{
 
 /// Frames waiting for the encoder. Two frames is the whole overrun a driver
 /// may accumulate before the newest capture is dropped.
-const INPUT_QUEUE: usize = 2;
+pub(super) const INPUT_QUEUE: usize = 2;
 /// Encoded packets waiting for the engine thread.
-const OUTPUT_QUEUE: usize = 8;
+pub(super) const OUTPUT_QUEUE: usize = 8;
 /// Bound of a teardown join; the release thread must not hang on a driver.
 const SHUTDOWN_JOIN: Duration = Duration::from_secs(3);
 /// Bound of the activation handshake of [`HardwareEncoder::open`].
-const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One live session handle. Dropping it releases the encoder thread and its
 /// transform.
@@ -81,31 +82,31 @@ pub(crate) struct HardwareEncoder {
     released: bool,
 }
 
-struct Shared {
-    force_key: AtomicBool,
-    bitrate: AtomicU32,
-    stop: AtomicBool,
-    failure: Mutex<Option<GpuEncoderFailure>>,
-    counters: Counters,
+pub(super) struct Shared {
+    pub(super) force_key: AtomicBool,
+    pub(super) bitrate: AtomicU32,
+    pub(super) stop: AtomicBool,
+    pub(super) failure: Mutex<Option<GpuEncoderFailure>>,
+    pub(super) counters: Counters,
     /// Converted pictures owned by this session. The worker returns each one
     /// after the Media Foundation sample has copied it.
-    pool: Nv12Pool,
+    pub(super) pool: Nv12Pool,
 }
 
 #[derive(Default)]
-struct Counters {
-    submitted: AtomicU64,
-    dropped_input: AtomicU64,
-    encoded: AtomicU64,
-    keyframes: AtomicU64,
-    dropped_output: AtomicU64,
-    keyframe_requests: AtomicU64,
-    bitrate_bps: AtomicU32,
-    bitrate_applied: AtomicBool,
+pub(super) struct Counters {
+    pub(super) submitted: AtomicU64,
+    pub(super) dropped_input: AtomicU64,
+    pub(super) encoded: AtomicU64,
+    pub(super) keyframes: AtomicU64,
+    pub(super) dropped_output: AtomicU64,
+    pub(super) keyframe_requests: AtomicU64,
+    pub(super) bitrate_bps: AtomicU32,
+    pub(super) bitrate_applied: AtomicBool,
 }
 
 impl Shared {
-    fn new(bitrate_bps: u32) -> Self {
+    pub(super) fn new(bitrate_bps: u32) -> Self {
         let counters = Counters::default();
         counters.bitrate_bps.store(bitrate_bps, Ordering::Release);
         Self {
@@ -118,7 +119,7 @@ impl Shared {
         }
     }
 
-    fn counters(&self) -> EncoderCounters {
+    pub(super) fn counters(&self) -> EncoderCounters {
         EncoderCounters {
             submitted: self.counters.submitted.load(Ordering::Relaxed),
             dropped_input: self.counters.dropped_input.load(Ordering::Relaxed),
@@ -131,7 +132,7 @@ impl Shared {
         }
     }
 
-    fn fail(&self, message: String, device_lost: bool) {
+    pub(super) fn fail(&self, message: String, device_lost: bool) {
         let mut failure = self.failure.lock().unwrap();
         if failure.is_none() {
             *failure = Some(GpuEncoderFailure {
@@ -287,7 +288,7 @@ impl Drop for HardwareEncoder {
     }
 }
 
-fn join_bounded(thread: JoinHandle<()>) {
+pub(super) fn join_bounded(thread: JoinHandle<()>) {
     let deadline = Instant::now() + SHUTDOWN_JOIN;
     while !thread.is_finished() {
         if Instant::now() >= deadline {
@@ -324,7 +325,7 @@ fn worker(
                 return;
             }
         };
-    let info = match unsafe { transform.GetOutputStreamInfo(0) } {
+    let mut info = match unsafe { transform.GetOutputStreamInfo(0) } {
         Ok(info) => info,
         Err(error) => {
             let _ = ready.send(Err(format!(
@@ -334,8 +335,8 @@ fn worker(
             return;
         }
     };
-    let provides_samples = info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
-    let header = match unsafe { transform.GetOutputCurrentType(0) } {
+    let mut provides_samples = info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
+    let mut header = match unsafe { transform.GetOutputCurrentType(0) } {
         Ok(media_type) => unsafe { sequence_header(&media_type) },
         Err(_) => Vec::new(),
     };
@@ -345,6 +346,7 @@ fn worker(
         None
     };
     let codec_api: Option<ICodecAPI> = transform.cast().ok();
+    configure_low_latency(codec_api.as_ref());
     // The mean bitrate must be set before the encoder starts streaming: some
     // MFTs stop announcing input when it is changed on a live stream. Later
     // changes (rate control) use the same codec API on the running session.
@@ -367,6 +369,9 @@ fn worker(
     let mut pending: VecDeque<Nv12Frame> = VecDeque::new();
     let mut key_pending = true;
     let mut kicked = false;
+    let mut need_input: u32 = if generator.is_none() { 1 } else { 0 };
+    let mut have_output = false;
+    let mut input_stream = 0u32;
     let mut last_timestamp = 0i64;
     let duration = (10_000_000i64 / i64::from(query.fps.max(1))).max(1);
     let mut disconnected = false;
@@ -397,8 +402,6 @@ fn worker(
                 }
             }
         }
-        let mut have_output = generator.is_none();
-        let mut input_stream = 0u32;
         if let Some(generator) = generator.as_ref() {
             loop {
                 match unsafe { generator.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
@@ -418,6 +421,7 @@ fn worker(
                                 input_stream =
                                     unsafe { event.GetUINT32(&MF_EVENT_MFT_INPUT_STREAM_ID) }
                                         .unwrap_or(0);
+                                need_input = need_input.saturating_add(1);
                             } else if kind == METransformHaveOutput.0 as u32 {
                                 have_output = true;
                             }
@@ -433,7 +437,19 @@ fn worker(
             }
         }
         let mut worked = false;
-        if let Some(frame) = pending.front() {
+        if (generator.is_none() || need_input > 0)
+            && let Some(frame) = pending.front()
+        {
+            if frame.width != query.width || frame.height != query.height {
+                fail(
+                    &shared,
+                    EncoderReason::ProbeFailed(
+                        "размер входного кадра не совпадает с параметрами кодировщика".into(),
+                    ),
+                );
+                unsafe { stop_stream(&transform) };
+                return;
+            }
             let timestamp = frame.timestamp_us.max(last_timestamp + 1);
             if key_pending {
                 force_keyframe(codec_api.as_ref());
@@ -452,11 +468,19 @@ fn worker(
                 Ok(()) => {
                     last_timestamp = timestamp;
                     shared.counters.submitted.fetch_add(1, Ordering::Relaxed);
-                    kicked = true;
+                    if generator.is_some() {
+                        need_input = need_input.saturating_sub(1);
+                    } else {
+                        kicked = true;
+                    }
                     worked = true;
                     consumed = true;
                 }
-                Err(error) if error.code() == MF_E_NOTACCEPTING => {}
+                Err(error) if error.code() == MF_E_NOTACCEPTING => {
+                    if generator.is_some() {
+                        need_input = 0;
+                    }
+                }
                 Err(error) => {
                     fail(&shared, classify(error, Stage::Input, &adapter));
                     unsafe { stop_stream(&transform) };
@@ -469,7 +493,7 @@ fn worker(
                 shared.pool.release(frame.width, frame.height, frame.data);
             }
         }
-        if kicked {
+        if generator.is_none() && kicked {
             have_output = true;
         }
         if let Some(target) = initial_retry
@@ -483,9 +507,17 @@ fn worker(
         if have_output {
             have_output = false;
             match unsafe { receive_output(&transform, info.cbSize, provides_samples, &adapter) } {
-                Ok(Some(sample)) => {
+                Ok(ReceiveOutcome::Sample(sample)) => {
                     worked = true;
-                    match emit(codec, &header, &sample, &packets, &shared) {
+                    match emit(
+                        codec,
+                        &header,
+                        query.width,
+                        query.height,
+                        &sample,
+                        &packets,
+                        &shared,
+                    ) {
                         Emit::Stop => {
                             unsafe { stop_stream(&transform) };
                             return;
@@ -502,7 +534,19 @@ fn worker(
                         Emit::Empty => {}
                     }
                 }
-                Ok(None) => {}
+                Ok(ReceiveOutcome::StreamChanged) => {
+                    worked = true;
+                    if let Ok(updated) = unsafe { transform.GetOutputStreamInfo(0) } {
+                        info = updated;
+                        provides_samples =
+                            info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
+                    }
+                    if let Ok(media_type) = unsafe { transform.GetOutputCurrentType(0) } {
+                        header = unsafe { sequence_header(&media_type) };
+                    }
+                    have_output = true;
+                }
+                Ok(ReceiveOutcome::Empty) => {}
                 Err(StageError::Reason(EncoderReason::ProbeFailed(detail)))
                     if detail.contains("0x8000ffff") =>
                 {
@@ -528,7 +572,7 @@ fn worker(
     unsafe { stop_stream(&transform) };
 }
 
-fn shared_bitrate(shared: &Shared) -> u32 {
+pub(super) fn shared_bitrate(shared: &Shared) -> u32 {
     shared.counters.bitrate_bps.load(Ordering::Acquire)
 }
 
@@ -602,7 +646,7 @@ unsafe fn activate(
 /// exposes it, and the session keeps the requested adapter and reports
 /// [`AdapterEvidence::PlanEcho`]; that value is not proof of which adapter of
 /// the vendor is open.
-unsafe fn mft_adapter_evidence(
+pub(super) unsafe fn mft_adapter_evidence(
     transform: &IMFTransform,
     activate: &IMFActivate,
     requested: &AdapterInfo,
@@ -693,7 +737,7 @@ unsafe fn input_sample(
 }
 
 /// What one encoded sample did.
-enum Emit {
+pub(super) enum Emit {
     /// A packet was queued; `keyframe` is its real type.
     Encoded { keyframe: bool },
     /// The sample was empty (the driver only announced output).
@@ -702,9 +746,11 @@ enum Emit {
     Stop,
 }
 
-fn emit(
+pub(super) fn emit(
     codec: Codec,
     header: &[u8],
+    width: u32,
+    height: u32,
     sample: &IMFSample,
     packets: &SyncSender<EncodedAccessUnit>,
     shared: &Shared,
@@ -738,6 +784,8 @@ fn emit(
     let packet = EncodedAccessUnit {
         payload,
         keyframe,
+        width,
+        height,
         timestamp_us: (timestamp / 10).max(0),
     };
     match packets.try_send(packet) {
@@ -761,7 +809,7 @@ fn emit(
 
 fn is_keyframe(codec: Codec, bytes: &[u8], header: &[u8]) -> bool {
     match codec {
-        Codec::H264 => h264::nal_types(bytes).contains(&5),
+        Codec::H264 => h264::has_idr(bytes),
         Codec::Vp8 => bytes.first().is_some_and(|byte| byte & 0x01 == 0),
         // VP9 uncompressed header: frame_marker (2 bits), profile low/high,
         // show_existing_frame, then frame_type where 0 is KEY_FRAME.
@@ -780,10 +828,7 @@ fn with_decoder_config(codec: Codec, mut payload: Vec<u8>, header: &[u8]) -> Vec
         return payload;
     }
     let needs = match codec {
-        Codec::H264 => {
-            let types = h264::nal_types(&payload);
-            !(types.contains(&7) && types.contains(&8))
-        }
+        Codec::H264 => !h264::has_sps_pps(&payload),
         Codec::Av1 => !av1::has_sequence_header(&payload),
         _ => false,
     };
@@ -796,7 +841,7 @@ fn with_decoder_config(codec: Codec, mut payload: Vec<u8>, header: &[u8]) -> Vec
     combined
 }
 
-fn apply_bitrate(api: Option<&ICodecAPI>, shared: &Shared, target_bps: u32) -> bool {
+pub(super) fn apply_bitrate(api: Option<&ICodecAPI>, shared: &Shared, target_bps: u32) -> bool {
     let applied = api.is_some_and(|api| {
         let value = ui4_variant(target_bps);
         unsafe { api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &value) }.is_ok()
@@ -812,11 +857,36 @@ fn apply_bitrate(api: Option<&ICodecAPI>, shared: &Shared, target_bps: u32) -> b
     applied
 }
 
-fn force_keyframe(api: Option<&ICodecAPI>) {
+pub(super) fn configure_low_latency(api: Option<&ICodecAPI>) {
+    let Some(api) = api else {
+        return;
+    };
+    let low_latency = bool_variant(VARIANT_TRUE.0);
+    let _ = unsafe { api.SetValue(&CODECAPI_AVLowLatencyMode, &low_latency) };
+    let b_frames = ui4_variant(0);
+    let _ = unsafe { api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &b_frames) };
+}
+
+pub(super) fn force_keyframe(api: Option<&ICodecAPI>) {
     if let Some(api) = api {
         let value = ui4_variant(1);
         let _ = unsafe { api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &value) };
     }
+}
+
+fn bool_variant(value: i16) -> VARIANT {
+    let mut variant = VARIANT::default();
+    unsafe {
+        variant.Anonymous = VARIANT_0 {
+            Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                vt: VT_BOOL,
+                ..Default::default()
+            }),
+        };
+        let inner: &mut VARIANT_0_0 = &mut variant.Anonymous.Anonymous;
+        inner.Anonymous.boolVal = windows::Win32::Foundation::VARIANT_BOOL(value);
+    }
+    variant
 }
 
 fn ui4_variant(value: u32) -> VARIANT {
@@ -834,7 +904,7 @@ fn ui4_variant(value: u32) -> VARIANT {
     variant
 }
 
-fn fail(shared: &Shared, reason: EncoderReason) {
+pub(super) fn fail(shared: &Shared, reason: EncoderReason) {
     let device_lost = matches!(reason, EncoderReason::DeviceDisabled(_));
     shared.fail(
         format!("Аппаратный кодировщик остановился: {reason}"),
@@ -842,7 +912,7 @@ fn fail(shared: &Shared, reason: EncoderReason) {
     );
 }
 
-unsafe fn stop_stream(transform: &IMFTransform) {
+pub(super) unsafe fn stop_stream(transform: &IMFTransform) {
     unsafe {
         let _ = transform.ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
         let _ = transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);

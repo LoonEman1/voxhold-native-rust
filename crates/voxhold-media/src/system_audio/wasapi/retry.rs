@@ -139,7 +139,15 @@ fn run_with<D, O, C, P>(
         }
         let device = match open(scope) {
             Ok(device) => device,
-            Err(Failure::Reopen(message) | Failure::Fatal(message)) => {
+            Err(Failure::Fatal(message)) => {
+                if first {
+                    let _ = ready.send(Err(message));
+                } else {
+                    shared.fail(message);
+                }
+                return;
+            }
+            Err(Failure::Reopen(message)) => {
                 if first {
                     // The publication never started, so this is the startup
                     // error rather than a system-audio runtime error.

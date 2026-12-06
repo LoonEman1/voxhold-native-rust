@@ -3,10 +3,14 @@
 //! the fit rules stay in one file while the OS captures stay reviewable here.
 
 use super::*;
-use ::windows::Win32::Foundation::{HWND, LPARAM, RECT};
+use ::windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT};
 use ::windows::Win32::Graphics::Gdi::{
     DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR,
     MONITORINFO, MONITORINFOEXW,
+};
+use ::windows::Win32::System::Threading::{
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, SetWaitableTimer,
+    TIMER_ALL_ACCESS, WaitForSingleObject,
 };
 use ::windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
@@ -219,7 +223,7 @@ fn capturer_monitors(sources: &[CaptureSource]) -> Vec<CapturerMonitor> {
 }
 
 /// A NUL-terminated wide string from the Win32 fixed-size buffers.
-fn wide_to_string(units: &[u16]) -> String {
+pub(super) fn wide_to_string(units: &[u16]) -> String {
     let len = units
         .iter()
         .position(|unit| *unit == 0)
@@ -404,6 +408,11 @@ pub(super) fn run(
                 &mut buffer,
                 &mut scratch,
             ) {
+                if let Ok(mut slot) = converter_failure.lock()
+                    && matches!(*slot, Some(CaptureFailure::Temporary))
+                {
+                    *slot = None;
+                }
                 let picture =
                     throttle
                         .poll(Instant::now(), &preview_demand)
@@ -433,6 +442,7 @@ pub(super) fn run(
         }
     });
     let _ = ready.send(Ok(()));
+    let mut timer = WaitTimer::new();
     let interval = Duration::from_secs(1) / fps.clamp(1, crate::publisher::MAX_SCREEN_FPS);
     let mut deadline = Instant::now();
     while !stop.load(Ordering::SeqCst) {
@@ -445,9 +455,53 @@ pub(super) fn run(
         deadline += interval;
         let now = Instant::now();
         if let Some(delay) = deadline.checked_duration_since(now) {
-            std::thread::sleep(delay);
+            timer.sleep(delay);
         } else if now.duration_since(deadline) >= interval {
             deadline = now;
+        }
+    }
+}
+
+struct WaitTimer(Option<HANDLE>);
+
+impl WaitTimer {
+    fn new() -> Self {
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                PCWSTR::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+        }
+        .ok()
+        .filter(|h| !h.is_invalid());
+        Self(handle)
+    }
+
+    fn sleep(&mut self, delay: Duration) {
+        let Some(handle) = self.0 else {
+            std::thread::sleep(delay);
+            return;
+        };
+        let ticks_100ns = -((delay.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64);
+        if unsafe { SetWaitableTimer(handle, &ticks_100ns, 0, None, None, false) }.is_err() {
+            std::thread::sleep(delay);
+            return;
+        }
+        let _ = unsafe {
+            WaitForSingleObject(
+                handle,
+                delay.as_millis().min(u128::from(u32::MAX)) as u32 + 5,
+            )
+        };
+    }
+}
+
+impl Drop for WaitTimer {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            let _ = unsafe { CloseHandle(handle) };
         }
     }
 }

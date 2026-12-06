@@ -32,6 +32,7 @@ pub(crate) struct VoiceColors {
     pub ink: u32,
     pub danger: u32,
     pub danger_bg: u32,
+    pub accent_bg: u32,
     pub avatar_bg: u32,
     pub live_bg: u32,
 }
@@ -52,6 +53,7 @@ impl VoiceColors {
                 ink: DARK,
                 danger: p.danger,
                 danger_bg: 0xf7e2df,
+                accent_bg: 0xe2f0e8,
                 avatar_bg: 0xe3e4d9,
                 live_bg: 0xf3dedb,
             }
@@ -67,6 +69,7 @@ impl VoiceColors {
                 ink: DARK,
                 danger: DANGER,
                 danger_bg: 0x2a1c1a,
+                accent_bg: 0x1a2820,
                 avatar_bg: 0x2b2b26,
                 live_bg: 0x39201d,
             }

@@ -131,6 +131,9 @@ impl TrackSet {
             self.known.remove(&id);
             return;
         }
+        // A track that was disabled via `set_enabled(false)` while software
+        // playout was suspended or retrying must be re-enabled on attach.
+        track.set_enabled(true);
         self.known.insert(id.clone(), track.clone());
         let epochs = playout.epochs().clone();
         let epoch = epochs.activate(&id);

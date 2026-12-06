@@ -437,3 +437,24 @@ fn stereo_winout_layout_check_matches_960_samples() {
     assert_eq!(stereo.buffer_samples, VIEWER_BLOCK_SAMPLES);
     assert_eq!(stereo.buffer_bytes, VIEWER_BLOCK_SAMPLES * 2);
 }
+
+#[test]
+fn viewer_limiter_holds_steady_gain_on_sustained_200_percent_stereo_tone() {
+    let mut dsp = ViewerDsp::new(StreamAudioConfig::clamped(200, false));
+    let input = vec![30_000_i16; VIEWER_BLOCK_SAMPLES];
+    let mut out = vec![0_i16; VIEWER_BLOCK_SAMPLES];
+    // Settle through the initial 240-frame gain ramp first.
+    for _ in 0..3 {
+        dsp.process_block(&input, &mut out);
+    }
+    let settled = dsp.limiter_gain();
+    assert!(settled < 0.6 && settled > 0.4, "unexpected gain {settled}");
+    for _ in 0..15 {
+        dsp.process_block(&input, &mut out);
+        assert!(
+            (dsp.limiter_gain() - settled).abs() < 1e-12,
+            "viewer limiter oscillated: {settled} -> {}",
+            dsp.limiter_gain()
+        );
+    }
+}

@@ -35,9 +35,6 @@ fn publish_frame(
                 .map(|frame| frame.bgra)
         })
         .unwrap_or_default();
-    if next.len() < render.bgra.len() {
-        next.resize(render.bgra.len(), 0);
-    }
     let (width, height) = (render.width(), render.height());
     std::mem::swap(&mut next, &mut render.bgra);
     if let Ok(mut slot) = slot.lock() {

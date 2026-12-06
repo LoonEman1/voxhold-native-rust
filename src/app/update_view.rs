@@ -35,7 +35,7 @@ impl Voxhold {
         let tooltip = self.update.phase.tooltip(&current);
         let icon_path = self.update.phase.icon();
         let color = match &self.update.phase {
-            UpdatePhase::Available { .. } | UpdatePhase::Ready { .. } => p.lime,
+            UpdatePhase::Available { .. } | UpdatePhase::Ready { .. } => p.story_accent,
             UpdatePhase::Error { .. } => p.danger,
             _ => p.muted,
         };
@@ -461,7 +461,7 @@ impl Voxhold {
                             .rounded_full()
                             .border_2()
                             .border_color(ink(p.line))
-                            .child(icon("icons/brand.svg", 64., ink(p.lime))),
+                            .child(icon("icons/brand.svg", 64., ink(p.story_accent))),
                     )
                     .child(
                         div()
@@ -510,7 +510,7 @@ fn pref_row(
         .child(
             div()
                 .font_weight(gpui::FontWeight::BOLD)
-                .text_color(ink(if enabled { p.lime } else { p.muted }))
+                .text_color(ink(if enabled { p.story_accent } else { p.muted }))
                 .child(if enabled { "Вкл" } else { "Выкл" }),
         )
         .on_click(cx.listener(move |view, _, _, cx| on_click(view, cx)))

@@ -153,6 +153,8 @@ pub(super) async fn gpu_frame_loop<S>(
     let interval = Duration::from_secs(1) / fps.clamp(1, crate::publisher::MAX_SCREEN_FPS);
     let mut tick = tokio::time::interval(interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let self_capturing = encoder.self_capturing();
+    let packet_notify = encoder.packet_notify();
     let mut window = Instant::now();
     let mut sent_in_window = 0_u32;
     let mut first = false;
@@ -160,8 +162,17 @@ pub(super) async fn gpu_frame_loop<S>(
     let mut last_capture = Instant::now();
     let mut last_delivered = Instant::now();
     let mut delivered = 0_u64;
+    let mut last_submitted = 0_u64;
     loop {
-        tick.tick().await;
+        tokio::select! {
+            _ = tick.tick() => {}
+            _ = async {
+                match &packet_notify {
+                    Some(notify) => notify.notified().await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+        }
         if let Some(failure) = encoder.failure() {
             events.push(EngineEvent::EncoderFailed {
                 message: failure.message,
@@ -169,23 +180,8 @@ pub(super) async fn gpu_frame_loop<S>(
             });
             return;
         }
-        let mut failed = producer.failure();
-        if let Some(image) = producer.next_frame() {
-            last_capture = Instant::now();
-            size = (image.width, image.height);
-            let timestamp = wall_micros().max(last_timestamp + 1);
-            last_timestamp = timestamp;
-            let submit = encoder.submit_captured(&image, timestamp);
-            if submit != EncodeSubmit::Closed {
-                failed = None;
-            }
-            if let Some(picture) = image.preview {
-                preview.publish(picture);
-            }
-        }
-        // The pass-through encoder raises PLI/FIR as a keyframe request and
-        // the negotiated sender's target as rate control. Both go back to the
-        // driver; neither is a local decision of this loop.
+        // Apply keyframe/rate-control requests before submitting the next frame
+        // so the encoder picks them up on the incoming capture immediately.
         if source.take_keyframe_request() {
             encoder.request_keyframe();
         }
@@ -193,9 +189,41 @@ pub(super) async fn gpu_frame_loop<S>(
             let target = u32::try_from(control.target_bitrate_bps).unwrap_or(u32::MAX);
             encoder.set_bitrate(target);
         }
+        let mut failed = if self_capturing {
+            if let Some(s) = encoder.capture_size() {
+                size = s;
+            }
+            let submitted = encoder.counters().submitted;
+            if submitted > last_submitted {
+                last_submitted = submitted;
+                last_capture = Instant::now();
+            }
+            encoder.capture_failure()
+        } else {
+            let failed = producer.failure();
+            if let Some(image) = producer.next_frame() {
+                last_capture = Instant::now();
+                size = (image.width, image.height);
+                let timestamp = wall_micros().max(last_timestamp + 1);
+                last_timestamp = timestamp;
+                let submit = encoder.submit_captured(&image, timestamp);
+                let accepted = submit != EncodeSubmit::Closed;
+                if let Some(picture) = image.preview {
+                    preview.publish(picture);
+                }
+                if accepted { None } else { failed }
+            } else {
+                failed
+            }
+        };
         for _ in 0..8 {
             let Some(packet) = encoder.next_packet() else {
                 break;
+            };
+            let (width, height) = if packet.width > 0 && packet.height > 0 {
+                (packet.width, packet.height)
+            } else {
+                size
             };
             let frame = EncodedVideoFrame {
                 codec: encoded_codec(codec),
@@ -206,16 +234,17 @@ pub(super) async fn gpu_frame_loop<S>(
                 } else {
                     EncodedFrameType::Delta
                 },
-                resolution: VideoResolution {
-                    width: size.0,
-                    height: size.1,
-                },
+                resolution: VideoResolution { width, height },
                 frame_metadata: None,
             };
             if source.capture_encoded_frame(&frame) {
                 delivered += 1;
                 sent_in_window += 1;
                 last_delivered = Instant::now();
+                if self_capturing {
+                    last_capture = last_delivered;
+                    failed = None;
+                }
                 if !first {
                     first = true;
                     events.push(EngineEvent::State(crate::publisher::Connection::FirstFrame));
@@ -299,7 +328,10 @@ mod tests {
     use crate::video_encoder::{
         AdapterInfo, EncodedAccessUnit, EncoderCounters, GpuEncoderFailure, Nv12Frame,
     };
-    use std::sync::{Mutex, atomic::AtomicBool};
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU64},
+    };
     use std::time::Duration;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -432,6 +464,136 @@ mod tests {
         assert!(
             calls.contains(&Call::Bitrate(1_200_000)),
             "the pump dropped the rate-control target: {calls:?}"
+        );
+    }
+
+    struct SelfCaptureMock {
+        packets: Mutex<Vec<EncodedAccessUnit>>,
+        notify: Arc<tokio::sync::Notify>,
+        capture_error: Mutex<Option<CaptureFailure>>,
+        submitted: AtomicU64,
+    }
+
+    impl GpuEncoder for SelfCaptureMock {
+        fn self_capturing(&self) -> bool {
+            true
+        }
+
+        fn capture_failure(&self) -> Option<CaptureFailure> {
+            *self.capture_error.lock().unwrap()
+        }
+
+        fn capture_size(&self) -> Option<(u32, u32)> {
+            Some((128, 72))
+        }
+
+        fn packet_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
+            Some(self.notify.clone())
+        }
+
+        fn submit(&mut self, _frame: Nv12Frame) -> EncodeSubmit {
+            EncodeSubmit::Closed
+        }
+
+        fn next_packet(&mut self) -> Option<EncodedAccessUnit> {
+            let mut q = self.packets.lock().unwrap();
+            if q.is_empty() {
+                None
+            } else {
+                Some(q.remove(0))
+            }
+        }
+
+        fn request_keyframe(&mut self) {}
+        fn set_bitrate(&mut self, _target_bps: u32) {}
+
+        fn counters(&self) -> EncoderCounters {
+            EncoderCounters {
+                submitted: self.submitted.load(Ordering::Relaxed),
+                ..Default::default()
+            }
+        }
+
+        fn adapter(&self) -> Option<AdapterInfo> {
+            None
+        }
+
+        fn failure(&self) -> Option<GpuEncoderFailure> {
+            None
+        }
+
+        fn shutdown(&mut self) {}
+    }
+
+    struct PanicProducer;
+    impl FrameProducer for PanicProducer {
+        fn next_frame(&mut self) -> Option<crate::screen_capture::CapturedImage> {
+            panic!("self-capturing GPU encoder must not pull from FrameProducer");
+        }
+        fn failure(&self) -> Option<CaptureFailure> {
+            None
+        }
+        fn dropped(&self) -> u64 {
+            0
+        }
+    }
+
+    #[test]
+    fn self_capturing_gpu_encoder_delivers_packets_and_reports_capture_error() {
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let events = Arc::new(EventQueue::default());
+        let mock = Box::new(SelfCaptureMock {
+            packets: Mutex::new(vec![EncodedAccessUnit {
+                payload: vec![0, 0, 0, 1, 0x65],
+                keyframe: true,
+                width: 128,
+                height: 72,
+                timestamp_us: 1000,
+            }]),
+            notify: notify.clone(),
+            capture_error: Mutex::new(Some(CaptureFailure::Permanent)),
+            submitted: AtomicU64::new(1),
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            gpu_frame_loop(
+                Box::new(PanicProducer),
+                TestSource::new(false, None),
+                mock,
+                events.clone(),
+                Arc::new(PreviewStore::default()),
+                Arc::new(FrameCounters::default()),
+                60,
+                (128, 72),
+                true,
+                Codec::H264,
+            )
+            .await;
+        });
+        // Verify packet delivery emits FirstFrame and subsequent Permanent capture
+        // error emits EngineEvent::Error rather than EncoderFailed.
+        let mut saw_first = false;
+        let mut saw_error = false;
+        let mut saw_encoder_failed = false;
+        while let Some(ev) = events.pop() {
+            match ev {
+                EngineEvent::State(crate::publisher::Connection::FirstFrame) => saw_first = true,
+                EngineEvent::Error(_) => saw_error = true,
+                EngineEvent::EncoderFailed { .. } => saw_encoder_failed = true,
+                _ => {}
+            }
+        }
+        assert!(saw_first, "self-capturing GPU packet must reach FirstFrame");
+        assert!(
+            saw_error,
+            "Permanent capture failure must emit EngineEvent::Error"
+        );
+        assert!(
+            !saw_encoder_failed,
+            "capture failure must not masquerade as EncoderFailed"
         );
     }
 }

@@ -146,8 +146,11 @@ impl ViewerDsp {
             *slot = 0;
         }
         if !limited && self.limiter_gain < 1.0 {
-            self.limiter_gain =
+            let next_gain =
                 (self.limiter_gain + (1.0 - self.limiter_gain) * LIMIT_RELEASE).min(1.0);
+            if block_peak * next_gain <= VIEWER_LIMIT_CEILING {
+                self.limiter_gain = next_gain;
+            }
         }
     }
 

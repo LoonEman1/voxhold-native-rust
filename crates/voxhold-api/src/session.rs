@@ -238,8 +238,8 @@ pub(crate) fn is_account_revoked_reason(reason: &str) -> bool {
     matches!(reason.trim(), "account banned" | "account deleted")
 }
 
-/// Bounded exponential backoff with deterministic jitter for transient WS
-/// reconnects: 500ms..5s for the first 15 attempts, then up to 30s.
+/// Bounded exponential backoff with deterministic proportional jitter for
+/// transient WS reconnects: 500ms..5s for the first 15 attempts, then up to 30s.
 pub fn ws_reconnect_delay(attempt: u32, seed: u64) -> Duration {
     let base_ms: u64 = if attempt < 15 {
         500u64
@@ -249,8 +249,9 @@ pub fn ws_reconnect_delay(attempt: u32, seed: u64) -> Duration {
         let shift = (attempt - 15).min(10);
         5_000u64
             .saturating_mul(1u64.checked_shl(shift).unwrap_or(u64::MAX))
-            .min(30_000)
+            .min(24_000)
     };
+    let jitter_span = (base_ms / 4).max(250);
     let mut x = seed
         ^ (u64::from(attempt)
             .wrapping_add(1)
@@ -258,7 +259,7 @@ pub fn ws_reconnect_delay(attempt: u32, seed: u64) -> Duration {
     x ^= x >> 30;
     x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x ^= x >> 27;
-    Duration::from_millis(base_ms + (x % 251))
+    Duration::from_millis(base_ms + (x % (jitter_span + 1)))
 }
 
 /// Credentials and the 401 signal shared by every clone of one client.
@@ -475,7 +476,7 @@ impl Client {
         };
         let (socket, _) = tokio::time::timeout(
             connect_timeout,
-            tokio_tungstenite::connect_async_with_config(u.as_str(), Some(config), false),
+            tokio_tungstenite::connect_async_with_config(u.as_str(), Some(config), true),
         )
         .await
         .map_err(|_| Error::Network)?

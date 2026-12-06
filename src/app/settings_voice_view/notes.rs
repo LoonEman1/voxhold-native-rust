@@ -31,7 +31,7 @@ impl Voxhold {
             Support::Unavailable => "недоступно",
         };
         let tag_color = match support {
-            Support::Applied => p.lime,
+            Support::Applied => p.story_accent,
             Support::Automatic => p.muted,
             Support::Unavailable => p.danger,
         };

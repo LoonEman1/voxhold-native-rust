@@ -206,19 +206,20 @@ impl CaptureGate {
     /// The capture thread `capture` has dropped every buffer from before
     /// `generation` and flushed WinMM. Only its own track may transmit again;
     /// a newer capture that started before `set_track` cannot acknowledge the
-    /// old track.
-    pub(crate) fn acknowledge(&self, capture: u64, generation: u64) {
+    /// old track. Returns `true` when this instance owns the active track.
+    pub(crate) fn acknowledge(&self, capture: u64, generation: u64) -> bool {
         let mut state = self.state.lock().unwrap();
         if state.capture != Some(capture) {
-            return;
+            return false;
         }
         // The capture loop polls continuously; do not repeat a WebRTC
         // `set_enabled` for a generation this instance already confirmed.
         if state.acked.is_some_and(|acked| acked >= generation) {
-            return;
+            return true;
         }
         state.acked = Some(generation);
         self.apply(&state);
+        true
     }
 
     pub(super) fn detach(&self) {

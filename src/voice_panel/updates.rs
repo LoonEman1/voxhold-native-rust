@@ -201,10 +201,15 @@ impl VoicePanel {
                 self.sync_output_gain();
             }
             VoiceUpdate::Playout(stats) => {
+                let changed = self
+                    .playout
+                    .as_ref()
+                    .is_none_or(|prev| prev.running != stats.running);
                 self.playout = Some(stats);
                 // A final `AdmFallback` report or a reopened mixer changes the
                 // playback path: keep the sent numeric gain in step.
                 self.sync_output_gain();
+                repaint = changed || self.room_painted;
             }
             VoiceUpdate::Ended(error) => {
                 self.handle.take();
@@ -249,7 +254,7 @@ impl VoicePanel {
     fn update_local_level(&mut self, level: f64, speaking: bool, cx: &mut Context<Self>) -> bool {
         let speaking = speaking && self.phase == CallPhase::Connected && !self.controls.muted;
         let changed = self.local_speaking != speaking;
-        let repaint = changed || (self.local_level - level).abs() > 0.04;
+        let repaint = changed || (self.room_painted && (self.local_level - level).abs() > 0.04);
         self.local_speaking = speaking;
         self.local_level = level;
         if changed {

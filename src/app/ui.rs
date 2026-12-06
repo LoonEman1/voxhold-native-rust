@@ -64,6 +64,56 @@ pub(crate) fn channel_icon(kind: &str, color: gpui::Rgba) -> AnyElement {
     icon(resource, 17., color)
 }
 
+pub(super) fn role_ink(color: u32, light: bool) -> u32 {
+    if !light {
+        return color;
+    }
+    match color {
+        0xffc45d => 0x9a5b00,
+        0xa993ff => 0x5c42b8,
+        0x63d8e6 => 0x0b7285,
+        _ => color,
+    }
+}
+
+/// What a realtime event asks the controller to do next.
+#[derive(Default)]
+pub(super) struct RealtimeEffect {
+    pub(super) resync: bool,
+    pub(super) access: bool,
+    pub(super) server_removed: bool,
+    /// Removed attachment ids whose thumbnails/viewer are released on UI.
+    pub(super) attachments: Vec<String>,
+    /// Bounded tombstone rollover restarts one history refresh after batch.
+    pub(super) restart_history: bool,
+    pub(super) recents: bool,
+    pub(super) pins: bool,
+    pub(super) conversation_reactions: Vec<(i64, i64)>,
+    pub(super) recording_access: bool,
+    pub(super) recording_event: bool,
+    pub(super) voice_rooms: bool,
+}
+
+/// Text of the reconnect line in the existing chat status area. Kept apart
+/// from rendering so the `None`/`Some` contract is testable without a window.
+pub(super) fn reconnect_status_line(reconnecting: bool) -> Option<&'static str> {
+    reconnecting.then_some("Переподключаемся…")
+}
+
+/// The tray adapter uses the same fake handle as `window_hwnd` in tests; the
+/// GPUI test window has no platform HWND.
+pub(super) fn notification_hwnd(window: &gpui::Window) -> isize {
+    #[cfg(test)]
+    {
+        let _ = window;
+        super::tray::TEST_WINDOW_HANDLE
+    }
+    #[cfg(not(test))]
+    {
+        super::personal_ops::hwnd(window)
+    }
+}
+
 pub(super) fn avatar(
     image: Option<std::sync::Arc<gpui::RenderImage>>,
     name: &str,

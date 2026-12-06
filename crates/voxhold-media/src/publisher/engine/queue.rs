@@ -52,7 +52,10 @@ fn protected(event: &EngineEvent) -> bool {
     matches!(
         event,
         EngineEvent::Answer(_)
+            | EngineEvent::State(_)
             | EngineEvent::Bitrate { .. }
+            | EngineEvent::EncoderOpened(_)
+            | EngineEvent::EncoderFailed { .. }
             | EngineEvent::Error(_)
             | EngineEvent::Closed
     )

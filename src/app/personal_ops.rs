@@ -40,7 +40,9 @@ impl Voxhold {
             SettingsKind::Personal => {
                 if let Some(personal) = &mut self.personal {
                     personal.dialog.close();
-                    personal.crop = None;
+                    if let Some(old) = personal.crop.take().and_then(|crop| crop.preview) {
+                        let _ = window.drop_image(old);
+                    }
                 }
             }
             SettingsKind::Server => {
@@ -640,11 +642,13 @@ impl Voxhold {
             Action::SaveAvatar => self.save_avatar(window, cx),
             Action::CancelAvatar => {
                 if let Some(panel) = &mut self.personal {
-                    panel.crop = None;
+                    if let Some(old) = panel.crop.take().and_then(|crop| crop.preview) {
+                        let _ = window.drop_image(old);
+                    }
                 }
                 cx.notify();
             }
-            Action::RemoveAvatar => self.remove_avatar(cx),
+            Action::RemoveAvatar => self.remove_avatar(window, cx),
             Action::ChangePassword => self.change_password(window, cx),
             Action::RevokeSession(id) => self.revoke_session(id, cx),
             Action::RevokeOthers => self.revoke_other_sessions(cx),

@@ -103,7 +103,7 @@ pub fn page_background(w: u32, h: u32, light: bool) -> RgbaImage {
                         color,
                         0.35 * orbit_opacity
                             * (0.50 * (1.0 - mix) + 0.68 * mix)
-                            * distance.min(1.0),
+                            * (1.0 - distance).max(0.0),
                     );
                 }
             }

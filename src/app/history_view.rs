@@ -130,7 +130,9 @@ impl Voxhold {
             .collect();
         wanted.sort();
         wanted.dedup();
+        let mut visible_avatars = std::collections::HashSet::with_capacity(wanted.len());
         for (user_id, version) in wanted {
+            visible_avatars.insert((user_id, version.clone()));
             self.request_avatar(user_id, version, window, cx);
         }
         // Thumbnails and link previews are requested for the same viewport
@@ -158,7 +160,7 @@ impl Voxhold {
                     file.height,
                     (chat.w - history::HISTORY_TEXT_INSET).max(1.),
                 );
-                wanted_thumbs.push(media::ThumbKey::new(&file.id, width, height - 25.));
+                wanted_thumbs.push(media::ThumbKey::new(&file.id, width, height));
             }
             let (_, hrefs) = links::scan(&message.content);
             wanted_previews.extend(hrefs);
@@ -185,10 +187,14 @@ impl Voxhold {
             }
         }
         self.ensure_preview_timer(&visible_previews, window, cx);
+        let now = std::time::Instant::now();
         let mut avatar_by_user = std::collections::HashMap::new();
         for ((user_id, version), (image, used)) in self.roster.avatars.iter_mut() {
-            avatar_by_user.insert((*user_id, version.clone()), image.clone());
-            *used = std::time::Instant::now();
+            let key = (*user_id, version.clone());
+            if visible_avatars.contains(&key) {
+                *used = now;
+            }
+            avatar_by_user.insert(key, image.clone());
         }
         let member_info: std::collections::HashMap<i64, Option<String>> = self
             .members
@@ -205,6 +211,7 @@ impl Voxhold {
         let edit_input = self.edit_input.clone();
         let thumbs_for_rows = thumbs;
         let previews_for_rows = previews;
+        let history_bg = if docked { p.surface } else { p.bg };
         let history_list = list(self.history_list.clone(), move |index, _, _cx| {
             // One `Arc` per visible row: the stable row data was prepared by
             // the cache, so a frame never clones the whole history window.
@@ -322,14 +329,14 @@ impl Voxhold {
                     }
                 });
             if let Some(date) = &meta.date {
-                row = row.child(history_divider(date, p.muted, p.line, p.bg, false));
+                row = row.child(history_divider(date, p.muted, p.line, history_bg, false));
             }
             if meta.unread {
                 row = row.child(history_divider(
                     "Новые сообщения",
-                    p.lime,
+                    p.story_accent,
                     p.line,
-                    p.bg,
+                    history_bg,
                     true,
                 ));
             }
@@ -419,7 +426,7 @@ impl Voxhold {
                                     div()
                                         .text_size(px(12.))
                                         .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(ink(if p.light { 0xb5cf16 } else { 0xe7ff5b }))
+                                        .text_color(ink(p.story_accent))
                                         .truncate()
                                         .child(name),
                                 ),
@@ -448,12 +455,12 @@ impl Voxhold {
                                 .flex()
                                 .items_center()
                                 .gap_1()
-                                .child(icon("icons/forward.svg", 15., ink(p.lime)))
+                                .child(icon("icons/forward.svg", 15., ink(p.story_accent)))
                                 .child(
                                     div()
                                         .text_size(px(12.))
                                         .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(ink(p.lime))
+                                        .text_color(ink(p.story_accent))
                                         .child(quote.0.clone()),
                                 ),
                         ),
@@ -476,7 +483,7 @@ impl Voxhold {
                     (
                         range.clone(),
                         gpui::HighlightStyle {
-                            color: Some(ink(p.lime).into()),
+                            color: Some(ink(p.story_accent).into()),
                             ..Default::default()
                         },
                     )
@@ -598,7 +605,7 @@ impl Voxhold {
                 );
                 let label = history::attachment_label(file);
                 if history::image_attachment(file) {
-                    let key = media::ThumbKey::new(&file.id, width, height - 25.);
+                    let key = media::ThumbKey::new(&file.id, width, height);
                     let thumbnail = thumbs_for_rows.get(&key).cloned();
                     let file_for_click = file.clone();
                     let weak_image = weak_media.clone();
@@ -752,7 +759,7 @@ impl Voxhold {
                     div()
                         .px(px(19.))
                         .text_size(px(10.))
-                        .text_color(ink(p.lime))
+                        .text_color(ink(p.story_accent))
                         .child("Закреплено"),
                 );
             }
@@ -776,7 +783,7 @@ impl Voxhold {
                                         .id(("edit-save", id as u64))
                                         .cursor_pointer()
                                         .text_size(px(12.))
-                                        .text_color(ink(p.lime))
+                                        .text_color(ink(p.story_accent))
                                         .on_click(move |_, window, cx| {
                                             if let Some(view) = weak_save.upgrade() {
                                                 view.update(cx, |s, cx| s.save_edit(window, cx));
@@ -1101,7 +1108,13 @@ impl Voxhold {
                             .h(px(thumb_h))
                             .rounded(px(4.))
                             .bg(ink(if self.scrollbar_drag.is_some() {
-                                0x96968e
+                                if p.light {
+                                    0x8f8f85
+                                } else {
+                                    0x96968e
+                                }
+                            } else if p.light {
+                                0xc5c5bb
                             } else {
                                 0x50504a
                             })),

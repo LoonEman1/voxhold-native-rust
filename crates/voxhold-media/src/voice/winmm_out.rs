@@ -407,7 +407,7 @@ pub(super) struct WinOut {
     headers: Box<[WaveHdr]>,
     /// Header indexes currently owned by the driver.
     in_flight: [bool; BUFFERS],
-    prepared: usize,
+    prepared: [bool; BUFFERS],
     failed: bool,
 }
 
@@ -443,7 +443,7 @@ impl WinOut {
                 "Не удалось открыть устройство воспроизведения Windows ({code})."
             ));
         }
-        Ok(Self {
+        let mut out = Self {
             handle,
             done_event,
             buffers: Self::allocate_buffers(channels),
@@ -461,9 +461,25 @@ impl WinOut {
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
             in_flight: [false; BUFFERS],
-            prepared: 0,
+            prepared: [false; BUFFERS],
             failed: false,
-        })
+        };
+        let size = size_of::<WaveHdr>() as u32;
+        for index in 0..BUFFERS {
+            let header = &mut out.headers[index] as *mut WaveHdr;
+            unsafe {
+                (*header).data = out.buffers[index].as_mut_ptr().cast();
+                (*header).buffer_length = (out.buffers[index].len() * 2) as u32;
+                (*header).bytes_recorded = 0;
+                (*header).flags = 0;
+            }
+            if unsafe { waveOutPrepareHeader(out.handle, header, size) } != 0 {
+                out.close();
+                return Err("Не удалось подготовить буфер воспроизведения Windows.".to_owned());
+            }
+            out.prepared[index] = true;
+        }
+        Ok(out)
     }
 
     fn pcm_format(rate: u32, channels: u16) -> WaveFormatEx {
@@ -553,7 +569,7 @@ impl WinOut {
         };
         let size = size_of::<WaveHdr>() as u32;
         let header = &mut self.headers[index] as *mut WaveHdr;
-        if self.prepared <= index {
+        if !self.prepared[index] {
             unsafe {
                 (*header).data = self.buffers[index].as_mut_ptr().cast();
                 (*header).buffer_length = (self.buffers[index].len() * 2) as u32;
@@ -564,7 +580,7 @@ impl WinOut {
                 self.failed = true;
                 return false;
             }
-            self.prepared = index + 1;
+            self.prepared[index] = true;
         }
         let buffer = &mut self.buffers[index];
         let count = block.len().min(buffer.len());
@@ -617,27 +633,34 @@ impl WinOut {
             self.failed = true;
             return;
         }
-        for index in 0..self.prepared {
+        let mut all_unprepared = true;
+        for index in 0..BUFFERS {
+            if !self.prepared[index] {
+                continue;
+            }
             if unsafe {
                 waveOutUnprepareHeader(
                     self.handle,
                     &mut self.headers[index],
                     size_of::<WaveHdr>() as u32,
                 )
-            } != 0
+            } == 0
             {
+                self.prepared[index] = false;
+                self.in_flight[index] = false;
+            } else {
                 self.failed = true;
-                self.prepared = 0;
-                return;
+                all_unprepared = false;
             }
+        }
+        if !all_unprepared {
+            return;
         }
         if unsafe { waveOutClose(self.handle) } != 0 {
             self.failed = true;
-            self.prepared = 0;
             return;
         }
         self.handle = 0;
-        self.prepared = 0;
         self.close_done_event();
     }
 }

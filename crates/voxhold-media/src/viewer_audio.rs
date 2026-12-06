@@ -5,7 +5,10 @@
 //! without flooding `mpsc::try_send` or recreating the WebRTC peer.
 
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 use tokio::sync::Notify;
 
 /// Maximum viewer stream volume percentage (200%).
@@ -99,6 +102,7 @@ pub struct ViewerAudioSnapshot {
 #[derive(Default)]
 struct ViewerAudioInner {
     state: Mutex<ViewerAudioSnapshot>,
+    revision: AtomicU64,
     notify: Arc<Notify>,
 }
 
@@ -117,6 +121,7 @@ impl ViewerAudioSlot {
                     config: initial.normalized(),
                     revision: 0,
                 }),
+                revision: AtomicU64::new(0),
                 notify: Arc::new(Notify::new()),
             }),
         }
@@ -133,6 +138,7 @@ impl ViewerAudioSlot {
                 } else {
                     guard.config = next;
                     guard.revision = guard.revision.wrapping_add(1);
+                    self.inner.revision.store(guard.revision, Ordering::Release);
                     (guard.revision, true)
                 }
             }
@@ -153,6 +159,7 @@ impl ViewerAudioSlot {
                 } else {
                     guard.config.muted = muted;
                     guard.revision = guard.revision.wrapping_add(1);
+                    self.inner.revision.store(guard.revision, Ordering::Release);
                     (guard.revision, true)
                 }
             }
@@ -173,6 +180,7 @@ impl ViewerAudioSlot {
                 } else {
                     guard.config.allow_adm_100 = allow;
                     guard.revision = guard.revision.wrapping_add(1);
+                    self.inner.revision.store(guard.revision, Ordering::Release);
                     (guard.revision, true)
                 }
             }
@@ -182,6 +190,11 @@ impl ViewerAudioSlot {
             self.inner.notify.notify_one();
         }
         revision
+    }
+
+    /// Lock-free monotonic revision check for audio threads.
+    pub fn revision(&self) -> u64 {
+        self.inner.revision.load(Ordering::Acquire)
     }
 
     /// Read the newest config and its revision.
@@ -196,11 +209,6 @@ impl ViewerAudioSlot {
     /// Read the newest config.
     pub fn config(&self) -> StreamAudioConfig {
         self.snapshot().config
-    }
-
-    /// Read the current revision.
-    pub fn revision(&self) -> u64 {
-        self.snapshot().revision
     }
 
     /// Clone the wakeup handle awaited by the media worker loop.

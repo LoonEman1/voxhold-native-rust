@@ -23,7 +23,7 @@
 use std::{
     fmt,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -32,9 +32,12 @@ use libwebrtc::{
     native::yuv_helper::i420_to_nv12,
     video_frame::{I420Buffer, VideoBuffer},
 };
+use tokio::sync::Notify;
 
 use super::{AdapterInfo, Codec, EncodeQuery};
-use crate::screen_capture::CapturedImage;
+use crate::screen_capture::{
+    CaptureFailure, CapturedImage, PreviewDemand, PreviewStore, ScreenSource,
+};
 
 /// How many converted pictures one session keeps for reuse. Two frames can be
 /// in the input queue and a third can be handed to the driver before the
@@ -46,6 +49,8 @@ pub(crate) const NV12_POOL_LIMIT: usize = 4;
 mod unsupported;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+mod zero_copy;
 
 #[cfg(test)]
 mod fake;
@@ -302,6 +307,8 @@ pub enum EncodeSubmit {
 pub struct EncodedAccessUnit {
     pub payload: Vec<u8>,
     pub keyframe: bool,
+    pub width: u32,
+    pub height: u32,
     /// Capture timestamp in microseconds; strictly increasing per session.
     pub timestamp_us: i64,
 }
@@ -376,6 +383,28 @@ pub enum AdapterEvidence {
 
 /// The live encoder of one attempt. The engine owns exactly one.
 pub trait GpuEncoder: Send {
+    /// True when the encoder session owns GPU screen capture directly (WGC ->
+    /// D3D11 VideoProcessor -> MF DXGI surface), bypassing CPU frame polling.
+    fn self_capturing(&self) -> bool {
+        false
+    }
+
+    /// Capture-side failure reported by a [`Self::self_capturing`] session.
+    fn capture_failure(&self) -> Option<CaptureFailure> {
+        None
+    }
+
+    /// Configured output `(width, height)` of a [`Self::self_capturing`] session.
+    fn capture_size(&self) -> Option<(u32, u32)> {
+        None
+    }
+
+    /// Wakes when a [`Self::self_capturing`] session enqueues a new encoded
+    /// packet so the frame loop forwards it without waiting for the next tick.
+    fn packet_notify(&self) -> Option<Arc<Notify>> {
+        None
+    }
+
     /// Enqueue a captured frame without blocking.
     fn submit(&mut self, frame: Nv12Frame) -> EncodeSubmit;
 
@@ -431,6 +460,38 @@ pub fn open_gpu_encoder(
     #[cfg(not(windows))]
     {
         let _ = (adapter, codec, query, bitrate_bps);
+        Err(unsupported::MESSAGE.to_owned())
+    }
+}
+
+/// Open a zero-copy GPU capture + hardware encoder session (WGC -> D3D11
+/// VideoProcessor -> MF DXGI surface) on Windows. Returns an error when D3D11,
+/// WGC, or `MF_SA_D3D11_AWARE` is unavailable so the caller can fall back cleanly.
+pub fn open_zero_copy_gpu_encoder(
+    source: &ScreenSource,
+    adapter: &AdapterInfo,
+    codec: Codec,
+    query: EncodeQuery,
+    bitrate_bps: u32,
+    preview: Arc<PreviewStore>,
+    demand: Arc<PreviewDemand>,
+) -> Result<Box<dyn GpuEncoder>, String> {
+    #[cfg(windows)]
+    {
+        zero_copy::ZeroCopyGpuEncoder::open(
+            source,
+            adapter,
+            codec,
+            query,
+            bitrate_bps,
+            preview,
+            demand,
+        )
+        .map(|encoder| Box::new(encoder) as Box<dyn GpuEncoder>)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (source, adapter, codec, query, bitrate_bps, preview, demand);
         Err(unsupported::MESSAGE.to_owned())
     }
 }

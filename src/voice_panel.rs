@@ -184,12 +184,14 @@ pub struct VoicePanel {
     /// One wake for the whole panel lifetime. Handles receive a clone on
     /// join, so replacing the handle never drops a pending wake.
     wake: Arc<Notify>,
-    /// Epoch of the running 100 ms player ticker. A new watch starts one and
-    /// closing the player stops the previous one at its next tick.
+    /// Epoch of the running player deadline. A new watch starts one and
+    /// closing the player cancels any armed burst deadline on its next fire.
     frame_ticker: u64,
-    /// Executor clock of the last taken player picture. Event wakes may not
-    /// take a newer frame before this deadline, so the redraw stays at the
-    /// previous ~10 frames/s.
+    /// True while a one-shot coalescing deadline is armed inside [`events::FRAME_INTERVAL`].
+    frame_deadline_armed: bool,
+    /// Executor clock of the last taken player picture. Event wakes do not
+    /// take a newer frame before [`events::FRAME_INTERVAL`] elapses, coalescing
+    /// bursts while delivering streams up to 240 FPS smoothly.
     last_frame_at: Option<Instant>,
     frame: Option<Arc<RenderImage>>,
     stream_status: String,
@@ -388,6 +390,7 @@ impl VoicePanel {
             access_confirmed: true,
             wake,
             frame_ticker: 0,
+            frame_deadline_armed: false,
             last_frame_at: None,
             frame: None,
             stream_status: String::new(),
@@ -786,6 +789,16 @@ impl VoicePanel {
         }
     }
 
+    /// A transient refresh failed instead of rotating the token. Release the
+    /// in-flight rotation gate so an active reconnect does not sit idle for the
+    /// full 30 s deadline.
+    pub fn abort_token_rotation(&mut self) {
+        self.rotation_in_flight = false;
+        if let Some(handle) = &self.handle {
+            handle.token_rotation_aborted();
+        }
+    }
+
     /// Normal leave: stream session and voice session are both released and
     /// the room falls back to the join button.
     pub fn leave_call(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1025,60 +1038,18 @@ impl VoicePanel {
         self.watching = Some(publication.clone());
         self.watching_selection = Some(selection);
         self.last_frame_at = None;
-        // One ticker belongs to one player. A repeated watch replaces it; the
-        // old task sees the moved epoch and stops at its next wake.
+        self.frame_deadline_armed = false;
+        // Advance the player epoch so any in-flight coalescing timer from the
+        // previous watch becomes a no-op.
         self.frame_ticker = self.frame_ticker.wrapping_add(1);
-        events::spawn_frames(self.frame_ticker, window, cx);
+        // Configure viewer audio before signaling `watch_stream` so the initial
+        // playout frames see the chosen volume and mute state immediately.
+        self.begin_watch_audio(selection);
         if let Some(handle) = &self.handle {
             handle.watch_stream(selection, publication);
         }
-        self.begin_watch_audio(selection);
         self.wake.notify_one();
         cx.notify();
-    }
-
-    /// The sidebar dock renders outside the room pane, but its focus handles
-    /// belong to the same Tab ring. The shell resets this at the start of a
-    /// frame and `voice_dock()` raises it again only when it really paints, so
-    /// an unpainted dock can never leave entries in the ring.
-    pub fn set_dock_visible(&mut self, visible: bool) {
-        self.dock_visible = visible;
-    }
-
-    /// Mirrors the shell's room-pane predicate for the same frame. This is not
-    /// the same as an active call: a text channel or another voice room shows
-    /// the dock only, with no room toolbar or participant cards to focus.
-    pub fn set_room_painted(&mut self, painted: bool) {
-        self.room_painted = painted;
-    }
-
-    pub fn dock_focus(&self, index: usize) -> FocusHandle {
-        self.dock_focus[index.min(self.dock_focus.len() - 1)].clone()
-    }
-
-    pub fn action_icon_for(&self, action_id: &str) -> &'static str {
-        match action_id {
-            "voice-mic" if self.self_muted || self.server_muted => "icons/mic-off.svg",
-            "voice-mic" => "icons/mic.svg",
-            "voice-deaf" if self.controls.deafened => "icons/headphones-off.svg",
-            "voice-deaf" => "icons/headphones.svg",
-            "voice-records" => "icons/recordings.svg",
-            _ => "icons/logout.svg",
-        }
-    }
-
-    /// Active state of one action, shared by the room toolbar and the dock.
-    pub fn action_active_flag(&self, action_id: &str) -> bool {
-        match action_id {
-            "voice-mic" => self.self_muted || self.server_muted,
-            "voice-deaf" => self.controls.deafened,
-            "voice-leave" => true,
-            _ => false,
-        }
-    }
-
-    pub fn player_fullscreen(&self) -> bool {
-        self.player_fullscreen
     }
 
     #[cfg(test)]

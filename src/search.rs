@@ -685,7 +685,7 @@ impl Render for SearchPanel {
                         .cursor_pointer()
                         .py(px(4.))
                         .text_size(px(12.))
-                        .text_color(crate::ink(p.lime))
+                        .text_color(crate::ink(p.story_accent))
                         .on_click(cx.listener(|s, _, _, cx| s.load_more(cx)))
                         .child(if self.loading_more {
                             "Загрузка…"

@@ -323,11 +323,13 @@ impl VoicePanel {
             }
             Some("pip-tab-viewer") => {
                 self.pip_role = PipRole::Viewer;
+                self.sync_screen_preview_demand(window);
                 cx.notify();
                 true
             }
             Some("pip-tab-publisher") => {
                 self.pip_role = PipRole::Publisher;
+                self.sync_screen_preview_demand(window);
                 cx.notify();
                 true
             }
@@ -571,7 +573,11 @@ impl VoicePanel {
                             panel.player_pointer_down(point.x.into(), point.y.into());
                         }),
                     )
-                    .child(img("icons/grip.svg").w(px(10.)).h(px(12.)))
+                    .child(super::view::vector_icon(
+                        "icons/grip.svg",
+                        11.,
+                        rgb(c.muted),
+                    ))
                     .child(
                         div()
                             .text_size(px(11.))
@@ -602,7 +608,11 @@ impl VoicePanel {
                                 panel.player_toggle_fullscreen(window)
                             }),
                         )
-                        .child(img("icons/maximize.svg").w(px(12.)).h(px(12.))),
+                        .child(super::view::vector_icon(
+                            "icons/maximize.svg",
+                            12.,
+                            rgb(c.fg),
+                        )),
                 )
             })
             .child(picture_div);
@@ -630,13 +640,14 @@ impl VoicePanel {
                         .justify_center()
                         .cursor_pointer()
                         .track_focus(&self.player_actions[index])
-                        .on_click(cx.listener(move |panel, _, _, cx| {
+                        .on_click(cx.listener(move |panel, _, window, cx| {
                             panel.pip_role = if index == 4 {
                                 PipRole::Viewer
                             } else {
                                 PipRole::Publisher
                             };
                             panel.pip_settings = false;
+                            panel.sync_screen_preview_demand(window);
                             cx.notify();
                         }))
                         .child(label)
@@ -685,7 +696,11 @@ impl VoicePanel {
             .items_center()
             .justify_center()
             .gap_1()
-            .child(img("icons/close.svg").w(px(9.)).h(px(9.)))
+            .child(super::view::vector_icon(
+                "icons/close.svg",
+                9.,
+                rgb(if close_enabled { c.danger } else { c.muted }),
+            ))
             .child(close_label);
         if close_enabled {
             close_button = close_button
@@ -713,7 +728,11 @@ impl VoicePanel {
             .items_center()
             .justify_center()
             .gap_1()
-            .child(img("icons/settings.svg").w(px(10.)).h(px(10.)))
+            .child(super::view::vector_icon(
+                "icons/settings.svg",
+                10.,
+                rgb(if settings_enabled { c.muted } else { c.line }),
+            ))
             .child("Настройки");
         if settings_enabled {
             settings_button = settings_button
@@ -736,9 +755,10 @@ impl VoicePanel {
                 .w(px((panel_rect.w - 12.).max(1.)))
                 .h(px((panel_rect.h - 12.).max(1.)))
                 .rounded(px(9.))
-                .bg(gpui::rgba(0x101010f2))
+                .bg(gpui::rgba(if c.light { 0xf9f9f6f5 } else { 0x151513f5 }))
                 .border_1()
                 .border_color(rgb(c.line))
+                .shadow_md()
                 .p(px(5.))
                 .flex()
                 .flex_col()

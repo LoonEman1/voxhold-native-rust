@@ -26,7 +26,6 @@ mod messages_view;
 mod navigation_view;
 mod overlays_view;
 mod personal_ops;
-#[cfg(feature = "voxhold-media")]
 mod power;
 mod preview_ops;
 mod profile_view;
@@ -513,9 +512,7 @@ pub(crate) struct Voxhold {
     show_servers: bool,
     #[cfg(feature = "voxhold-media")]
     voice: Option<Entity<voice_panel::VoicePanel>>,
-    /// Power poller; it exists only while a call is active. Dropping the task
-    /// cancels the 250 ms timer.
-    #[cfg(feature = "voxhold-media")]
+    /// Power poller; active while signed in. Dropping the task cancels the 250 ms timer.
     power_task: Option<gpui::Task<()>>,
     /// Channel shown in the room pane; independent from the call channel.
     #[cfg(feature = "voxhold-media")]
@@ -623,6 +620,8 @@ pub(crate) struct Voxhold {
     /// a full event queue cannot lose it, and `stop_realtime` replaces it so a
     /// stale task cannot touch a newer session.
     realtime_link: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    realtime_wake: Option<std::sync::Arc<tokio::sync::Notify>>,
+    realtime_terminal: Option<std::sync::Arc<std::sync::Mutex<Option<(String, u64)>>>>,
     event_subscription: Option<tokio::sync::watch::Sender<Option<ChannelSubscription>>>,
     online_by_server: std::collections::HashMap<i64, std::collections::HashSet<i64>>,
     events: Option<
@@ -947,7 +946,6 @@ impl Voxhold {
             show_servers: false,
             #[cfg(feature = "voxhold-media")]
             voice: None,
-            #[cfg(feature = "voxhold-media")]
             power_task: None,
             #[cfg(feature = "voxhold-media")]
             voice_room: 0,
@@ -1014,6 +1012,8 @@ impl Voxhold {
             realtime_generation: 0,
             realtime_reconnecting: false,
             realtime_link: None,
+            realtime_wake: None,
+            realtime_terminal: None,
             event_subscription: None,
             online_by_server: Default::default(),
             events: None,

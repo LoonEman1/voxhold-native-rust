@@ -92,9 +92,29 @@ pub(crate) struct MixState {
 }
 
 enum Msg {
-    Remove(String, u64),
     Frame(String, u64, Vec<i16>),
+}
+
+enum ControlMsg {
+    Remove(String, u64),
     Sink(u64, Box<dyn Sink>),
+}
+
+#[derive(Clone, Default)]
+struct ControlSlot(Arc<Mutex<std::collections::VecDeque<ControlMsg>>>);
+
+impl ControlSlot {
+    fn push(&self, msg: ControlMsg) {
+        if let Ok(mut queue) = self.0.lock() {
+            queue.push_back(msg);
+        }
+    }
+
+    fn drain_into(&self, out: &mut Vec<ControlMsg>) {
+        if let Ok(mut queue) = self.0.lock() {
+            out.extend(queue.drain(..));
+        }
+    }
 }
 
 mod epochs;
@@ -367,7 +387,7 @@ pub(crate) fn open_sink(
 /// The software room playout. The sink thread is released by dropping this
 /// value; the media worker never joins it.
 pub(crate) struct Playout {
-    sender: SyncSender<Msg>,
+    controls: ControlSlot,
     clip: PlayoutClip,
     metrics: Arc<Metrics>,
     state: StateSlot,
@@ -413,6 +433,7 @@ struct Stability {
 #[derive(Clone)]
 pub(crate) struct PlayoutClip {
     sender: SyncSender<Msg>,
+    controls: ControlSlot,
     metrics: Arc<Metrics>,
     epochs: EpochTable,
     owner: Option<PlayoutOwner>,
@@ -448,17 +469,9 @@ impl PlayoutClip {
     }
 
     pub(crate) fn remove_source(&self, track_id: &str, epoch: u64) {
-        // The task is ending, so the marker must not be treated as another
-        // dropped frame: a full channel would otherwise keep the mixer source
-        // (and the finished attachment) forever. A closed playout has nothing
-        // to remove.
-        if self
-            .sender
-            .send(Msg::Remove(track_id.to_owned(), epoch))
-            .is_ok()
-        {
-            self.wake.signal();
-        }
+        self.controls
+            .push(ControlMsg::Remove(track_id.to_owned(), epoch));
+        self.wake.signal();
     }
 
     /// Attach a decoded remote track using a pre-activated generation.
@@ -572,12 +585,15 @@ impl Playout {
         let worker_owner = owner.clone();
         let epochs = EpochTable::default();
         let worker_epochs = epochs.clone();
+        let controls = ControlSlot::default();
+        let worker_controls = controls.clone();
         let thread = std::thread::Builder::new()
             .name("voxhold-playout".into())
             .spawn(move || {
                 run(
                     sink,
                     receiver,
+                    worker_controls,
                     worker_metrics,
                     worker_state,
                     worker_tap,
@@ -590,14 +606,15 @@ impl Playout {
             })
             .map_err(|error| format!("Не удалось запустить микшер: {error}"))?;
         let clip = PlayoutClip {
-            sender: sender.clone(),
+            sender,
+            controls: controls.clone(),
             metrics: metrics.clone(),
             epochs: epochs.clone(),
             owner: Some(owner.clone()),
             wake: wake.clone(),
         };
         Ok(Self {
-            sender,
+            controls,
             clip,
             metrics,
             state,
@@ -644,9 +661,7 @@ impl Playout {
         let chosen = choose_output(device, &(self.devices)()).map_err(SwitchFailure::Resolve)?;
         let sink = (self.open)(chosen.index, PLAYOUT_RATE).map_err(SwitchFailure::Open)?;
         let next_gen = self.sink_gen.saturating_add(1);
-        self.sender
-            .try_send(Msg::Sink(next_gen, sink))
-            .map_err(|_| SwitchFailure::Open("Микшер воспроизведения недоступен.".to_owned()))?;
+        self.controls.push(ControlMsg::Sink(next_gen, sink));
         self.wake.signal();
         // The new device has to prove itself from scratch. Its per-sink block
         // counter and installed generation are updated by the worker when the
@@ -780,6 +795,7 @@ impl Drop for Playout {
 fn run(
     mut sink: Box<dyn Sink>,
     receiver: Receiver<Msg>,
+    controls: ControlSlot,
     metrics: Arc<Metrics>,
     state: StateSlot,
     tap: Tap,
@@ -792,31 +808,26 @@ fn run(
     let mut mixer = Mixer::default();
     let mut pool = SourcePool::default();
     let mut block = vec![0_i16; BLOCK_SAMPLES];
+    let mut pending_controls = Vec::new();
     let mut last_publish = Instant::now();
     let mut stalled_since: Option<Instant> = None;
     'outer: loop {
         if stop.load(Ordering::SeqCst) || !owner.is_active() {
             break;
         }
-        let mut stopped = false;
-        for _ in 0..64 {
-            match receiver.recv_timeout(Duration::ZERO) {
-                Ok(Msg::Remove(id, epoch)) => {
+        controls.drain_into(&mut pending_controls);
+        for msg in pending_controls.drain(..) {
+            match msg {
+                ControlMsg::Remove(id, epoch) => {
                     if epochs.ended(&id, epoch) {
                         pool.remove(&id);
                         mixer.remove_source(&id);
                     }
                 }
-                Ok(Msg::Frame(id, epoch, frame)) => {
-                    apply_frame(&mut epochs, &mut pool, &id, epoch, frame);
-                }
-                Ok(Msg::Sink(next_gen, next)) => {
+                ControlMsg::Sink(next_gen, next) => {
                     let mut old = std::mem::replace(&mut sink, next);
                     old.close();
                     stalled_since = None;
-                    // The reported proof belongs to the sink that is installed
-                    // now; reset the counter and anchor `since` to the actual
-                    // installation time before publishing `installed_gen`.
                     metrics.sink_blocks.store(0, Ordering::Release);
                     if let Ok(mut stability) = stability.lock() {
                         *stability = Stability {
@@ -825,6 +836,14 @@ fn run(
                         };
                     }
                     metrics.installed_gen.store(next_gen, Ordering::Release);
+                }
+            }
+        }
+        let mut stopped = false;
+        for _ in 0..64 {
+            match receiver.recv_timeout(Duration::ZERO) {
+                Ok(Msg::Frame(id, epoch, frame)) => {
+                    apply_frame(&mut epochs, &mut pool, &id, epoch, frame);
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     stopped = true;
@@ -897,7 +916,7 @@ fn run(
         if sink.failed() || stop.load(Ordering::SeqCst) || !owner.is_active() {
             break;
         }
-        let wait_timeout = if !sink.writable() {
+        if !sink.writable() {
             if sink.buffered_blocks() > 0 {
                 let started = *stalled_since.get_or_insert_with(Instant::now);
                 if started.elapsed() >= STALL_TIMEOUT {
@@ -906,12 +925,11 @@ fn run(
             } else {
                 stalled_since = None;
             }
-            BLOCKED_WAIT
+            sink.wait_writable(&wake, BLOCKED_WAIT);
         } else {
             stalled_since = None;
-            IDLE_WAIT
-        };
-        sink.wait_writable(&wake, wait_timeout);
+            wake.wait(IDLE_WAIT);
+        }
     }
     metrics.publish(&mixer, &pool, 0, false);
     sink.close();

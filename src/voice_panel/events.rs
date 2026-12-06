@@ -14,9 +14,11 @@
 //!   because the room list keeps the M:SS label of a foreign stream alive, but
 //!   only while the window is not minimized: a hidden label needs no repaint,
 //!   and activation wakes the panel for the current second.
-//! - [`spawn_frames`] is the ten-frames-per-second player deadline. It exists
-//!   only between `watch` and `close_player` and never polls while the window
-//!   is minimized; activating the window wakes the event task again.
+//! - `arm_frame_deadline` is an on-demand burst-coalescing timer. Between
+//!   `watch` and `close_player`, incoming decoded frames wake the panel at the
+//!   stream's natural FPS; only if two frames arrive within [`FRAME_INTERVAL`]
+//!   does a one-shot timer wait out the remaining interval before taking the
+//!   latest frame. Nothing runs when idle or when the window is minimized.
 //!
 //! Every task ends when the panel entity is gone or an update fails, so a
 //! closed window cannot leave a task polling a freed entity. The clock and the
@@ -30,9 +32,9 @@ use voxhold_media::runtime::StreamFrame;
 
 /// The live clock and the fallback tick of an active call.
 pub(super) const CLOCK_INTERVAL: Duration = Duration::from_secs(1);
-/// The player frame deadline. It caps the redraw at the previous ~10 frames/s,
-/// whatever rate the decoder and the update queue produce.
-pub(super) const FRAME_INTERVAL: Duration = Duration::from_millis(100);
+/// Minimum interval between player frame paints (~250 FPS cap for instantaneous
+/// burst coalescing while allowing 60/120/144/165/180/240 FPS streams 1:1).
+pub(super) const FRAME_INTERVAL: Duration = Duration::from_millis(4);
 
 /// The number of event tasks that have not finished. A production build
 /// compiles it to a zero-sized value, so the task carries no extra state; a
@@ -134,27 +136,28 @@ impl Drop for VoicePanel {
     }
 }
 
-/// The player frame deadline. `epoch` belongs to one `watch`; closing the
-/// player moves the epoch, and the old task stops at its next tick.
-pub(super) fn spawn_frames(epoch: u64, window: &mut Window, cx: &mut Context<VoicePanel>) {
+/// One-shot coalescing timer when a frame arrives before [`FRAME_INTERVAL`]
+/// has elapsed since the previous paint. If `epoch` has moved or the window
+/// was minimized, the wakeup is ignored without polling.
+fn arm_frame_deadline(
+    epoch: u64,
+    delay: Duration,
+    window: &mut Window,
+    cx: &mut Context<VoicePanel>,
+) {
     let executor = cx.background_executor().clone();
-    cx.spawn_in(window, async move |this, cx| loop {
-        executor.timer(FRAME_INTERVAL).await;
-        let Some(entity) = this.upgrade() else { break };
-        let updated = entity.update_in(cx, |panel, window, cx| {
-            if panel.frame_ticker != epoch || panel.watching_selection.is_none() {
-                return false;
+    cx.spawn_in(window, async move |this, cx| {
+        executor.timer(delay).await;
+        let Some(entity) = this.upgrade() else { return };
+        let _ = entity.update_in(cx, |panel, window, cx| {
+            if panel.frame_ticker != epoch {
+                return;
             }
-            // A minimized window keeps the player state but draws no picture:
-            // the deadline takes nothing until the window is activated.
-            if !panel.window_minimized(window) {
+            panel.frame_deadline_armed = false;
+            if panel.watching_selection.is_some() && !panel.window_minimized(window) {
                 panel.poll(window, cx);
             }
-            true
         });
-        if !matches!(updated, Ok(true)) {
-            break;
-        }
     })
     .detach();
 }
@@ -194,7 +197,7 @@ impl VoicePanel {
         }
         // The frame deadline is measured on the executor clock, so the test
         // dispatcher advances it with its fake timers.
-        let frame = self.take_frame_if_due(window, cx.background_executor().now());
+        let frame = self.take_frame_if_due(window, cx, cx.background_executor().now());
         for update in updates {
             changed |= self.apply_update(update, window, cx);
         }
@@ -224,18 +227,30 @@ impl VoicePanel {
         }
     }
 
-    /// Take one prepared player picture if its deadline passed. `take_frame`
-    /// also asks for exactly one next picture, so the conversion rate follows
-    /// this deadline rather than the decoder.
-    fn take_frame_if_due(&mut self, window: &Window, now: Instant) -> Option<StreamFrame> {
+    /// Take one prepared player picture if its coalescing floor passed.
+    /// `take_frame` also asks for the next picture, so 60/120/144/180+ FPS
+    /// streams pace directly on incoming frames; only rapid bursts within
+    /// [`FRAME_INTERVAL`] arm a one-shot coalescing timer.
+    fn take_frame_if_due(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        now: Instant,
+    ) -> Option<StreamFrame> {
         if self.watching_selection.is_none() || self.window_minimized(window) {
             return None;
         }
-        if self
-            .last_frame_at
-            .is_some_and(|last| now.saturating_duration_since(last) < FRAME_INTERVAL)
-        {
-            return None;
+        if let Some(last) = self.last_frame_at {
+            let elapsed = now.saturating_duration_since(last);
+            if elapsed < FRAME_INTERVAL {
+                if !self.frame_deadline_armed
+                    && self.handle.as_ref().is_some_and(VoiceHandle::has_frame)
+                {
+                    self.frame_deadline_armed = true;
+                    arm_frame_deadline(self.frame_ticker, FRAME_INTERVAL - elapsed, window, cx);
+                }
+                return None;
+            }
         }
         let frame = self.handle.as_ref()?.take_frame();
         if frame.is_some() {

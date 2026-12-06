@@ -650,7 +650,9 @@ impl Publisher {
                     "sdp_mline_index": candidate.sdp_mline_index,
                     "username_fragment": candidate.username_fragment,
                 });
-                vec![Outcome::Send(self.signal("stream.ice_candidate", data))]
+                vec![Outcome::Send(
+                    self.untracked_signal("stream.ice_candidate", data),
+                )]
             }
             EngineEvent::State(Connection::Connected) => {
                 self.connected = true;
@@ -1107,11 +1109,16 @@ impl Publisher {
     }
 
     fn signal(&mut self, kind: &'static str, data: Value) -> Signal {
-        self.sequence = self.sequence.wrapping_add(1);
-        let request_id = Some(format!("native-screen-{}", self.sequence));
-        if let Some(id) = &request_id {
+        let signal = self.untracked_signal(kind, data);
+        if let Some(id) = &signal.request_id {
             self.requests.insert(id.clone());
         }
+        signal
+    }
+
+    fn untracked_signal(&mut self, kind: &'static str, data: Value) -> Signal {
+        self.sequence = self.sequence.wrapping_add(1);
+        let request_id = Some(format!("native-screen-{}", self.sequence));
         Signal {
             kind,
             data,

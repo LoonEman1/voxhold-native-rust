@@ -14,6 +14,7 @@ use super::*;
 #[derive(Clone, Default)]
 pub(crate) struct Tap {
     senders: Arc<Mutex<Vec<TapSender>>>,
+    count: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 struct TapSender {
@@ -63,6 +64,7 @@ impl Tap {
                 sender,
                 dropped: dropped.clone(),
             });
+            self.count.store(senders.len(), Ordering::Release);
         }
         TapReceiver { receiver, dropped }
     }
@@ -76,6 +78,9 @@ impl Tap {
     }
 
     pub(crate) fn emit(&self, block: &[i16]) {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let Ok(mut senders) = self.senders.lock() else {
             return;
         };
@@ -91,5 +96,6 @@ impl Tap {
                 Err(TrySendError::Disconnected(_)) => false,
             },
         );
+        self.count.store(senders.len(), Ordering::Release);
     }
 }

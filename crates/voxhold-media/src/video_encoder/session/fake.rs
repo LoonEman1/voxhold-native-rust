@@ -82,6 +82,8 @@ impl FakeGpuEncoder {
         let packet = EncodedAccessUnit {
             payload: frame.timestamp_us.to_le_bytes().to_vec(),
             keyframe,
+            width: frame.width,
+            height: frame.height,
             timestamp_us: frame.timestamp_us,
         };
         if self.output.len() >= self.output_capacity {

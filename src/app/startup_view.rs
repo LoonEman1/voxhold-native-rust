@@ -17,7 +17,7 @@ impl Voxhold {
         let p = self.palette;
         let l = auth::layout_auth(vw, vh, true, false);
         let compact = vw <= 760.0;
-        let background = self.auth_background(vw.round() as u32, vh.round() as u32);
+        let background = self.auth_background(vw.round() as u32, vh.round() as u32, window);
         let mut root = div()
             .relative()
             .size_full()

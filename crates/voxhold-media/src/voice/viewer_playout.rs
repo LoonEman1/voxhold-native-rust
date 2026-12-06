@@ -68,7 +68,6 @@ pub(crate) fn default_open_stereo(
 
 enum Msg {
     Frame(Vec<i16>),
-    Sink(u64, Box<dyn Sink>),
 }
 
 #[derive(Default)]
@@ -149,7 +148,7 @@ impl ViewerPlayoutClip {
 
 /// Dedicated 48 kHz stereo software playout for the stream viewer.
 pub(crate) struct ViewerPlayout {
-    sender: SyncSender<Msg>,
+    sink_slot: Arc<Mutex<Option<Box<dyn Sink>>>>,
     clip: ViewerPlayoutClip,
     metrics: Arc<ViewerMetrics>,
     open: Arc<OpenStereoSink>,
@@ -220,12 +219,15 @@ impl ViewerPlayout {
         let worker_owner = owner.clone();
         let worker_stop = stop.clone();
         let worker_wake = wake.clone();
+        let sink_slot: Arc<Mutex<Option<Box<dyn Sink>>>> = Arc::new(Mutex::new(None));
+        let worker_sink_slot = sink_slot.clone();
         let thread = std::thread::Builder::new()
             .name("voxhold-viewer-playout".into())
             .spawn(move || {
                 run(
                     sink,
                     receiver,
+                    worker_sink_slot,
                     audio,
                     worker_metrics,
                     worker_stop,
@@ -235,13 +237,13 @@ impl ViewerPlayout {
             })
             .map_err(|error| format!("Не удалось запустить вывод звука трансляции: {error}"))?;
         let clip = ViewerPlayoutClip {
-            sender: sender.clone(),
+            sender,
             metrics: metrics.clone(),
             owner: owner.clone(),
             wake: wake.clone(),
         };
         Ok(Self {
-            sender,
+            sink_slot,
             clip,
             metrics,
             open,
@@ -291,9 +293,9 @@ impl ViewerPlayout {
         let sink = (self.open)(chosen.index, VIEWER_SAMPLE_RATE, VIEWER_CHANNELS)
             .map_err(SwitchFailure::Open)?;
         let next_gen = self.sink_gen.saturating_add(1);
-        self.sender
-            .try_send(Msg::Sink(next_gen, sink))
-            .map_err(|_| SwitchFailure::Open("Вывод звука трансляции недоступен.".to_owned()))?;
+        if let Ok(mut slot) = self.sink_slot.lock() {
+            *slot = Some(sink);
+        }
         self.wake.signal();
         self.sink_gen = next_gen;
         self.applied = chosen.applied.clone();
@@ -330,6 +332,7 @@ impl Drop for ViewerPlayout {
 fn run(
     mut sink: Box<dyn Sink>,
     receiver: Receiver<Msg>,
+    sink_slot: Arc<Mutex<Option<Box<dyn Sink>>>>,
     audio: ViewerAudioSlot,
     metrics: Arc<ViewerMetrics>,
     stop: Arc<AtomicBool>,
@@ -347,6 +350,13 @@ fn run(
         if stop.load(Ordering::SeqCst) || !owner.is_active() {
             break;
         }
+        if let Ok(mut slot) = sink_slot.lock() {
+            if let Some(next) = slot.take() {
+                let mut old = std::mem::replace(&mut sink, next);
+                old.close();
+                stalled_since = None;
+            }
+        }
         let mut disconnected = false;
         for _ in 0..32 {
             match receiver.recv_timeout(Duration::ZERO) {
@@ -356,11 +366,6 @@ fn run(
                         metrics.dropped.fetch_add(1, Ordering::Relaxed);
                     }
                     queue.push_back(frame);
-                }
-                Ok(Msg::Sink(_gen, next)) => {
-                    let mut old = std::mem::replace(&mut sink, next);
-                    old.close();
-                    stalled_since = None;
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     disconnected = true;
@@ -377,10 +382,12 @@ fn run(
             if stop.load(Ordering::SeqCst) || !owner.is_active() {
                 break 'outer;
             }
-            let snap = audio.snapshot();
-            if snap.revision != applied_revision {
-                dsp.set_config(snap.config);
-                applied_revision = snap.revision;
+            if audio.revision() != applied_revision {
+                let snap = audio.snapshot();
+                if snap.revision != applied_revision {
+                    dsp.set_config(snap.config);
+                    applied_revision = snap.revision;
+                }
             }
             let had_frame = if let Some(frame) = queue.pop_front() {
                 dsp.process_block(&frame, &mut out);
@@ -405,7 +412,7 @@ fn run(
         if sink.failed() || stop.load(Ordering::SeqCst) || !owner.is_active() {
             break;
         }
-        let wait_timeout = if !sink.writable() {
+        if !sink.writable() {
             if sink.buffered_blocks() > 0 {
                 let started = *stalled_since.get_or_insert_with(Instant::now);
                 if started.elapsed() >= STALL_TIMEOUT {
@@ -414,12 +421,11 @@ fn run(
             } else {
                 stalled_since = None;
             }
-            BLOCKED_WAIT
+            sink.wait_writable(&wake, BLOCKED_WAIT);
         } else {
             stalled_since = None;
-            IDLE_WAIT
-        };
-        sink.wait_writable(&wake, wait_timeout);
+            wake.wait(IDLE_WAIT);
+        }
     }
     metrics.running.store(false, Ordering::Release);
     sink.close();

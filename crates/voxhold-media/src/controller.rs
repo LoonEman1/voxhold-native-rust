@@ -97,6 +97,8 @@ pub struct VoiceController {
     /// `on_track` is not repeated would lose its owner and its gain.
     track_mids: HashMap<String, String>,
     tracks: HashMap<String, String>,
+    join_seq: u64,
+    join_request_id: Option<String>,
 }
 impl VoiceController {
     pub fn new(server_id: i64, channel_id: i64, controls: Controls, self_muted: bool) -> Self {
@@ -125,7 +127,20 @@ impl VoiceController {
             owners: HashMap::new(),
             track_mids: HashMap::new(),
             tracks: HashMap::new(),
+            join_seq: 0,
+            join_request_id: None,
         }
+    }
+
+    pub fn reset_transport(&mut self) {
+        self.joined = false;
+        self.join_request_id = None;
+        self.owners.clear();
+        self.track_mids.clear();
+        self.tracks.clear();
+        self.speaking.clear();
+        self.input_level_seen = false;
+        self.applied_audio = None;
     }
     /// Speech for the current connection, separate from the pre-gate mic meter.
     pub(crate) fn local_speaking(&self) -> bool {
@@ -151,8 +166,19 @@ impl VoiceController {
         c
     }
     pub fn update_controls(&mut self, mut controls: Controls, self_muted: bool) -> Vec<Action> {
-        let volume_changed = controls.output_gain != self.controls.output_gain
-            || controls.user_volumes != self.controls.user_volumes;
+        let state_changed =
+            self_muted != self.self_muted || controls.deafened != self.controls.deafened;
+        let track_controls_changed = controls.user_volumes != self.controls.user_volumes
+            || controls.deafened != self.controls.deafened;
+        let previous_sources: HashMap<String, (f64, bool)> =
+            if track_controls_changed && self.joined {
+                self.tracks
+                    .iter()
+                    .map(|(track, owner)| (track.clone(), self.source_for(owner)))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
         // The input device is owned by the explicit `SelectInput` request. A
         // generic mute/DSP update that was queued before the user picked a
         // different device must not revert that choice.
@@ -166,17 +192,19 @@ impl VoiceController {
         } else {
             Vec::new()
         };
-        if volume_changed && self.joined {
+        if track_controls_changed && self.joined {
             for (track, owner) in &self.tracks {
                 let (gain, muted) = self.source_for(owner);
-                a.push(Action::Media(Command::Volume {
-                    track_id: track.clone(),
-                    gain,
-                    muted,
-                }));
+                if previous_sources.get(track) != Some(&(gain, muted)) {
+                    a.push(Action::Media(Command::Volume {
+                        track_id: track.clone(),
+                        gain,
+                        muted,
+                    }));
+                }
             }
         }
-        if self.joined {
+        if self.joined && state_changed {
             a.push(Self::signal(
                 "voice.state_update",
                 json!({"self_mute":self_muted,"self_deaf":self.controls.deafened}),
@@ -321,11 +349,17 @@ impl VoiceController {
                 self.playout = Some(stats);
                 vec![]
             }
-            Event::State {
-                state: "failed" | "closed",
-            } => vec![Action::Reconnect],
+            Event::State { state: "closed" } => vec![Action::Reconnect],
             Event::DeviceError { message } => vec![Action::Notice(message)],
-            Event::Error { message } => vec![Action::Closed(message)],
+            Event::Error { message } => {
+                if message.contains("Превышено время")
+                    || message.contains("заняло слишком много времени")
+                {
+                    vec![Action::Reconnect]
+                } else {
+                    vec![Action::Closed(message)]
+                }
+            }
             _ => vec![],
         }
     }
@@ -335,13 +369,24 @@ impl VoiceController {
         self.tracks.values().cloned().collect()
     }
     pub fn on_signal(&mut self, kind: &str, data: &Value) -> Vec<Action> {
+        self.on_signal_with_id(kind, "", data)
+    }
+
+    pub fn on_signal_with_id(&mut self, kind: &str, request_id: &str, data: &Value) -> Vec<Action> {
         match kind {
             "ready" => {
+                self.join_seq = self.join_seq.wrapping_add(1);
+                let req_id = format!("native-voice-join-{}", self.join_seq);
+                self.join_request_id = Some(req_id.clone());
                 let mut d = json!({"server_id":self.server_id,"channel_id":self.channel_id,"self_mute":self.self_muted,"self_deaf":self.controls.deafened});
                 if let Some(id) = &self.resume_connection_id {
                     d["resume_connection_id"] = json!(id);
                 }
-                vec![Self::signal("voice.join", d)]
+                vec![Action::Send(Signal {
+                    kind: "voice.join",
+                    data: d,
+                    request_id: Some(req_id),
+                })]
             }
             "voice.joined" => {
                 let Ok(p) = serde_json::from_value::<Participant>(data["participant"].clone())
@@ -357,6 +402,7 @@ impl VoiceController {
                     )];
                 }
                 self.joined = true;
+                self.join_request_id = None;
                 self.input_level_seen = false;
                 self.server_muted = p.server_mute;
                 self.resume_connection_id = Some(p.connection_id);
@@ -452,7 +498,17 @@ impl VoiceController {
                 self.joined = false;
                 vec![Action::Closed("Голосовое соединение завершено сервером")]
             }
-            "error" => vec![Action::Closed("Сервер отклонил голосовое соединение")],
+            "error" => {
+                let join_refused =
+                    !request_id.is_empty() && self.join_request_id.as_deref() == Some(request_id);
+                let auth_refused =
+                    matches!(data["code"].as_str(), Some("unauthorized" | "forbidden"));
+                if !self.joined || join_refused || auth_refused {
+                    vec![Action::Closed("Сервер отклонил голосовое соединение")]
+                } else {
+                    vec![]
+                }
+            }
             _ => vec![],
         }
     }
@@ -500,491 +556,4 @@ pub fn track_owners(sdp: &str) -> HashMap<String, String> {
 mod speech_tests;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn rejects_ambiguous_and_inactive_labels() {
-        let s = "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=msid:x audio-a\r\na=msid:x audio-b\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:1\r\na=recvonly\r\na=msid:x audio-c\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:2\r\na=msid:x audio-d\r\n";
-        let owners = track_owners(s);
-        assert_eq!(owners.len(), 1);
-        assert_eq!(owners["2"], "d");
-    }
-
-    #[test]
-    fn controls_before_a_confirmed_join_never_reach_the_microphone() {
-        let mut controller = VoiceController::new(1, 2, Controls::default(), false);
-        let actions = controller.update_controls(
-            Controls {
-                muted: false,
-                deafened: false,
-                ..Controls::default()
-            },
-            false,
-        );
-        assert!(
-            actions.is_empty(),
-            "the panel may toggle controls while connecting; the engine stays closed"
-        );
-    }
-
-    #[test]
-    fn a_server_mute_is_folded_into_the_media_state() {
-        let mut controller = VoiceController::new(1, 2, Controls::default(), false);
-        controller.joined = true;
-        controller.server_muted = true;
-        let state = controller.effective();
-        assert!(state.muted);
-        controller.server_muted = false;
-        assert!(!controller.effective().muted);
-    }
-
-    #[test]
-    fn a_renegotiation_keeps_receiver_owners_and_reapplies_gain() {
-        let mut controller = VoiceController::new(1, 2, Controls::default(), false);
-        controller.joined = true;
-        controller.participants = vec![Participant {
-            connection_id: "alice".into(),
-            user_id: 7,
-            ..Participant::default()
-        }];
-        controller.owners.insert("0".into(), "alice".into());
-        let track = controller.media_event(Event::Track {
-            track_id: "track-alice".into(),
-            stream_id: None,
-            mid: Some("0".into()),
-        });
-        assert!(matches!(
-            track.first(),
-            Some(Action::Media(Command::Volume { gain, .. })) if (*gain - 1.0).abs() < f64::EPSILON
-        ));
-        let mut volumes = std::collections::BTreeMap::new();
-        volumes.insert(7, 50);
-        controller.update_controls(
-            Controls {
-                user_volumes: volumes,
-                ..Controls::default()
-            },
-            false,
-        );
-        let actions = controller.on_signal(
-            "voice.webrtc_offer",
-            &json!({
-                "sdp": "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=msid:x audio-alice\r\n"
-            }),
-        );
-        assert!(
-            actions.iter().any(|action| matches!(
-                action,
-                Action::Media(Command::Volume { track_id, gain, .. })
-                    if track_id == "track-alice" && (*gain - 0.5).abs() < f64::EPSILON
-            )),
-            "the surviving receiver keeps its owner and numeric gain: {actions:?}"
-        );
-        assert!(matches!(
-            actions.first(),
-            Some(Action::Media(Command::Offer { .. }))
-        ));
-    }
-
-    #[test]
-    fn input_level_reports_the_pre_gate_meter_and_capture_aggregates() {
-        let mut controller = VoiceController::new(1, 2, Controls::default(), false);
-        controller.media_event(Event::InputLevel {
-            level: 0.42,
-            muted: false,
-            dropped: 7,
-            underruns: 2,
-            overflow_blocks: 3,
-            late_ticks: 11,
-            late_sends: 4,
-            source_errors: 5,
-        });
-        assert!((controller.local_level - 0.42).abs() < f64::EPSILON);
-        assert!(!controller.input_muted);
-        assert_eq!(controller.input_dropped, 7);
-        // The aggregates must be observable in controller state, not only in
-        // `MicCapture::stats()`.
-        assert_eq!(controller.input_underruns, 2);
-        assert_eq!(controller.input_overflow_blocks, 3);
-        assert_eq!(controller.input_late_ticks, 11);
-        assert_eq!(controller.input_late_sends, 4);
-        assert_eq!(controller.input_source_errors, 5);
-    }
-
-    #[test]
-    fn input_level_is_not_overwritten_by_the_post_gate_source_level() {
-        let mut controller = VoiceController::new(1, 2, Controls::default(), false);
-        controller.media_event(Event::InputLevel {
-            level: 0.2,
-            muted: false,
-            dropped: 0,
-            underruns: 0,
-            overflow_blocks: 0,
-            late_ticks: 0,
-            late_sends: 0,
-            source_errors: 0,
-        });
-        controller.media_event(Event::Level {
-            track_id: None,
-            level: 0.0,
-        });
-        assert!(
-            (controller.local_level - 0.2).abs() < f64::EPSILON,
-            "the pre-gate meter must keep its own scale"
-        );
-        // Without a software meter (platform fallback) the source level is
-        // still a useful fallback.
-        let mut platform = VoiceController::new(1, 2, Controls::default(), false);
-        platform.media_event(Event::Level {
-            track_id: None,
-            level: 0.4,
-        });
-        assert!((platform.local_level - 0.4).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn platform_fallback_restores_the_source_level_meter() {
-        let mut controller = VoiceController::new(1, 2, Controls::default(), false);
-        controller.media_event(Event::InputLevel {
-            level: 0.2,
-            muted: false,
-            dropped: 0,
-            underruns: 0,
-            overflow_blocks: 0,
-            late_ticks: 0,
-            late_sends: 0,
-            source_errors: 0,
-        });
-        controller.media_event(Event::Audio {
-            capture: "platform",
-            noise_mode: "auto",
-            echo_cancellation: true,
-            auto_gain_control: true,
-            software_mixer: true,
-        });
-        controller.media_event(Event::Level {
-            track_id: None,
-            level: 0.4,
-        });
-        assert!((controller.local_level - 0.4).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn applied_audio_carries_the_actual_fallback_mode() {
-        let mut controller = VoiceController::new(1, 2, Controls::default(), false);
-        controller.media_event(Event::Audio {
-            capture: "platform",
-            noise_mode: "auto",
-            echo_cancellation: true,
-            auto_gain_control: true,
-            software_mixer: false,
-        });
-        let applied = controller.applied_audio.as_ref().unwrap();
-        assert_eq!(applied.capture, "platform");
-        assert_eq!(applied.noise_mode, "auto");
-        assert!(applied.echo_cancellation);
-        assert!(
-            !applied.software_mixer,
-            "the mixer flag is the applied path, not a guess"
-        );
-    }
-
-    #[test]
-    fn controls_to_audio_params_keep_wire_ranges() {
-        let controls = Controls {
-            noise_mode: crate::dsp::NoiseMode::parse("threshold"),
-            noise_gate_percent: 250,
-            input_gain: 9.0,
-            echo_cancellation: false,
-            auto_gain_control: false,
-            muted: false,
-            deafened: true,
-            ..Controls::default()
-        };
-        let params = controls.audio_params();
-        assert_eq!(params.mode, crate::dsp::NoiseMode::Threshold);
-        assert_eq!(params.gate_percent, 100);
-        assert!((params.input_gain - 2.0).abs() < f32::EPSILON);
-        assert!(!params.echo_cancellation);
-        assert!(!params.auto_gain_control);
-        assert!(params.muted, "deafen opens no microphone");
-    }
-
-    #[test]
-    fn state_action_carries_every_dsp_field() {
-        let mut controller = VoiceController::new(1, 2, Controls::default(), false);
-        controller.joined = true;
-        let controls = Controls {
-            noise_mode: crate::dsp::NoiseMode::Threshold,
-            noise_gate_percent: 42,
-            input_gain: 1.25,
-            echo_cancellation: false,
-            auto_gain_control: true,
-            ..Controls::default()
-        };
-        let actions = controller.update_controls(controls, false);
-        let Some(Action::Media(Command::State(state))) = actions.first() else {
-            panic!("expected a State media command: {actions:?}");
-        };
-        assert_eq!(state.noise_mode, crate::dsp::NoiseMode::Threshold);
-        assert_eq!(state.noise_gate_percent, 42);
-        assert!((state.input_gain - 1.25).abs() < f32::EPSILON);
-        assert!(!state.echo_cancellation);
-        assert!(state.auto_gain_control);
-    }
-
-    #[test]
-    fn a_control_update_keeps_the_selected_input_for_the_next_state() {
-        let mut controller = VoiceController::new(
-            1,
-            2,
-            Controls {
-                input: Some("mic".into()),
-                ..Controls::default()
-            },
-            false,
-        );
-        controller.joined = true;
-        // A stale mute/DSP snapshot still carries the previous device.
-        let actions = controller.update_controls(
-            Controls {
-                muted: true,
-                input: Some("stale".into()),
-                ..Controls::default()
-            },
-            false,
-        );
-        assert!(matches!(
-            actions.first(),
-            Some(Action::Media(Command::State(state)))
-                if state.input.as_deref() == Some("mic")
-        ));
-        assert_eq!(controller.controls.input.as_deref(), Some("mic"));
-    }
-
-    #[test]
-    fn output_gain_scales_a_participant_and_a_local_mute_wins() {
-        let mut controller = VoiceController::new(1, 2, Controls::default(), false);
-        controller.joined = true;
-        controller.participants = vec![Participant {
-            connection_id: "alice".into(),
-            user_id: 7,
-            ..Participant::default()
-        }];
-        let mut volumes = std::collections::BTreeMap::new();
-        volumes.insert(7, 50);
-        controller.update_controls(
-            Controls {
-                user_volumes: volumes,
-                ..Controls::default()
-            },
-            false,
-        );
-        controller.owners.insert("0".into(), "alice".into());
-        let actions = controller.media_event(Event::Track {
-            track_id: "track".into(),
-            stream_id: None,
-            mid: Some("0".into()),
-        });
-        assert!(matches!(
-            actions.first(),
-            Some(Action::Media(Command::Volume { gain, muted, .. }))
-                if (*gain - 0.5).abs() < f64::EPSILON && !muted
-        ));
-        // A local mute is a separate flag: the stored 50 % stays in the gain.
-        let muted = controller.set_local_mute("alice", true);
-        assert!(matches!(
-            muted.first(),
-            Some(Action::Media(Command::Volume { gain, muted, .. }))
-                if (*gain - 0.5).abs() < f64::EPSILON && *muted
-        ));
-        let restored = controller.set_local_mute("alice", false);
-        assert!(matches!(
-            restored.first(),
-            Some(Action::Media(Command::Volume { gain, muted, .. }))
-                if (*gain - 0.5).abs() < f64::EPSILON && !muted
-        ));
-    }
-
-    /// The per-user slider stores 0–200 % by user id; 150 % must reach that
-    /// user's current track as 1.5 in the delivered command, not only in the
-    /// snapshot.
-    #[test]
-    fn a_150_percent_user_volume_reaches_the_participant_track() {
-        let mut controller = VoiceController::new(1, 2, Controls::default(), false);
-        controller.joined = true;
-        controller.participants = vec![
-            Participant {
-                connection_id: "alice".into(),
-                user_id: 7,
-                ..Participant::default()
-            },
-            Participant {
-                connection_id: "bob".into(),
-                user_id: 8,
-                ..Participant::default()
-            },
-        ];
-        controller.owners.insert("0".into(), "alice".into());
-        controller.owners.insert("1".into(), "bob".into());
-        for (mid, track) in [("0", "track-alice"), ("1", "track-bob")] {
-            controller.media_event(Event::Track {
-                track_id: track.into(),
-                stream_id: None,
-                mid: Some(mid.into()),
-            });
-        }
-        let mut volumes = std::collections::BTreeMap::new();
-        volumes.insert(7, 150);
-        volumes.insert(8, 80);
-        let actions = controller.update_controls(
-            Controls {
-                user_volumes: volumes,
-                ..Controls::default()
-            },
-            false,
-        );
-        let mut volumes: Vec<_> = actions
-            .iter()
-            .filter_map(|action| match action {
-                Action::Media(Command::Volume { track_id, gain, .. }) => {
-                    Some((track_id.as_str(), *gain))
-                }
-                _ => None,
-            })
-            .collect();
-        volumes.sort_by(|a, b| a.0.cmp(b.0));
-        assert_eq!(
-            volumes,
-            vec![("track-alice", 1.5), ("track-bob", 0.8)],
-            "each user's percentage reaches that user's track: {actions:?}"
-        );
-    }
-
-    /// A reconnect can give the old connection id to another participant. The
-    /// volume is keyed by user id and validated against the current owner, so
-    /// it must not move to the new holder of that connection.
-    #[test]
-    fn a_user_volume_never_moves_to_another_participant_after_reconnect() {
-        let mut controller = VoiceController::new(1, 2, Controls::default(), false);
-        controller.joined = true;
-        controller.participants = vec![
-            Participant {
-                connection_id: "conn-a".into(),
-                user_id: 8,
-                ..Participant::default()
-            },
-            Participant {
-                connection_id: "conn-b".into(),
-                user_id: 7,
-                ..Participant::default()
-            },
-        ];
-        let mut volumes = std::collections::BTreeMap::new();
-        volumes.insert(7, 200);
-        controller.controls.user_volumes = volumes;
-        // Alice was on conn-a; after a reconnect Bob holds conn-a and Alice
-        // has conn-b. The roster is the authority for who holds a connection.
-        controller.owners.insert("0".into(), "conn-a".into());
-        controller.owners.insert("1".into(), "conn-b".into());
-        let bob = controller.media_event(Event::Track {
-            track_id: "track-bob".into(),
-            stream_id: None,
-            mid: Some("0".into()),
-        });
-        assert!(
-            matches!(
-                bob.first(),
-                Some(Action::Media(Command::Volume { gain, .. }))
-                    if (*gain - 1.0).abs() < f64::EPSILON
-            ),
-            "Bob must not inherit Alice's 200 % through the reused connection id: {bob:?}"
-        );
-        let alice = controller.media_event(Event::Track {
-            track_id: "track-alice".into(),
-            stream_id: None,
-            mid: Some("1".into()),
-        });
-        assert!(
-            matches!(
-                alice.first(),
-                Some(Action::Media(Command::Volume { gain, .. }))
-                    if (*gain - 2.0).abs() < f64::EPSILON
-            ),
-            "Alice's own track keeps her 200 %: {alice:?}"
-        );
-        // A stale owner that is no longer in the roster is unity, not a
-        // remembered override.
-        controller.owners.insert("2".into(), "gone".into());
-        let stale = controller.media_event(Event::Track {
-            track_id: "track-gone".into(),
-            stream_id: None,
-            mid: Some("2".into()),
-        });
-        assert!(matches!(
-            stale.first(),
-            Some(Action::Media(Command::Volume { gain, .. }))
-                if (*gain - 1.0).abs() < f64::EPSILON
-        ));
-    }
-
-    /// One settings change is one `Command::State` carrying the whole snapshot;
-    /// a second command per field would make the engine apply them separately.
-    #[test]
-    fn one_settings_change_is_exactly_one_state_command() {
-        // The explicit input selection owns `controls.input` (a stale snapshot
-        // cannot revert it), so the controller starts with the selected device.
-        let mut controller = VoiceController::new(
-            1,
-            2,
-            Controls {
-                input: Some("endpoint-mic".into()),
-                ..Controls::default()
-            },
-            false,
-        );
-        controller.joined = true;
-        let actions = controller.update_controls(
-            Controls {
-                input: Some("endpoint-mic".into()),
-                output: Some("endpoint-spk".into()),
-                bitrate_kbps: Some(96),
-                input_gain: 1.4,
-                output_gain: Some(1.5),
-                noise_mode: crate::dsp::NoiseMode::Threshold,
-                noise_gate_percent: 32,
-                echo_cancellation: false,
-                auto_gain_control: false,
-                ..Controls::default()
-            },
-            false,
-        );
-        let states: Vec<_> = actions
-            .iter()
-            .filter(|action| matches!(action, Action::Media(Command::State(_))))
-            .collect();
-        assert_eq!(states.len(), 1, "exactly one State snapshot: {actions:?}");
-        let Action::Media(Command::State(state)) = states[0] else {
-            unreachable!()
-        };
-        assert_eq!(state.input.as_deref(), Some("endpoint-mic"));
-        assert_eq!(state.output.as_deref(), Some("endpoint-spk"));
-        assert_eq!(state.bitrate_kbps, Some(96));
-        assert!((state.input_gain - 1.4).abs() < f32::EPSILON);
-        assert_eq!(state.output_gain, Some(1.5));
-        assert_eq!(state.noise_mode, crate::dsp::NoiseMode::Threshold);
-        assert_eq!(state.noise_gate_percent, 32);
-        assert!(!state.echo_cancellation);
-        assert!(!state.auto_gain_control);
-        // No track exists yet, so nothing else goes to the media layer; the
-        // `voice.state_update` signal is not a parameter write.
-        assert_eq!(
-            actions
-                .iter()
-                .filter(|action| matches!(action, Action::Media(_)))
-                .count(),
-            1,
-            "no extra media command besides the one State: {actions:?}"
-        );
-    }
-}
+mod tests;

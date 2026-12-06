@@ -1,44 +1,8 @@
+pub(super) use super::ui::reconnect_status_line;
+use super::ui::{notification_hwnd, RealtimeEffect};
 use super::*;
 use crate::history::{apply_reactions, merge_revision};
 use std::sync::atomic::{AtomicBool, Ordering};
-
-/// What a realtime event asks the controller to do next.
-#[derive(Default)]
-pub(super) struct RealtimeEffect {
-    pub(super) resync: bool,
-    pub(super) access: bool,
-    pub(super) server_removed: bool,
-    /// Removed attachment ids whose thumbnails/viewer are released on UI.
-    pub(super) attachments: Vec<String>,
-    /// Bounded tombstone rollover restarts one history refresh after batch.
-    pub(super) restart_history: bool,
-    pub(super) recents: bool,
-    pub(super) pins: bool,
-    pub(super) conversation_reactions: Vec<(i64, i64)>,
-    pub(super) recording_access: bool,
-    pub(super) recording_event: bool,
-    pub(super) voice_rooms: bool,
-}
-
-/// Text of the reconnect line in the existing chat status area. Kept apart
-/// from rendering so the `None`/`Some` contract is testable without a window.
-pub(super) fn reconnect_status_line(reconnecting: bool) -> Option<&'static str> {
-    reconnecting.then_some("Переподключаемся…")
-}
-
-/// The tray adapter uses the same fake handle as `window_hwnd` in tests; the
-/// GPUI test window has no platform HWND.
-fn notification_hwnd(window: &Window) -> isize {
-    #[cfg(test)]
-    {
-        let _ = window;
-        super::tray::TEST_WINDOW_HANDLE
-    }
-    #[cfg(not(test))]
-    {
-        super::personal_ops::hwnd(window)
-    }
-}
 
 impl Voxhold {
     pub(super) fn start_realtime(
@@ -55,8 +19,13 @@ impl Voxhold {
         self.events = Some(std::sync::Arc::new(std::sync::Mutex::new(rx)));
         let link = std::sync::Arc::new(AtomicBool::new(false));
         self.realtime_link = Some(link.clone());
+        let wake = std::sync::Arc::new(tokio::sync::Notify::new());
+        self.realtime_wake = Some(wake.clone());
+        let terminal_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        self.realtime_terminal = Some(terminal_slot.clone());
         self.realtime_reconnecting = false;
         let generation = self.realtime_generation;
+        let seed = generation ^ super::power::process_random_seed();
         self.event_task = Some(self.runtime.spawn(async move {
             let (mut connected, mut attempt) = (false, 0u32);
             let mut token_rx = client.subscribe_token_updates();
@@ -94,32 +63,28 @@ impl Voxhold {
                             attempt = 0;
                             continue;
                         }
-                        let terminal = voxhold_api::RealtimeEvent {
+                        let token_version = client.token_version();
+                        if let Ok(mut guard) = terminal_slot.lock() {
+                            *guard = Some((user_message.to_owned(), token_version));
+                        }
+                        let _ = tx.try_send(voxhold_api::RealtimeEvent {
                             kind: "native.ws_terminal".into(),
                             data: serde_json::json!({
-                                "reason": reason, "user_message": user_message,
-                                "token_version": client.token_version(),
+                                "reason": reason,
+                                "user_message": user_message,
+                                "token_version": token_version,
                             }),
                             request_id: String::new(),
-                        };
-                        for _ in 0..50 {
-                            match tx.try_send(terminal.clone()) {
-                                Ok(()) | Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
-                                    break
-                                }
-                                Err(std::sync::mpsc::TrySendError::Full(_)) => {
-                                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                                }
-                            }
-                        }
+                        });
                         break;
                     }
                     Err(_) => {
                         link.store(true, Ordering::Relaxed);
-                        let delay = voxhold_api::ws_reconnect_delay(attempt, generation);
+                        let delay = voxhold_api::ws_reconnect_delay(attempt, seed);
                         attempt = attempt.saturating_add(1);
                         tokio::select! {
                             _ = tokio::time::sleep(delay) => {}
+                            _ = wake.notified() => { attempt = 0; }
                             changed = token_rx.changed() => if changed.is_ok() { attempt = 0; },
                         }
                     }
@@ -174,6 +139,20 @@ impl Voxhold {
                     .collect()
             })
             .unwrap_or_default();
+        if let Some((msg, version)) = self
+            .realtime_terminal
+            .as_ref()
+            .and_then(|slot| slot.lock().ok().and_then(|mut g| g.take()))
+        {
+            let stale = self
+                .client
+                .as_ref()
+                .is_some_and(|c| c.token_version() != version);
+            if !stale {
+                self.expire_session_with_reason(msg, window, cx);
+                return;
+            }
+        }
         if let Some(term) = events.iter().find(|e| e.kind == "native.ws_terminal") {
             let stale = self.client.as_ref().is_some_and(|c| {
                 term.data["token_version"]
@@ -889,11 +868,11 @@ impl Voxhold {
                         let mut history_stale = false;
                         for id in &ids {
                             for message in &mut self.messages {
-                                for file in &mut message.attachments {
-                                    if file.id == *id {
-                                        file.deleted = true;
-                                    }
-                                }
+                                message
+                                    .attachments
+                                    .iter_mut()
+                                    .filter(|f| f.id == *id)
+                                    .for_each(|f| f.deleted = true);
                             }
                             history_stale |= self.media.mark_purged(id);
                         }
@@ -975,7 +954,7 @@ impl Voxhold {
                 if let Some(user) = data["user_id"].as_i64() {
                     let version = data["version"]
                         .as_str()
-                        .filter(|version| !version.is_empty())
+                        .filter(|v| !v.is_empty())
                         .map(str::to_owned);
                     if let Some(member) = self.members.iter_mut().find(|m| m.user_id == user) {
                         member.avatar_version = version;

@@ -106,6 +106,15 @@ impl Rotation {
         self.closed = false;
     }
 
+    /// A transient refresh failed instead of rotating the token. Release the
+    /// gate without pretending a refresh succeeded.
+    pub(super) fn abort(&mut self) {
+        if self.phase == RotationPhase::Pending {
+            self.phase = RotationPhase::Idle;
+            self.deadline = None;
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn generation(&self) -> u64 {
         self.generation

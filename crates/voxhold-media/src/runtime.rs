@@ -29,14 +29,36 @@ use tokio::sync::Notify;
 const LOCAL_MUTE_CAPACITY: usize = 64;
 const FRAMES_PER_TICK: usize = 4;
 const DEFAULT_VIEWPORT: (u32, u32) = (960, 540);
+#[cfg_attr(not(test), allow(dead_code))]
 const RECONNECT_DELAY: Duration = Duration::from_secs(3);
-const MAX_RECONNECTS: u32 = 5;
+const MAX_RECONNECTS: u32 = 14;
+const INITIAL_JOIN_RETRIES: u32 = 2;
 const LONG_SESSION: Duration = Duration::from_secs(30);
+const ICE_RECOVERY_TIMEOUT: Duration = Duration::from_secs(12);
+const VOICE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
+const VOICE_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
+const VOICE_WAKE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 /// A blocked socket send must not keep the media lease alive for the whole
 /// library-level eight-second timeout.
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 /// The leave handshake is best effort; the capture is already latched.
 const LEAVE_SEND_TIMEOUT: Duration = Duration::from_millis(750);
+
+fn voice_reconnect_delay(attempt: u32, seed: u64) -> Duration {
+    // 500ms, 1s, 2s, 4s, then 5s + proportional jitter, spanning backend's 60s grace.
+    let base_ms: u64 = 500u64
+        .saturating_mul(1u64.checked_shl(attempt.min(10)).unwrap_or(u64::MAX))
+        .min(5_000);
+    let jitter_span = (base_ms / 4).max(200);
+    let mut x = seed
+        ^ (u64::from(attempt)
+            .wrapping_add(1)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    Duration::from_millis(base_ms + (x % (jitter_span + 1)))
+}
 
 mod updates;
 use updates::Updates;
@@ -234,6 +256,13 @@ impl VoiceHandle {
         self.requests.wake();
     }
 
+    /// A transient refresh failed instead of rotating the token. Unblock any
+    /// waiting reconnect without forcing a rotation reconnect.
+    pub fn token_rotation_aborted(&self) {
+        self.requests.rotation_aborted();
+        self.requests.wake();
+    }
+
     /// Explicit input selection. The request travels in its own slot with a
     /// monotonically increasing generation, so a later PTT/DSP `controls`
     /// update cannot displace it and a late result cannot outrank a newer
@@ -275,6 +304,11 @@ impl VoiceHandle {
     pub fn take_frame(&self) -> Option<StreamFrame> {
         self.requests.request_frame();
         self.frame.lock().ok()?.take()
+    }
+
+    /// True when a newly prepared picture is waiting in the last-value slot.
+    pub fn has_frame(&self) -> bool {
+        self.frame.lock().ok().is_some_and(|slot| slot.is_some())
     }
 
     /// Physical pixels of the player picture; the decoder scales to this.
@@ -484,6 +518,8 @@ struct Live {
     updates: Arc<Updates>,
     /// Panel wake of this handle; a published player picture sets it.
     wake: Arc<Notify>,
+    ice_failed_since: Option<Instant>,
+    connected_since: Option<Instant>,
 }
 
 /// One drain batch's claim on the player's last-value picture request. Taking
@@ -547,8 +583,21 @@ impl Live {
         controller: &mut VoiceController,
     ) -> Result<bool, SessionEnd> {
         while let Some(event) = self.media.poll(Duration::ZERO) {
-            if matches!(event, Event::State { state: "connected" }) {
-                self.updates.push(VoiceUpdate::Connected);
+            match &event {
+                Event::State { state: "connected" } => {
+                    self.ice_failed_since = None;
+                    self.connected_since.get_or_insert_with(Instant::now);
+                    self.updates.push(VoiceUpdate::Connected);
+                }
+                Event::State {
+                    state: "disconnected" | "failed",
+                } => {
+                    self.ice_failed_since.get_or_insert_with(Instant::now);
+                }
+                Event::State { state: "closed" } => {
+                    self.connected_since = None;
+                }
+                _ => {}
             }
             if let Event::InputApplied {
                 generation,
@@ -569,6 +618,9 @@ impl Live {
                 error,
             } = &event
             {
+                if *audible || *working {
+                    controller.controls.output = applied.clone();
+                }
                 self.updates.push(VoiceUpdate::Output {
                     applied: applied.clone(),
                     audible: *audible,
@@ -700,9 +752,10 @@ impl Live {
     async fn execute(&mut self, actions: Vec<Action>) -> Result<bool, SessionEnd> {
         for action in actions {
             match action {
-                Action::Media(command) => self.media.command(command).map_err(|error| {
-                    SessionEnd::Error(format!("РћС€РёР±РєР° РјРµРґРёР°РґРІРёР¶РєР°: {error:?}"))
-                })?,
+                Action::Media(command) => self
+                    .media
+                    .command(command)
+                    .map_err(|error| SessionEnd::Error(format!("Ошибка медиадвижка: {error:?}")))?,
                 Action::Send(signal) => self.send_signal(signal).await?,
                 Action::Notice(message) => {
                     self.updates.push(VoiceUpdate::DeviceError(message.into()))

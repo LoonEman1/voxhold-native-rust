@@ -298,11 +298,11 @@ async fn a_published_frame_wakes_the_panel_and_requests_the_next_one(cx: &mut Te
     });
 }
 
-/// Player redraw stays at the previous ten frames per second: a picture that
-/// lands inside the deadline is not taken before it, and the 100 ms ticker
-/// takes one picture per deadline.
+/// Player redraw matches incoming stream cadence (60, 120, 144 FPS) without
+/// throttling to 60 FPS, while coalescing sub-4 ms bursts until the short
+/// one-shot deadline elapses.
 #[gpui::test]
-async fn the_player_keeps_the_ten_frames_per_second_deadline(cx: &mut TestAppContext) {
+async fn the_player_matches_stream_fps_and_coalesces_sub_4ms_bursts(cx: &mut TestAppContext) {
     let (mut visual, _view, voice) = fixture_with(cx, None, true);
     draw(&mut visual);
     attach(&mut visual, &voice);
@@ -313,31 +313,41 @@ async fn the_player_keeps_the_ten_frames_per_second_deadline(cx: &mut TestAppCon
         .read_with(&*visual, |panel, _| panel.test_watching_selection())
         .expect("the player watches the publication");
 
-    // The first picture has no previous deadline and is taken by the wake.
+    // The first picture has no previous deadline and is taken immediately.
     push_frame(&mut visual, &voice, selection);
     let mut last = voice
         .read_with(&*visual, |panel, _| panel.test_player_frame_image_id())
         .expect("the first picture is shown");
 
-    let mut shown = 0;
-    for _ in 0..10 {
-        // A picture published inside the current interval must not be taken
-        // early, even though it wakes the panel.
+    // Rapid burst inside the 4 ms coalescing floor arms a one-shot timer rather
+    // than repainting immediately, and fires after 4 ms.
+    push_frame(&mut visual, &voice, selection);
+    assert_eq!(
+        voice.read_with(&*visual, |panel, _| panel.test_player_frame_image_id()),
+        Some(last),
+        "an event wake must not bypass the 4 ms coalescing floor"
+    );
+    advance(&mut visual, &executor, 4);
+    let after_coalesce = voice
+        .read_with(&*visual, |panel, _| panel.test_player_frame_image_id())
+        .expect("the 4 ms coalescing deadline takes the buffered picture");
+    assert_ne!(after_coalesce, last, "the buffered burst picture is shown");
+    last = after_coalesce;
+
+    // 60 FPS (~16 ms), 120 FPS (~8 ms), and 144 FPS (~7 ms) intervals are all
+    // painted immediately on wake without waiting for any 16 ms cap.
+    for interval_ms in [16_u64, 8, 7, 8, 7] {
+        advance(&mut visual, &executor, interval_ms);
         push_frame(&mut visual, &voice, selection);
-        assert_eq!(
-            voice.read_with(&*visual, |panel, _| panel.test_player_frame_image_id()),
-            Some(last),
-            "an event wake must not bypass the 100 ms frame deadline"
-        );
-        advance(&mut visual, &executor, 100);
         let next = voice
             .read_with(&*visual, |panel, _| panel.test_player_frame_image_id())
-            .expect("the deadline takes a picture");
-        assert_ne!(next, last, "the next deadline paints the newer picture");
+            .expect("the stream frame is shown immediately");
+        assert_ne!(
+            next, last,
+            "a {interval_ms} ms frame cadence must render 1:1 immediately on wake"
+        );
         last = next;
-        shown += 1;
     }
-    assert_eq!(shown, 10, "one second contains exactly ten frame deadlines");
 }
 
 /// A minimized window keeps the player state but takes no picture; the 100 ms

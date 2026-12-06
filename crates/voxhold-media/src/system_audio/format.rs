@@ -65,11 +65,12 @@ impl SourceFormat {
 /// packet boundary waits for the next packet instead of restarting the phase.
 pub(super) struct Converter {
     format: SourceFormat,
-    step: f64,
-    /// Absolute position of the next output sample, in input frames. It only
-    /// grows by `step`, so splitting the same input into packets produces the
-    /// same sequence of positions as one conversion.
-    time: f64,
+    weights: Vec<(f32, f32)>,
+    fast_48k_stereo_i16: bool,
+    fast_48k_stereo_f32: bool,
+    in_rate: u64,
+    /// Number of output frames already emitted along the exact rational timeline.
+    out_frames: u64,
     /// Absolute number of input frames already handed to the converter.
     frames: u64,
     previous: Option<[f32; 2]>,
@@ -77,15 +78,33 @@ pub(super) struct Converter {
 
 impl Converter {
     pub(super) fn new(format: SourceFormat) -> Self {
-        let step = if format.sample_rate == 0 {
-            1.0
+        let in_rate = u64::from(if format.sample_rate == 0 {
+            SAMPLE_RATE
         } else {
-            f64::from(format.sample_rate) / f64::from(SAMPLE_RATE)
-        };
+            format.sample_rate
+        });
+        let weights = (0..format.channels as usize)
+            .map(|ch| weight(&format, ch))
+            .collect();
+        let standard_stereo = format.channels == 2
+            && (format.mask == 0 || format.mask == (SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT));
+        let fast_48k_stereo_i16 = in_rate == u64::from(SAMPLE_RATE)
+            && standard_stereo
+            && !format.float
+            && format.bits == 16
+            && format.block_align == 4;
+        let fast_48k_stereo_f32 = in_rate == u64::from(SAMPLE_RATE)
+            && standard_stereo
+            && format.float
+            && format.bits == 32
+            && format.block_align == 8;
         Self {
             format,
-            step,
-            time: 0.0,
+            weights,
+            fast_48k_stereo_i16,
+            fast_48k_stereo_f32,
+            in_rate,
+            out_frames: 0,
             frames: 0,
             previous: None,
         }
@@ -108,17 +127,91 @@ impl Converter {
             self.resample(frames, |_| [0.0, 0.0], out);
             return;
         }
+        if self.fast_48k_stereo_i16 && self.out_frames == self.frames {
+            out.reserve(frames * 2);
+            for chunk in bytes[..frames * 4].chunks_exact(4) {
+                out.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+                out.push(i16::from_le_bytes([chunk[2], chunk[3]]));
+            }
+            self.frames += frames as u64;
+            self.out_frames = self.frames;
+            let last = &bytes[(frames - 1) * 4..frames * 4];
+            self.previous = Some([
+                f32::from(i16::from_le_bytes([last[0], last[1]])) / 32_768.0,
+                f32::from(i16::from_le_bytes([last[2], last[3]])) / 32_768.0,
+            ]);
+            return;
+        }
+        if self.fast_48k_stereo_f32 && self.out_frames == self.frames {
+            out.reserve(frames * 2);
+            let mut last = [0.0_f32; 2];
+            for chunk in bytes[..frames * 8].chunks_exact(8) {
+                let l =
+                    f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]).clamp(-1.0, 1.0);
+                let r =
+                    f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]).clamp(-1.0, 1.0);
+                out.push(sample(l));
+                out.push(sample(r));
+                last = [l, r];
+            }
+            self.frames += frames as u64;
+            self.out_frames = self.frames;
+            self.previous = Some(last);
+            return;
+        }
         let format = self.format;
-        self.resample(
-            frames,
-            |frame| {
-                decode(
-                    &format,
-                    &bytes[frame * frame_bytes..(frame + 1) * frame_bytes],
-                )
-            },
-            out,
+        let weights = self.weights.as_slice();
+        let frames_end = self.frames + frames as u64;
+        let base = self.frames;
+        let last_local = (frames - 1) as i64;
+        let out_rate = u128::from(SAMPLE_RATE);
+        let in_rate = u128::from(self.in_rate);
+        let mut out_idx = self.out_frames;
+        let last_frame = decode_weighted(
+            &format,
+            weights,
+            &bytes[(frames - 1) * frame_bytes..frames * frame_bytes],
         );
+        loop {
+            let num = u128::from(out_idx) * in_rate;
+            let index = (num / out_rate) as u64;
+            if index >= frames_end {
+                break;
+            }
+            let rem = (num % out_rate) as u32;
+            let local = index as i64 - base as i64;
+            if rem > 0 && local + 1 > last_local {
+                break;
+            }
+            let first = if local < 0 {
+                self.previous
+                    .unwrap_or_else(|| decode_weighted(&format, weights, &bytes[..frame_bytes]))
+            } else {
+                let idx = (local as usize).min(frames - 1);
+                decode_weighted(
+                    &format,
+                    weights,
+                    &bytes[idx * frame_bytes..(idx + 1) * frame_bytes],
+                )
+            };
+            let second = if rem == 0 || local + 1 < 0 {
+                first
+            } else {
+                let idx = (local + 1) as usize;
+                decode_weighted(
+                    &format,
+                    weights,
+                    &bytes[idx * frame_bytes..(idx + 1) * frame_bytes],
+                )
+            };
+            let fraction = rem as f32 / SAMPLE_RATE as f32;
+            out.push(sample(first[0] + (second[0] - first[0]) * fraction));
+            out.push(sample(first[1] + (second[1] - first[1]) * fraction));
+            out_idx += 1;
+        }
+        self.out_frames = out_idx;
+        self.frames = frames_end;
+        self.previous = Some(last_frame);
     }
 
     /// Advance through a silent packet that has no usable payload at all.
@@ -129,12 +222,7 @@ impl Converter {
         self.resample(frames, |_| [0.0, 0.0], out);
     }
 
-    /// One packet of the streaming resampler. Output sample `k` sits at
-    /// `time` on the absolute input frame axis and interpolates between the two
-    /// surrounding frames. If the right frame is the first frame of the next
-    /// packet, the sample is left in `time` and finished there; that keeps the
-    /// phase continuous across packet boundaries. Frame −1 is the carried last
-    /// frame of the previous packet.
+    /// One packet of the streaming resampler.
     fn resample(
         &mut self,
         packet_frames: usize,
@@ -144,33 +232,36 @@ impl Converter {
         let base = self.frames;
         let end = base + packet_frames as u64;
         let last_local = (packet_frames - 1) as i64;
-        let mut time = self.time;
-        while time < end as f64 {
-            let index = time.floor();
+        let out_rate = u128::from(SAMPLE_RATE);
+        let in_rate = u128::from(self.in_rate);
+        let mut out_idx = self.out_frames;
+        loop {
+            let num = u128::from(out_idx) * in_rate;
+            let index = (num / out_rate) as u64;
+            if index >= end {
+                break;
+            }
+            let rem = (num % out_rate) as u32;
             let local = index as i64 - base as i64;
-            let fraction = (time - index) as f32;
-            if fraction > 0.0 && local + 1 > last_local {
-                // The right endpoint belongs to the next packet.
+            if rem > 0 && local + 1 > last_local {
                 break;
             }
             let first = if local < 0 {
-                // Frame −1 is the last frame of the previous packet.
                 self.previous.unwrap_or_else(|| frame(0))
             } else {
                 frame((local as usize).min(packet_frames - 1))
             };
-            let second = if fraction == 0.0 || local + 1 < 0 {
-                // An integral position only needs the left frame. This is the
-                // 48 kHz case, which stays a direct sample-for-sample copy.
+            let second = if rem == 0 || local + 1 < 0 {
                 first
             } else {
                 frame((local + 1) as usize)
             };
+            let fraction = rem as f32 / SAMPLE_RATE as f32;
             out.push(sample(first[0] + (second[0] - first[0]) * fraction));
             out.push(sample(first[1] + (second[1] - first[1]) * fraction));
-            time += self.step;
+            out_idx += 1;
         }
-        self.time = time;
+        self.out_frames = out_idx;
         self.frames = end;
         self.previous = Some(frame(packet_frames - 1));
     }
@@ -182,26 +273,29 @@ impl Converter {
         let Some(last) = self.previous else {
             return;
         };
-        while self.time < self.frames as f64 {
+        let end = u128::from(self.frames) * u128::from(SAMPLE_RATE);
+        let in_rate = u128::from(self.in_rate);
+        while u128::from(self.out_frames) * in_rate < end {
             out.push(sample(last[0]));
             out.push(sample(last[1]));
-            self.time += self.step;
+            self.out_frames += 1;
         }
     }
 }
 
-/// Down-mix one source frame into stereo. Mono is duplicated; everything else
-/// is folded by [`weight`] and clamped so the i16 conversion cannot wrap.
-fn decode(format: &SourceFormat, frame: &[u8]) -> [f32; 2] {
+/// Down-mix one source frame into stereo using precomputed per-channel weights.
+fn decode_weighted(format: &SourceFormat, weights: &[(f32, f32)], frame: &[u8]) -> [f32; 2] {
     if format.channels == 1 {
         let mono = component(format, frame, 0);
         return [mono, mono];
     }
     let mut left = 0.0_f32;
     let mut right = 0.0_f32;
-    for channel in 0..format.channels as usize {
+    for (channel, &(to_left, to_right)) in weights.iter().enumerate() {
+        if to_left == 0.0 && to_right == 0.0 {
+            continue;
+        }
         let value = component(format, frame, channel);
-        let (to_left, to_right) = weight(format, channel);
         left += value * to_left;
         right += value * to_right;
     }

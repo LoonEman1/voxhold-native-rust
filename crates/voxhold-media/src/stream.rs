@@ -293,13 +293,20 @@ impl StreamViewer {
     }
 
     pub fn ice(&self, candidate: Candidate) -> Result<(), String> {
-        self.media
-            .command(Command::Ice(candidate))
-            .map_err(|error| format!("{error:?}"))
+        match self.media.command(Command::Ice(candidate)) {
+            Ok(()) | Err(crate::MediaError::CommandQueueFull) => Ok(()),
+            Err(error) => Err(format!("{error:?}")),
+        }
     }
 
     pub fn muted(&self) -> bool {
         self.muted
+    }
+
+    /// Wakes the session loop as soon as the viewer media engine pushes a
+    /// decoded video frame or signaling event.
+    pub fn event_notify(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        self.media.events_notify()
     }
 
     /// Synchronously silence and stop the stream player's audio path before
@@ -424,7 +431,7 @@ impl StreamViewer {
                 | Event::Audio { .. }
                 | Event::Playout(_)
                 | Event::InputApplied { .. }
-                | Event::DeviceError { .. } => return None,
+                | Event::DeviceError { .. } => continue,
             }
         }
     }

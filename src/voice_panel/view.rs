@@ -155,12 +155,11 @@ impl VoicePanel {
                     .child("LIVE"),
             )
             .child(
-                img("icons/monitor.svg")
+                div()
                     .absolute()
                     .left(px((rect.w - 50.) / 2.))
                     .top(px(rect.h * 0.27))
-                    .w(px(50.))
-                    .h(px(50.)),
+                    .child(vector_icon("icons/monitor.svg", 50., rgb(c.muted))),
             )
             .child(
                 div()
@@ -298,7 +297,8 @@ impl VoicePanel {
             .h(px(rect.h))
             .rounded(px(12.))
             .bg(rgb(c.surface))
-            .when(c.light, |card| card.border_1().border_color(rgb(c.line)))
+            .border_1()
+            .border_color(rgb(c.line))
             .when(speaking, |card| {
                 card.border_2().border_color(rgb(c.accent_text))
             })
@@ -389,6 +389,8 @@ impl VoicePanel {
                         .w(px(28.))
                         .h(px(30.))
                         .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgb(c.line))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -398,19 +400,20 @@ impl VoicePanel {
                         } else {
                             c.avatar_bg
                         }))
+                        .hover(|s| s.border_color(rgb(c.muted)))
                         .track_focus(focus)
                         .on_click(cx.listener(move |panel, _, _, cx| {
                             panel.local_mute(connection.clone(), cx)
                         }))
-                        .child(
-                            img(if local_muted {
+                        .child(vector_icon(
+                            if local_muted {
                                 "icons/headphones-off.svg"
                             } else {
                                 "icons/volume.svg"
-                            })
-                            .w(px(14.))
-                            .h(px(14.)),
-                        ),
+                            },
+                            14.,
+                            rgb(if local_muted { c.danger } else { c.fg }),
+                        )),
                 );
         }
         card.into_any_element()
@@ -550,14 +553,16 @@ impl VoicePanel {
                     .child(format!("Идёт запись · {live}")),
             );
         }
-        // Pre-gate level of the real capture track while the call is active.
+        // Pre-gate level of the real capture track and compact header status
+        // strips stay strictly above the viewport top edge so cards never collide.
         if active {
             let level = (self.local_level as f32).clamp(0., 1.);
             body = body.child(
                 div()
                     .absolute()
                     .right(px(24.))
-                    .top(px(34.))
+                    .top(px(31.))
+                    .h(px(14.))
                     .flex()
                     .items_center()
                     .gap_2()
@@ -579,6 +584,19 @@ impl VoicePanel {
                             ))),
                     ),
             );
+            let mut right_meta = div()
+                .absolute()
+                .right(px(24.))
+                .top(px(46.))
+                .h(px(11.))
+                .max_w(px((width - 48.).max(80.)))
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(10.))
+                .text_size(px(9.))
+                .text_color(rgb(c.muted));
+            let mut has_right_meta = false;
             if let Some(applied) = &self.applied_audio {
                 let label = if applied.capture == "platform" {
                     "Обработка: ADM · NS/AGC".to_owned()
@@ -590,14 +608,11 @@ impl VoicePanel {
                     };
                     format!("Обработка: микрофон · {mode}")
                 };
-                body = body.child(
+                has_right_meta = true;
+                right_meta = right_meta.child(
                     div()
                         .debug_selector(|| "voice-audio-mode".into())
-                        .absolute()
-                        .right(px(24.))
-                        .top(px(50.))
-                        .text_size(px(9.))
-                        .text_color(rgb(c.muted))
+                        .truncate()
                         .child(label),
                 );
             }
@@ -619,28 +634,53 @@ impl VoicePanel {
                     stats.reconnects,
                     stats.latency_ms
                 );
-                body = body.child(
+                has_right_meta = true;
+                right_meta = right_meta.child(
                     div()
                         .debug_selector(|| "voice-mixer".into())
-                        .absolute()
-                        .right(px(24.))
-                        .top(px(62.))
-                        .text_size(px(9.))
-                        .text_color(rgb(c.muted))
+                        .truncate()
                         .child(label),
                 );
             }
-            if self.server_muted {
-                body = body.child(
-                    div()
-                        .debug_selector(|| "voice-server-mute".into())
-                        .absolute()
-                        .left(px(24.))
-                        .top(px(34.))
-                        .text_size(px(11.))
-                        .text_color(rgb(c.danger))
-                        .child("Микрофон выключен сервером"),
-                );
+            if has_right_meta {
+                body = body.child(right_meta);
+            }
+            let screen_err = (self.screen.sharing.phase == voxhold_media::publisher::Phase::Failed)
+                .then(|| self.screen.sharing.error.as_deref().unwrap_or_default())
+                .filter(|err| !err.is_empty())
+                .map(str::to_owned);
+            if self.server_muted || !self.device_error.is_empty() || screen_err.is_some() {
+                let mut left_meta = div()
+                    .absolute()
+                    .left(px(24.))
+                    .top(px(32.))
+                    .h(px(14.))
+                    .max_w(px((width - 210.).max(80.)))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .text_size(px(11.))
+                    .text_color(rgb(c.danger));
+                if self.server_muted {
+                    left_meta = left_meta.child(
+                        div()
+                            .debug_selector(|| "voice-server-mute".into())
+                            .truncate()
+                            .child("Микрофон выключен сервером"),
+                    );
+                }
+                if !self.device_error.is_empty() {
+                    left_meta = left_meta.child(div().truncate().child(self.device_error.clone()));
+                }
+                if let Some(error) = screen_err {
+                    left_meta = left_meta.child(
+                        div()
+                            .debug_selector(|| "voice-screen-error".into())
+                            .truncate()
+                            .child(error),
+                    );
+                }
+                body = body.child(left_meta);
             }
         }
         if !active && self.visible_roster().is_empty() && self.visible_streams().is_empty() {
@@ -679,6 +719,7 @@ impl VoicePanel {
                 .bg(rgb(c.surface))
                 .border_1()
                 .border_color(rgb(c.line))
+                .shadow_md()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -737,37 +778,6 @@ impl VoicePanel {
                     .track_focus(&self.join_focus)
                     .on_click(cx.listener(|panel, _, window, cx| panel.join(window, cx)))
                     .child("Подключиться"),
-            );
-        }
-        if active && !self.device_error.is_empty() {
-            body = body.child(
-                div()
-                    .absolute()
-                    .left(px(24.))
-                    .top(px(52.))
-                    .text_size(px(11.))
-                    .text_color(rgb(c.danger))
-                    .child(self.device_error.clone()),
-            );
-        }
-        if active
-            && self.screen.sharing.phase == voxhold_media::publisher::Phase::Failed
-            && self
-                .screen
-                .sharing
-                .error
-                .as_deref()
-                .is_some_and(|error| !error.is_empty())
-        {
-            body = body.child(
-                div()
-                    .debug_selector(|| "voice-screen-error".into())
-                    .absolute()
-                    .left(px(24.))
-                    .top(px(66.))
-                    .text_size(px(11.))
-                    .text_color(rgb(c.danger))
-                    .child(self.screen.sharing.error.clone().unwrap_or_default()),
             );
         }
         let _ = height;

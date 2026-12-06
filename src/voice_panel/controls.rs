@@ -243,4 +243,48 @@ impl VoicePanel {
     pub fn test_power_paused(&self) -> bool {
         self.power_paused
     }
+
+    /// The sidebar dock renders outside the room pane, but its focus handles
+    /// belong to the same Tab ring. The shell resets this at the start of a
+    /// frame and `voice_dock()` raises it again only when it really paints, so
+    /// an unpainted dock can never leave entries in the ring.
+    pub fn set_dock_visible(&mut self, visible: bool) {
+        self.dock_visible = visible;
+    }
+
+    /// Mirrors the shell's room-pane predicate for the same frame. This is not
+    /// the same as an active call: a text channel or another voice room shows
+    /// the dock only, with no room toolbar or participant cards to focus.
+    pub fn set_room_painted(&mut self, painted: bool) {
+        self.room_painted = painted;
+    }
+
+    pub fn dock_focus(&self, index: usize) -> FocusHandle {
+        self.dock_focus[index.min(self.dock_focus.len() - 1)].clone()
+    }
+
+    pub fn action_icon_for(&self, action_id: &str) -> &'static str {
+        match action_id {
+            "voice-mic" if self.self_muted || self.server_muted => "icons/mic-off.svg",
+            "voice-mic" => "icons/mic.svg",
+            "voice-deaf" if self.controls.deafened => "icons/headphones-off.svg",
+            "voice-deaf" => "icons/headphones.svg",
+            "voice-records" => "icons/recordings.svg",
+            _ => "icons/logout.svg",
+        }
+    }
+
+    /// Active state of one action, shared by the room toolbar and the dock.
+    pub fn action_active_flag(&self, action_id: &str) -> bool {
+        match action_id {
+            "voice-mic" => self.self_muted || self.server_muted,
+            "voice-deaf" => self.controls.deafened,
+            "voice-leave" => true,
+            _ => false,
+        }
+    }
+
+    pub fn player_fullscreen(&self) -> bool {
+        self.player_fullscreen
+    }
 }

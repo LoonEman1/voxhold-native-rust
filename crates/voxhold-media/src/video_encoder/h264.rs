@@ -17,9 +17,11 @@ pub(crate) enum SpsProfile {
     Missing,
 }
 
-/// NAL units of an Annex B byte stream, without the start code.
-pub(crate) fn nal_units(bytes: &[u8]) -> Vec<&[u8]> {
-    let mut units = Vec::new();
+/// Iterate NAL units of an Annex B byte stream without allocating a `Vec`.
+pub(crate) fn for_each_nal_unit<'a>(
+    bytes: &'a [u8],
+    mut visit: impl FnMut(&'a [u8]) -> std::ops::ControlFlow<()>,
+) {
     let mut index = 0;
     let mut start: Option<usize> = None;
     while index + 2 < bytes.len() {
@@ -29,8 +31,8 @@ pub(crate) fn nal_units(bytes: &[u8]) -> Vec<&[u8]> {
                 while end > current && bytes[end - 1] == 0 {
                     end -= 1;
                 }
-                if end > current {
-                    units.push(&bytes[current..end]);
+                if end > current && visit(&bytes[current..end]).is_break() {
+                    return;
                 }
             }
             start = Some(index + 3);
@@ -47,9 +49,47 @@ pub(crate) fn nal_units(bytes: &[u8]) -> Vec<&[u8]> {
             end -= 1;
         }
         if end > current {
-            units.push(&bytes[current..end]);
+            let _ = visit(&bytes[current..end]);
         }
     }
+}
+
+pub(crate) fn has_idr(bytes: &[u8]) -> bool {
+    let mut found = false;
+    for_each_nal_unit(bytes, |unit| {
+        if unit[0] & 0x1f == 5 {
+            found = true;
+            return std::ops::ControlFlow::Break(());
+        }
+        std::ops::ControlFlow::Continue(())
+    });
+    found
+}
+
+pub(crate) fn has_sps_pps(bytes: &[u8]) -> bool {
+    let (mut sps, mut pps) = (false, false);
+    for_each_nal_unit(bytes, |unit| {
+        match unit[0] & 0x1f {
+            7 => sps = true,
+            8 => pps = true,
+            _ => {}
+        }
+        if sps && pps {
+            return std::ops::ControlFlow::Break(());
+        }
+        std::ops::ControlFlow::Continue(())
+    });
+    sps && pps
+}
+
+/// NAL units of an Annex B byte stream, without the start code.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn nal_units(bytes: &[u8]) -> Vec<&[u8]> {
+    let mut units = Vec::new();
+    for_each_nal_unit(bytes, |unit| {
+        units.push(unit);
+        std::ops::ControlFlow::Continue(())
+    });
     units
 }
 
@@ -68,18 +108,23 @@ pub(crate) fn nal_types(bytes: &[u8]) -> Vec<u8> {
 /// are the `profile-level-id` of the SDP: `42e0xx` is Constrained Baseline and
 /// `4200xx` is legacy Baseline with the same `profile_idc`.
 pub(crate) fn sps_profile(sources: &[&[u8]]) -> SpsProfile {
+    let mut found = None;
     for source in sources {
-        for unit in nal_units(source) {
+        for_each_nal_unit(source, |unit| {
             if unit[0] & 0x1f != 7 || unit.len() < 3 {
-                continue;
+                return std::ops::ControlFlow::Continue(());
             }
             let profile_idc = unit[1];
             let constraint_set1 = unit[2] & 0x40 != 0;
-            return match profile_idc {
+            found = Some(match profile_idc {
                 66 if constraint_set1 => SpsProfile::Baseline(H264Baseline::Constrained),
                 66 => SpsProfile::Baseline(H264Baseline::Legacy),
                 other => SpsProfile::Other(other),
-            };
+            });
+            std::ops::ControlFlow::Break(())
+        });
+        if let Some(profile) = found {
+            return profile;
         }
     }
     SpsProfile::Missing

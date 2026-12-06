@@ -129,6 +129,9 @@ impl Client {
         base.set_path("/");
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .tcp_keepalive(Some(Duration::from_secs(30)))
+            .pool_idle_timeout(Some(Duration::from_secs(45)))
             .timeout(Duration::from_secs(8))
             .build()
             .map_err(|_| Error::Network)?;
@@ -192,7 +195,21 @@ impl Client {
         body: Option<Value>,
         max: usize,
     ) -> Result<(Vec<u8>, Option<String>)> {
+        self.bytes_with_options(method, path, body, max, None).await
+    }
+
+    async fn bytes_with_options(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        max: usize,
+        timeout: Option<Duration>,
+    ) -> Result<(Vec<u8>, Option<String>)> {
         let (mut r, token) = self.authorized(self.http.request(method, self.url(path)?));
+        if let Some(timeout) = timeout {
+            r = r.timeout(timeout);
+        }
         if let Some(b) = body {
             r = r.json(&b);
         }
@@ -823,7 +840,7 @@ impl Client {
         let (mut socket, sent_raw) = self
             .open_voice_socket_with_timeout(timeouts.connect)
             .await?;
-        let mut sent_token: std::sync::Arc<str> = std::sync::Arc::from(sent_raw);
+        let mut confirmed_token: std::sync::Arc<str> = std::sync::Arc::from(sent_raw);
         let ready = socket.wait_ready_within(timeouts.ready).await?;
         receive(ready);
 
@@ -831,16 +848,15 @@ impl Client {
         let mut next_ping_at = tokio::time::Instant::now() + heartbeat.interval;
         let mut pending_pong: Option<(String, tokio::time::Instant)> = None;
         let mut ping_seq: u64 = 0;
-        let mut pending_auth_refresh: Option<String> = None;
+        let mut pending_auth_refresh: Option<(String, std::sync::Arc<str>)> = None;
         let mut refresh_seq: u64 = 0;
         // If the token rotated between `auth` and `ready`, send `auth.refresh` now.
         let latest = self.auth.token();
-        if !latest.is_empty() && latest.as_ref() != sent_token.as_ref() {
+        if !latest.is_empty() && latest.as_ref() != confirmed_token.as_ref() {
             let req_id = format!("native-auth-refresh-{refresh_seq}");
             refresh_seq = refresh_seq.wrapping_add(1);
             socket.refresh_auth(&latest, Some(&req_id)).await?;
-            pending_auth_refresh = Some(req_id);
-            sent_token = latest;
+            pending_auth_refresh = Some((req_id, latest));
         }
         loop {
             let next = *desired.borrow_and_update();
@@ -879,12 +895,16 @@ impl Client {
                 token_changed = token_rx.changed() => {
                     if token_changed.is_ok() {
                         let next_token = self.auth.token();
-                        if !next_token.is_empty() && next_token.as_ref() != sent_token.as_ref() {
+                        if !next_token.is_empty()
+                            && next_token.as_ref() != confirmed_token.as_ref()
+                            && pending_auth_refresh
+                                .as_ref()
+                                .is_none_or(|(_, pending)| pending.as_ref() != next_token.as_ref())
+                        {
                             let req_id = format!("native-auth-refresh-{refresh_seq}");
                             refresh_seq = refresh_seq.wrapping_add(1);
                             socket.refresh_auth(&next_token, Some(&req_id)).await?;
-                            pending_auth_refresh = Some(req_id);
-                            sent_token = next_token;
+                            pending_auth_refresh = Some((req_id, next_token));
                         }
                     }
                 }
@@ -893,24 +913,42 @@ impl Client {
                         Ok(event) => event,
                         Err(Error::WebSocketTerminal { reason, user_message }) => {
                             if !is_account_revoked_reason(&reason)
-                                && self.auth.token().as_ref() != sent_token.as_ref()
+                                && self.auth.token().as_ref() != confirmed_token.as_ref()
                             {
-                                // A rotation already replaced the token that this socket used.
+                                // A rotation already replaced the confirmed token of this socket.
                                 return Err(Error::Network);
                             }
                             return Err(Error::WebSocketTerminal { reason, user_message });
                         }
                         Err(err) => return Err(err),
                     };
-                    if VoiceSocket::is_auth_refreshed(&event, pending_auth_refresh.as_deref()) {
-                        pending_auth_refresh = None;
+                    if VoiceSocket::is_auth_refreshed(
+                        &event,
+                        pending_auth_refresh.as_ref().map(|(id, _)| id.as_str()),
+                    ) {
+                        if let Some((_, next)) = pending_auth_refresh.take() {
+                            confirmed_token = next;
+                        }
                         continue;
                     }
+                    let is_refresh_reply = pending_auth_refresh
+                        .as_ref()
+                        .is_some_and(|(id, _)| id.as_str() == event.request_id.as_str());
                     if let Some(reason) = VoiceSocket::is_unauthorized_error(&event) {
+                        if !is_refresh_reply
+                            && self.auth.token().as_ref() != confirmed_token.as_ref()
+                        {
+                            return Err(Error::Network);
+                        }
                         return Err(Error::WebSocketTerminal {
                             reason: reason.to_owned(),
                             user_message: session::ws_unauthorized_message(),
                         });
+                    }
+                    if event.kind == "error" && is_refresh_reply {
+                        // Backend rejected or does not support in-place `auth.refresh`:
+                        // reconnect cleanly so the socket opens with the rotated token.
+                        return Err(Error::Network);
                     }
                     // A heartbeat answer belongs to the network loop. A
                     // matching id clears the one wait; a foreign one is still
@@ -1027,12 +1065,13 @@ impl Client {
         if !valid_id(id, 32) {
             return Err(Error::InvalidResponse("invalid attachment id"));
         }
-        let bytes = self
-            .bytes(
+        let (bytes, _) = self
+            .bytes_with_options(
                 Method::GET,
                 &format!("/api/v1/attachments/{id}/content"),
                 None,
                 48 << 20,
+                Some(Duration::from_secs(60)),
             )
             .await?;
         Self::decode_image(&bytes, 8192, 40_000_000)
@@ -1053,125 +1092,6 @@ fn valid_id(s: &str, len: usize) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn parses_the_channel_forward_response_from_the_community_endpoint() {
-        let message: Message = serde_json::from_value(serde_json::json!({
-            "ID": 8, "ChannelID": 2, "Content": "body",
-            "Author": {"user_id": 5, "username": "tester"},
-            "Forward": {"author": {"user_id": 7, "username": "source"}, "created_at": 1},
-            "Attachments": null, "Reactions": null, "Revision": 3
-        }))
-        .unwrap();
-        assert_eq!(
-            (message.id, message.channel_id, message.revision),
-            (8, 2, 3)
-        );
-        assert_eq!(message.content, "body");
-        assert_eq!(message.author.user_id, 5);
-        assert_eq!(message.forward.unwrap().author.user_id, 7);
-        assert!(message.attachments.is_empty());
-    }
-
-    use super::*;
-
-    #[test]
-    fn changing_channels_reuses_the_authenticated_socket() {
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap()
-            .block_on(async {
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                    let mut client = Client::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
-                    client.set_token("fixture".into());
-                    let first = ChannelSubscription { server_id: 1, channel_id: 10, generation: 1 };
-                    let second = ChannelSubscription { server_id: 1, channel_id: 11, generation: 2 };
-                    let (target, desired) = tokio::sync::watch::channel(Some(first));
-                    let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
-                    let mut worker = tokio::spawn(async move {
-                        client.subscribe_channels(desired, |event| {
-                            let _ = events.send(event);
-                        }).await
-                    });
-                    let (connection, _) = tokio::select! {
-                        connection = listener.accept() => connection.unwrap(),
-                        result = &mut worker => panic!("WebSocket client stopped before connecting: {result:?}"),
-                    };
-                    let mut peer = tokio_tungstenite::accept_async(connection).await.unwrap();
-                    async fn next(
-                        peer: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
-                    ) -> RealtimeEvent {
-                        let message = peer.next().await.unwrap().unwrap();
-                        serde_json::from_str(message.to_text().unwrap()).unwrap()
-                    }
-                    async fn send(
-                        peer: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
-                        event: Value,
-                    ) {
-                        peer.send(tokio_tungstenite::tungstenite::Message::Text(event.to_string().into())).await.unwrap();
-                    }
-                    assert_eq!(next(&mut peer).await.kind, "auth");
-                    send(&mut peer, json!({"type":"ready"})).await;
-                    let subscribe = next(&mut peer).await;
-                    assert_eq!(subscribe.kind, "channel.subscribe");
-                    assert_eq!(subscribe.data, first.payload());
-
-                    target.send(Some(second)).unwrap();
-                    let unsubscribe = next(&mut peer).await;
-                    assert_eq!(unsubscribe.kind, "channel.unsubscribe");
-                    assert_eq!(unsubscribe.data, first.payload());
-                    let subscribe = next(&mut peer).await;
-                    assert_eq!(subscribe.kind, "channel.subscribe");
-                    assert_eq!(subscribe.data, second.payload());
-
-                    send(&mut peer, json!({"type":"error","request_id":first.request_id(),"data":{"code":"forbidden"}})).await;
-                    send(&mut peer, json!({"type":"error","request_id":second.request_id(),"data":{"code":"forbidden"}})).await;
-                    assert_eq!(received.recv().await.unwrap().kind, "ready");
-                    assert_eq!(received.recv().await.unwrap().kind, "error");
-                    let denied = received.recv().await.unwrap();
-                    assert_eq!(denied.kind, "native.subscription_forbidden");
-                    assert_eq!(denied.data["channel_id"], 11);
-                    assert_eq!(denied.data["generation"], 2);
-
-                    target.send(None).unwrap();
-                    assert_eq!(next(&mut peer).await.kind, "channel.unsubscribe");
-                    send(&mut peer, json!({"type":"presence.updated","data":{"user_id":4,"status":"online"}})).await;
-                    assert_eq!(received.recv().await.unwrap().kind, "presence.updated");
-                    drop(target);
-                    worker.await.unwrap().unwrap();
-                }).await.unwrap();
-            });
-    }
-    #[test]
-    fn origin_security() {
-        for bad in [
-            "http://example.com",
-            "https://example.com/path",
-            "https://u:p@example.com",
-            "https://example.com/?token=x",
-            "https://example.com/#x",
-            "http://localhost.evil.test",
-        ] {
-            assert!(Client::new(bad).is_err(), "{bad}");
-        }
-        for good in [
-            "https://example.com",
-            "http://localhost:8080",
-            "http://127.0.0.1:8080",
-            "http://[::1]:8080",
-        ] {
-            assert!(Client::new(good).is_ok(), "{good}");
-        }
-    }
-    #[test]
-    fn path_security() {
-        let c = Client::new("https://example.com").unwrap();
-        assert!(c.url("//evil.test/x").is_err());
-        assert!(c.url("https://evil.test").is_err());
-        assert_eq!(c.url("/api/v1/ws").unwrap().host_str(), Some("example.com"));
-    }
-}
-#[cfg(test)]
 mod compat_tests;
+#[cfg(test)]
+mod lib_tests;

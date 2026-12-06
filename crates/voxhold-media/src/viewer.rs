@@ -52,6 +52,7 @@ struct Active {
     keyframes: VecDeque<String>,
     publication: Publication,
     connected: bool,
+    ever_connected: bool,
     recovering: bool,
     received_signal: bool,
     remote_ufrags: Vec<String>,
@@ -771,7 +772,7 @@ impl Viewer {
         if p2p {
             data["target_connection_id"] = json!(active.publication.publisher_connection_id);
         }
-        vec![Outcome::Send(self.signal(
+        vec![Outcome::Send(self.untracked_signal(
             if p2p {
                 "stream.p2p_ice_candidate"
             } else {
@@ -794,6 +795,7 @@ impl Viewer {
         // the reconnect budget: one frame after a reconnect must not hide a
         // stream that freezes again immediately.
         active.stats.on_decoded();
+        active.ever_connected = true;
         if active.connected && !active.recovering {
             return Vec::new();
         }
@@ -823,6 +825,40 @@ impl Viewer {
     /// as `disconnected` followed by `failed`; while its recovery deadline is
     /// armed the duplicate state must not spend a second retry.
     pub fn on_engine_state(&mut self, state: &str, now: Instant) -> Vec<Outcome> {
+        if state == "connected" {
+            let Some(active) = &mut self.active else {
+                return Vec::new();
+            };
+            if !active.recovering || !active.ever_connected {
+                return Vec::new();
+            }
+            active.connected = true;
+            active.recovering = false;
+            self.deadline = None;
+            let selection = active.selection;
+            let server = active.publication.server_id;
+            let channel = active.publication.channel_id;
+            let p2p = active.publication.mode == "p2p";
+            let mut out = vec![
+                Outcome::Status {
+                    selection,
+                    text: "Подключено".into(),
+                },
+                Outcome::Connected {
+                    selection,
+                    connected: true,
+                },
+            ];
+            if !p2p {
+                let signal = self.signal(
+                    "stream.recovery_request",
+                    json!({"server_id":server,"channel_id":channel,"action":"keyframe"}),
+                );
+                self.track_keyframe(signal.request_id.as_deref());
+                out.push(Outcome::Send(signal));
+            }
+            return out;
+        }
         if state != "failed" && state != "disconnected" {
             return Vec::new();
         }
@@ -988,6 +1024,7 @@ impl Viewer {
             keyframes: VecDeque::new(),
             publication: publication.clone(),
             connected: false,
+            ever_connected: false,
             recovering: false,
             received_signal: false,
             remote_ufrags: Vec::new(),
@@ -1078,7 +1115,8 @@ impl Viewer {
             return Vec::new();
         }
         let mut out = Vec::new();
-        if self.active.take().is_some() {
+        if let Some(active) = self.active.take() {
+            self.retire(&active, now);
             out.push(Outcome::Close);
             out.extend(self.request_leave(now));
         }
@@ -1094,13 +1132,18 @@ impl Viewer {
     }
 
     fn signal(&mut self, kind: &'static str, data: Value) -> Signal {
-        self.sequence = self.sequence.wrapping_add(1);
-        let request_id = Some(format!("native-stream-{}", self.sequence));
+        let signal = self.untracked_signal(kind, data);
         if let Some(active) = &mut self.active {
-            if let Some(id) = &request_id {
+            if let Some(id) = &signal.request_id {
                 active.requests.insert(id.clone());
             }
         }
+        signal
+    }
+
+    fn untracked_signal(&mut self, kind: &'static str, data: Value) -> Signal {
+        self.sequence = self.sequence.wrapping_add(1);
+        let request_id = Some(format!("native-stream-{}", self.sequence));
         Signal {
             kind,
             data,
@@ -1126,71 +1169,9 @@ impl Viewer {
     }
 }
 
-/// Every field that identifies a publication. `viewer_count` and timestamps
-/// may change, but these four must match exactly.
-pub fn same_identity(left: &Publication, right: &Publication) -> bool {
-    left.server_id == right.server_id
-        && left.channel_id == right.channel_id
-        && left.publisher_user_id == right.publisher_user_id
-        && left.publisher_connection_id == right.publisher_connection_id
-}
-
-fn explicit_watch_tag<'a>(request_id: &'a str, data: &'a Value) -> Option<&'a str> {
-    let field = |k| {
-        data.get(k)
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-    };
-    field("watch_id")
-        .or_else(|| field("request_id"))
-        .or_else(|| (!request_id.is_empty()).then_some(request_id))
-}
-
-fn watch_tags_match(request_id: &str, data: &Value, watch_request: &str) -> bool {
-    let field = |k| data.get(k).and_then(Value::as_str);
-    [
-        field("watch_id"),
-        field("request_id"),
-        (!request_id.is_empty()).then_some(request_id),
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|value| !value.is_empty())
-    .all(|tag| tag == watch_request)
-}
-
-fn sdp_ufrags(sdp: &str) -> Vec<String> {
-    let mut ufrags = Vec::new();
-    for line in sdp.replace("\r\n", "\n").lines() {
-        if let Some(ufrag) = line.strip_prefix("a=ice-ufrag:")
-            && !ufrags.iter().any(|value| value == ufrag)
-        {
-            ufrags.push(ufrag.to_owned());
-        }
-    }
-    ufrags
-}
-
-fn candidate_ufrag(candidate: &str) -> Option<&str> {
-    let mut tokens = candidate.split_ascii_whitespace().skip(8);
-    while let (Some(key), Some(value)) = (tokens.next(), tokens.next()) {
-        if key == "ufrag" {
-            return Some(value);
-        }
-    }
-    None
-}
-
-pub fn request_number(request_id: &str) -> Option<u64> {
-    request_id.strip_prefix("native-stream-")?.parse().ok()
-}
-
-pub fn final_close(reason: &str) -> bool {
-    let r = reason.to_lowercase();
-    ["permission", "access", "stopped", "replaced", "e2ee"]
-        .iter()
-        .any(|n| r.contains(n))
-}
+mod helpers;
+use helpers::{candidate_ufrag, explicit_watch_tag, sdp_ufrags, watch_tags_match};
+pub use helpers::{final_close, request_number, same_identity};
 
 #[cfg(test)]
 mod tests;

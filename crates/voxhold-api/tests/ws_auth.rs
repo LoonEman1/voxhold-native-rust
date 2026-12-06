@@ -501,3 +501,85 @@ fn voice_socket_refresh_auth_and_ready_timeouts() {
         .unwrap();
     });
 }
+
+#[test]
+fn subscribe_channels_recovers_when_old_session_closes_before_auth_refreshed() {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    rt.block_on(async {
+        timeout(Duration::from_secs(5), async {
+            // 1. Server sends 1008 "session revoked" after auth.refresh was sent
+            //    and before auth.refreshed arrived -> must return Error::Network.
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut client =
+                Client::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+            client.set_token("token-1".into());
+            let mut updater = client.clone();
+            let (_target, desired) = watch::channel(None);
+            let worker =
+                tokio::spawn(async move { client.subscribe_channels(desired, |_| {}).await });
+
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut peer = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = peer.next().await.unwrap().unwrap();
+            peer.send(Message::Text(json!({"type": "ready"}).to_string().into()))
+                .await
+                .unwrap();
+            updater.set_token("token-2".into());
+            let refresh_msg = peer.next().await.unwrap().unwrap();
+            let refresh_ev: RealtimeEvent =
+                serde_json::from_str(refresh_msg.to_text().unwrap()).unwrap();
+            assert_eq!(refresh_ev.kind, "auth.refresh");
+            peer.send(Message::Close(Some(CloseFrame {
+                code: CloseCode::Policy,
+                reason: "session revoked".into(),
+            })))
+            .await
+            .unwrap();
+            let res = worker.await.unwrap();
+            assert!(
+                matches!(res, Err(Error::Network)),
+                "rotated session close before auth.refreshed must reconnect: {res:?}"
+            );
+
+            // 2. Server replies with non-unauthorized error to auth.refresh
+            //    (e.g. backend does not implement auth.refresh) -> Error::Network.
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut client =
+                Client::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+            client.set_token("token-1".into());
+            let mut updater = client.clone();
+            let (_target2, desired2) = watch::channel(None);
+            let worker =
+                tokio::spawn(async move { client.subscribe_channels(desired2, |_| {}).await });
+
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut peer = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let _ = peer.next().await.unwrap().unwrap();
+            peer.send(Message::Text(json!({"type": "ready"}).to_string().into()))
+                .await
+                .unwrap();
+            updater.set_token("token-2".into());
+            let refresh_msg = peer.next().await.unwrap().unwrap();
+            let refresh_ev: RealtimeEvent =
+                serde_json::from_str(refresh_msg.to_text().unwrap()).unwrap();
+            peer.send(Message::Text(
+                json!({
+                    "type": "error",
+                    "request_id": refresh_ev.request_id,
+                    "data": {"code": "bad_request", "message": "unknown event"}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let res = worker.await.unwrap();
+            assert!(
+                matches!(res, Err(Error::Network)),
+                "unsupported auth.refresh must reconnect cleanly: {res:?}"
+            );
+        })
+        .await
+        .unwrap();
+    });
+}

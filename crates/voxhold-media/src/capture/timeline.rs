@@ -18,9 +18,9 @@ use std::{
 
 use super::BLOCK;
 
-/// Initial prefill: the 10 ms clock starts only after 30 ms of PCM is queued.
+/// Initial prefill: the 10 ms clock starts only after 20 ms of PCM is queued.
 /// The same reserve is rebuilt after an underrun before transmission resumes.
-pub const RESERVE_SAMPLES: usize = BLOCK * 3;
+pub const RESERVE_SAMPLES: usize = BLOCK * 2;
 /// Hard ceiling: a stalled consumer may leave at most 80 ms queued. Whole
 /// oldest blocks are dropped above it, so latency cannot grow without bound.
 pub const CEILING_SAMPLES: usize = BLOCK * 8;
@@ -145,9 +145,7 @@ impl PcmJitter {
         }
         self.samples.extend(chunk.iter().copied());
         while self.samples.len() > CEILING_SAMPLES {
-            for _ in 0..BLOCK {
-                self.samples.pop_front();
-            }
+            self.samples.drain(..BLOCK);
             self.overflow_blocks += 1;
             self.dropped_blocks += 1;
         }
@@ -298,9 +296,14 @@ impl PcmJitter {
         if self.samples.len() < BLOCK {
             return false;
         }
-        for sample in out.iter_mut() {
-            *sample = self.samples.pop_front().unwrap_or(0);
+        let (head, tail) = self.samples.as_slices();
+        let first = head.len().min(BLOCK);
+        out[..first].copy_from_slice(&head[..first]);
+        if first < BLOCK {
+            let rest = BLOCK - first;
+            out[first..].copy_from_slice(&tail[..rest]);
         }
+        self.samples.drain(..BLOCK);
         true
     }
 
@@ -371,6 +374,12 @@ mod tests {
             .collect()
     }
 
+    fn chunk10(start: i16) -> Vec<i16> {
+        (0..BLOCK)
+            .map(|index| start.wrapping_add(index as i16))
+            .collect()
+    }
+
     fn at(base: Instant, millis: u64) -> Instant {
         base + Duration::from_millis(millis)
     }
@@ -386,13 +395,12 @@ mod tests {
 
         for step in 0..=20 {
             let now = at(base, step * 10);
-            if step == 1 {
+            jitter.push(&chunk10(pushed), 0);
+            pushed = pushed.wrapping_add(BLOCK as i16);
+            if step == 0 {
                 assert_eq!(jitter.tick(now, &mut out), Tick::None);
-                assert_eq!(jitter.len(), BLOCK * 2, "20 ms is below the reserve");
-            }
-            if step % 2 == 0 {
-                jitter.push(&chunk(pushed), 0);
-                pushed = pushed.wrapping_add((BLOCK * 2) as i16);
+                assert_eq!(jitter.len(), BLOCK, "10 ms is below the 20 ms reserve");
+                continue;
             }
             match jitter.tick(now, &mut out) {
                 Tick::Send => {
@@ -403,17 +411,21 @@ mod tests {
                     sent = sent.wrapping_add(BLOCK as i16);
                     sends += 1;
                 }
-                Tick::None => assert!(step < 2, "steady state must never stall"),
+                Tick::None => panic!("steady state must not stall at step {step}"),
                 Tick::Fade => panic!("unexpected underrun at step {step}"),
             }
         }
 
-        assert_eq!(jitter.len(), BLOCK * 3, "the 30 ms reserve stays intact");
+        assert_eq!(
+            jitter.len(),
+            BLOCK,
+            "the remaining 10 ms buffer stays ahead"
+        );
         assert_eq!(jitter.stats().underruns, 0);
         assert_eq!(jitter.stats().overflow_blocks, 0);
         assert_eq!(jitter.stats().late_ticks, 0);
         assert_eq!(sent as usize, sends * BLOCK);
-        assert_eq!(sent, pushed.wrapping_sub((BLOCK * 3) as i16));
+        assert_eq!(sent, pushed.wrapping_sub(BLOCK as i16));
     }
 
     #[test]
@@ -470,12 +482,12 @@ mod tests {
         }
         assert_eq!(jitter.stats().underruns, 1);
 
-        // Two new 20 ms buffers rebuild the 30 ms reserve; only the new PCM
+        // Two new 10 ms buffers rebuild the 20 ms reserve; only the new PCM
         // resumes and the pre-gap samples are not replayed. Resumption is
         // ramped in from silence: a full-amplitude first block would click.
-        jitter.push(&chunk(5_000), 0);
+        jitter.push(&chunk10(5_000), 0);
         assert_eq!(jitter.tick(at(base, 270), &mut out), Tick::None);
-        jitter.push(&chunk(5_000 + (BLOCK * 2) as i16), 0);
+        jitter.push(&chunk10(5_000 + BLOCK as i16), 0);
         assert_eq!(jitter.tick(at(base, 280), &mut out), Tick::Send);
         assert_eq!(out[0], 0, "the recovered block must start at silence");
         assert!(

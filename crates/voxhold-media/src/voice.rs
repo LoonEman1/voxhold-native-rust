@@ -9,15 +9,13 @@ use std::{
 
 use libwebrtc::{
     audio_track::RtcAudioTrack,
-    ice_candidate::IceCandidate,
     media_stream_track::MediaStreamTrack,
-    peer_connection::{AnswerOptions, PeerConnection, PeerConnectionState},
+    peer_connection::{PeerConnection, PeerConnectionState},
     peer_connection_factory::{
         IceServer as RtcIceServer, IceTransportsType, PeerConnectionFactory, RtcConfiguration,
         native::PeerConnectionFactoryExt,
     },
     rtp_sender::RtpSender,
-    session_description::{SdpType, SessionDescription},
 };
 use tokio::{
     sync::{Notify, mpsc, watch},
@@ -82,6 +80,7 @@ pub async fn run(
     let audio_notify = viewer_audio.notifier();
     let mut stats = time::interval(Duration::from_millis(250));
     stats.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let mut viewer_stats_div = 0u8;
     loop {
         let step = steps::next_step(
             &mut commands,
@@ -99,11 +98,15 @@ pub async fn run(
                     if let Some(rt) = &mut viewer_rt {
                         session.tick_viewer_playout(rt, &events);
                         session.check_viewer_devices(rt, &events);
+                        viewer_stats_div = viewer_stats_div.wrapping_add(1);
+                        if viewer_stats_div % 4 == 0 {
+                            session.sample_levels(&events).await;
+                        }
                     } else {
                         session.tick_playout(&events);
                         session.check_devices(&events);
+                        session.sample_levels(&events).await;
                     }
-                    session.sample_levels(&events).await;
                 }
             }
             Step::ViewerAudio => {
@@ -672,6 +675,12 @@ impl Session {
             Command::SelectInput { input, generation } => {
                 self.select_input(input, generation, events)
             }
+            Command::SelectOutput { output } => {
+                let mut next = self.controls.clone();
+                next.output = output;
+                self.output.working = false;
+                self.update_controls(next, events)
+            }
             Command::ViewAudio { muted } => {
                 self.controls.deafened = muted;
                 self.apply_audio_controls();
@@ -760,21 +769,27 @@ impl Session {
             };
             if result.switched || result.audible {
                 self.output.confirmed(result.applied.clone());
+                self.output.request(result.applied.clone());
+                self.controls.output = result.applied.clone();
             } else {
                 self.output.failed();
                 self.output_index = None;
             }
-            if result.switched {
-                self.controls.output = result.applied.clone();
-            }
-            if !result.switched {
-                events.push(Event::DeviceError {
-                    message: result.reason.unwrap_or(if result.audible {
-                        "Не удалось переключить устройство воспроизведения, прежнее работает."
-                    } else {
-                        "Не удалось переключить звук и восстановить прежнее устройство."
-                    }),
-                });
+            let error = (!result.switched).then(|| {
+                result.reason.unwrap_or(if result.audible {
+                    "Не удалось переключить устройство воспроизведения, прежнее работает."
+                } else {
+                    "Не удалось переключить звук и восстановить прежнее устройство."
+                })
+            });
+            events.push(Event::Output {
+                applied: self.output.applied.clone(),
+                audible: result.audible,
+                working: self.output.working,
+                error,
+            });
+            if let Some(message) = error {
+                events.push(Event::DeviceError { message });
             }
         }
         Ok(())
@@ -891,77 +906,6 @@ impl Session {
             encoding.max_bitrate = Some(u64::from(bitrate.clamp(6, 128)) * 1000);
         }
         let _ = sender.set_parameters(parameters);
-    }
-
-    async fn answer(&mut self, sdp: &str, events: &Events) -> Result<(), &'static str> {
-        let offer = SessionDescription::parse(sdp, SdpType::Offer)
-            .map_err(|_| "Сервер прислал некорректное предложение WebRTC.")?;
-        self.peer
-            .set_remote_description(offer)
-            .await
-            .map_err(|_| "Не удалось применить предложение WebRTC.")?;
-        let remote = RemoteSdp::new(sdp);
-        if let Some(old) = self.remote_sdp.replace(remote) {
-            for ufrag in old.ufrags {
-                let current = self
-                    .remote_sdp
-                    .as_ref()
-                    .is_some_and(|remote| remote.ufrags.iter().any(|value| value == &ufrag));
-                if !current && !self.completed_ufrags.iter().any(|value| value == &ufrag) {
-                    self.completed_ufrags.push(ufrag);
-                }
-            }
-            if self.completed_ufrags.len() > COMPLETED_UFRAG_CAPACITY {
-                let excess = self.completed_ufrags.len() - COMPLETED_UFRAG_CAPACITY;
-                self.completed_ufrags.drain(..excess);
-            }
-        }
-        let answer = self
-            .peer
-            .create_answer(AnswerOptions::default())
-            .await
-            .map_err(|_| "Не удалось создать ответ WebRTC.")?;
-        let sdp = answer.to_string();
-        self.peer
-            .set_local_description(answer)
-            .await
-            .map_err(|_| "Не удалось применить локальный ответ WebRTC.")?;
-        events.push(Event::Answer { sdp });
-        self.update_bitrate();
-        if self.viewer.is_none() {
-            self.apply_audio_controls();
-        }
-        for _ in 0..self.pending_ice.len() {
-            let Some(candidate) = self.pending_ice.pop_front() else {
-                break;
-            };
-            if self
-                .remote_sdp
-                .as_ref()
-                .is_some_and(|remote| remote.accepts(&candidate))
-            {
-                self.add_candidate(candidate).await;
-            } else if !self.is_old_candidate(&candidate) {
-                self.pending_ice.push_back(candidate);
-            }
-        }
-        Ok(())
-    }
-
-    fn is_old_candidate(&self, candidate: &Candidate) -> bool {
-        candidate.ufrag().is_some_and(|ufrag| {
-            self.completed_ufrags
-                .iter()
-                .any(|old| old.as_str() == ufrag)
-        })
-    }
-
-    async fn add_candidate(&self, candidate: Candidate) {
-        let mid = candidate.sdp_mid.as_deref().unwrap_or_default();
-        let index = candidate.sdp_mline_index.map(i32::from).unwrap_or(-1);
-        if let Ok(parsed) = IceCandidate::parse(mid, index, &candidate.candidate) {
-            let _ = self.peer.add_ice_candidate(parsed).await;
-        }
     }
 }
 

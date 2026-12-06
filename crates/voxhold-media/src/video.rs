@@ -159,11 +159,11 @@ impl VideoStore {
 }
 
 fn fit(w: u32, h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
-    if max_w == 0 || max_h == 0 {
+    if max_w == 0 || max_h == 0 || w == 0 || h == 0 {
         return (0, 0);
     }
-    let max_w = u64::from(MAX_SIDE.min(max_w));
-    let max_h = u64::from(2304.min(max_h));
+    let max_w = u64::from(MAX_SIDE.min(max_w).min(w));
+    let max_h = u64::from(2304.min(max_h).min(h));
     let w = u64::from(w);
     let h = u64::from(h);
     if max_w * h <= max_h * w {
@@ -332,7 +332,7 @@ mod tests {
     #[test]
     fn fitted_picture_respects_source_and_viewport() {
         assert_eq!(fit(1920, 1080, 360, 200), (355, 200));
-        assert_eq!(fit(480, 640, 1920, 1080), (810, 1080));
+        assert_eq!(fit(480, 640, 1920, 1080), (480, 640));
         assert_eq!(fit(480, 640, 0, 0), (0, 0));
     }
 

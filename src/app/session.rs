@@ -374,6 +374,7 @@ impl Voxhold {
         self.recordings
             .set_access_epoch(self.recording_access_epoch);
         self.client = None;
+        self.update_power_poll(cx);
         self.servers.clear();
         self.channels.clear();
         self.members.clear();
@@ -508,6 +509,7 @@ impl Voxhold {
         self.auto_epoch = self.session_store.epoch();
         self.session_gate.reset();
         self.start_session_clock(window, cx);
+        self.update_power_poll(cx);
     }
 
     pub(super) fn stop_session_clock(&mut self) {
@@ -750,6 +752,10 @@ impl Voxhold {
             }
             Step::Terminal => self.expire_session(window, cx),
             Step::Retry => {
+                #[cfg(feature = "voxhold-media")]
+                if let Some(panel) = self.voice.clone() {
+                    panel.update(cx, |panel, _| panel.abort_token_rotation());
+                }
                 let now = crate::auth_session::now_unix();
                 let expired = self
                     .session
@@ -761,7 +767,13 @@ impl Voxhold {
                     self.session_gate.retry_later(generation, now);
                 }
             }
-            Step::Ignore => {}
+            Step::Ignore =>
+            {
+                #[cfg(feature = "voxhold-media")]
+                if let Some(panel) = self.voice.clone() {
+                    panel.update(cx, |panel, _| panel.abort_token_rotation());
+                }
+            }
         }
         cx.notify();
     }

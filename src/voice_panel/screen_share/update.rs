@@ -145,7 +145,7 @@ impl VoicePanel {
                     self.screen.error = self.screen.sharing.error.clone().unwrap_or_default();
                     // A failed attempt owns no picture and no owner access: the
                     // PiP must disappear with the image immediately.
-                    self.screen.preview = None;
+                    self.screen.clear_preview(window);
                     self.screen.owner_room = 0;
                     // An attempt the media layer never confirmed is still only
                     // an intent: its worker may answer later, so the owner
@@ -164,7 +164,7 @@ impl VoicePanel {
                 }
                 if phase == Phase::Idle {
                     if previous != Phase::Idle {
-                        self.screen.preview = None;
+                        self.screen.clear_preview(window);
                         self.screen.owner_room = 0;
                         if !Self::terminal_keeps_intent(previous) {
                             self.publish_access = None;

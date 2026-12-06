@@ -47,6 +47,7 @@ pub(super) async fn sample(
     audio_meter: &mut AudioMeter,
     audio_active: bool,
     video_mid: Option<&str>,
+    need_codec: bool,
 ) -> Option<Sample> {
     let capture_width = counters.width.load(Ordering::Relaxed);
     let capture_height = counters.height.load(Ordering::Relaxed);
@@ -57,7 +58,7 @@ pub(super) async fn sample(
     if let Ok(Ok(stats)) = tokio::time::timeout(STATS_TIMEOUT, peer.get_stats()).await {
         for stat in stats {
             match stat {
-                RtcStats::Codec(codec) => {
+                RtcStats::Codec(codec) if need_codec => {
                     codecs.insert(
                         codec.rtc.id,
                         CodecEntry {
@@ -83,17 +84,20 @@ pub(super) async fn sample(
         }
     }
     let video = matched.or(fallback);
-    let video_wire = video.as_ref().map(|outbound| WireVideo {
-        mid: outbound.outbound.mid.clone(),
-        frames_encoded: outbound.outbound.frames_encoded,
-        codec: codecs
-            .get(&outbound.stream.codec_id)
-            .map(|codec| WireCodec {
-                payload_type: codec.payload_type,
-                mime_type: codec.mime_type.clone(),
-                fmtp: codec.fmtp.clone(),
-            }),
-    });
+    let video_wire = video
+        .as_ref()
+        .filter(|_| need_codec)
+        .map(|outbound| WireVideo {
+            mid: outbound.outbound.mid.clone(),
+            frames_encoded: outbound.outbound.frames_encoded,
+            codec: codecs
+                .get(&outbound.stream.codec_id)
+                .map(|codec| WireCodec {
+                    payload_type: codec.payload_type,
+                    mime_type: codec.mime_type.clone(),
+                    fmtp: codec.fmtp.clone(),
+                }),
+        });
     let mut audio_packets_sent = 0;
     let mut audio_kbps = 0.0;
     if let Some(outbound) = &audio {

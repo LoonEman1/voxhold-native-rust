@@ -50,9 +50,9 @@ use crate::{
             Limits, apply_sender_limits, confirmed_quality, failure_message, readback_limits,
         },
     },
-    screen_capture::{LatestImage, PreviewDemand, PreviewStore, ScreenCapture},
+    screen_capture::{PreviewDemand, PreviewStore},
     system_audio::{AudioProducer, CHANNELS, SAMPLE_RATE},
-    video_encoder::{GpuEncoder, HardwareEncoderIdentity, open_gpu_encoder},
+    video_encoder::{GpuEncoder, HardwareEncoderIdentity},
 };
 
 /// How long the capture may deliver nothing before the attempt is failed.
@@ -60,7 +60,7 @@ use crate::{
 /// the capturer reports late or not at all.
 const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 /// A disconnection that does not recover is treated as a dead SFU session.
-const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(18);
 /// The server may hold up to 64 pending candidates; a burst plus an offer must
 /// fit without turning into a fatal command-channel overflow.
 const ENGINE_COMMAND_CAPACITY: usize = 64;
@@ -241,9 +241,9 @@ mod negotiation;
 mod producer;
 /// The outbound statistics poll and the raw video stream it reports.
 mod stats;
-use producer::DesktopProducer;
 #[cfg(test)]
 use producer::StalledProducer;
+use producer::open_capture_and_encoder;
 pub use producer::{FrameProducer, SyntheticProducer};
 
 enum Command {
@@ -334,16 +334,8 @@ impl PublisherEngine {
         if cancelled.load(Ordering::SeqCst) {
             return Err(PREP_CANCELLED.into());
         }
-        let latest = Arc::new(LatestImage::default());
-        let target = request.capture_target();
-        let capture = ScreenCapture::start(
-            request.source.clone(),
-            target,
-            request.quality.fps,
-            latest.clone(),
-            demand.clone(),
-        )
-        .map_err(str::to_owned)?;
+        let (producer, gpu) =
+            open_capture_and_encoder(&request, preview.clone(), demand, cancelled)?;
         if cancelled.load(Ordering::SeqCst) {
             return Err(PREP_CANCELLED.into());
         }
@@ -359,59 +351,17 @@ impl PublisherEngine {
         if cancelled.load(Ordering::SeqCst) {
             return Err(PREP_CANCELLED.into());
         }
-        // The hardware session is activated here, on the preparation thread:
-        // an activation or type error must fail this attempt before
-        // `stream.start`, never after the server created the publication.
-        let gpu = if request.encoder.is_gpu() {
-            let query = request
-                .encoder_query()
-                .validate()
-                .map_err(|error| error.to_string())?;
-            let Some(resolved) = request.encoder.resolved(request.codec, query) else {
-                return Err(
-                    "Аппаратный кодировщик этой попытки не подтверждён; выберите видеокарту снова."
-                        .into(),
-                );
-            };
-            let Some(adapter) = resolved.adapter.as_ref() else {
-                return Err("У выбранной видеокарты нет аппаратного кодировщика.".into());
-            };
-            Some(open_gpu_encoder(
-                adapter,
-                request.codec,
-                query,
-                request.quality.bitrate_kbps.saturating_mul(1000),
-            )?)
-        } else {
-            None
-        };
-        if cancelled.load(Ordering::SeqCst) {
-            return Err(PREP_CANCELLED.into());
-        }
-        let engine = match gpu {
-            Some(gpu) => Self::spawn(
-                request.clone(),
-                servers,
-                policy,
-                Box::new(DesktopProducer { capture, latest }),
-                audio,
-                audio_scope,
-                preview,
-                true,
-                Some(gpu),
-            )?,
-            None => Self::spawn(
-                request.clone(),
-                servers,
-                policy,
-                Box::new(DesktopProducer { capture, latest }),
-                audio,
-                audio_scope,
-                preview,
-                true,
-                None,
-            )?,
-        };
+        let engine = Self::spawn(
+            request,
+            servers,
+            policy,
+            producer,
+            audio,
+            audio_scope,
+            preview,
+            true,
+            gpu,
+        )?;
         if cancelled.load(Ordering::SeqCst) {
             drop(engine);
             return Err(PREP_CANCELLED.into());
@@ -804,11 +754,10 @@ async fn run(
     // worker emits `Connection::Connected` from its own tick only after the
     // first encoded frame reported the negotiated codec. A callback-triggered
     // event here would let an ICE-only link look live.
-    peer.on_connection_state_change(Some(Box::new(move |state| match state {
-        PeerConnectionState::Failed | PeerConnectionState::Closed => {
+    peer.on_connection_state_change(Some(Box::new(move |state| {
+        if state == PeerConnectionState::Closed {
             state_events.push(EngineEvent::Closed);
         }
-        _ => {}
     })));
     // The send track exists before any remote description so the answer puts
     // it on the offered m-line. The pinned build ignores a pre-added
@@ -958,11 +907,16 @@ async fn run(
     #[cfg_attr(not(test), allow(unused_mut))]
     let mut confirm_timeout = CODEC_CONFIRM_TIMEOUT;
     let mut connected_announced = false;
+    let mut watchdog_tick = tokio::time::interval(Duration::from_millis(250));
+    watchdog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let command = tokio::select! {
             command = commands.recv() => command,
-            _ = tokio::time::sleep(Duration::from_millis(250)) => {
-                if peer.connection_state() == PeerConnectionState::Disconnected {
+            _ = watchdog_tick.tick() => {
+                if matches!(
+                    peer.connection_state(),
+                    PeerConnectionState::Disconnected | PeerConnectionState::Failed
+                ) {
                     let now = Instant::now();
                     let since = disconnected_since.get_or_insert(now);
                     if ice.disconnect_timed_out(*since, DISCONNECT_TIMEOUT, now) {
@@ -1011,6 +965,7 @@ async fn run(
                         &mut audio_meter,
                         audio_sender.is_some(),
                         selected.as_ref().map(|selected| selected.mid.as_str()),
+                        confirmed.is_none(),
                     )
                     .await
                     {
@@ -1054,16 +1009,25 @@ async fn run(
                         previous: selected.as_ref(),
                         quality,
                     };
-                    negotiation::apply_offer(
-                        &peer,
-                        &sender,
-                        audio_sender.as_ref(),
-                        &sdp,
-                        &context,
-                        Some(&limits),
-                        &mut applied,
+                    match tokio::time::timeout(
+                        Duration::from_secs(8),
+                        negotiation::apply_offer(
+                            &peer,
+                            &sender,
+                            audio_sender.as_ref(),
+                            &sdp,
+                            &context,
+                            Some(&limits),
+                            &mut applied,
+                        ),
                     )
                     .await
+                    {
+                        Ok(result) => result,
+                        Err(_) => {
+                            Err("Согласование трансляции заняло слишком много времени.".into())
+                        }
+                    }
                 };
                 match outcome {
                     Ok((answer, next)) => {

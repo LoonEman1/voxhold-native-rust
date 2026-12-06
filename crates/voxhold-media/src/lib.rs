@@ -146,6 +146,10 @@ pub enum Command {
         input: Option<String>,
         generation: u64,
     },
+    /// Explicit output selection from settings.
+    SelectOutput {
+        output: Option<String>,
+    },
     Volume {
         track_id: String,
         /// Participant percentage in 0..=2, or the deafen/local-mute result
@@ -261,6 +265,7 @@ pub enum Event {
 struct Events {
     queue: Mutex<EventQueue>,
     ready: Condvar,
+    async_wake: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Default)]
@@ -271,6 +276,10 @@ struct EventQueue {
 }
 
 impl Events {
+    fn notify(&self) -> Arc<tokio::sync::Notify> {
+        self.async_wake.clone()
+    }
+
     fn push(&self, event: Event) {
         let mut queue = self.queue.lock().unwrap();
         if queue.overflow {
@@ -298,6 +307,7 @@ impl Events {
             queue.items.push_back(event);
         }
         self.ready.notify_one();
+        self.async_wake.notify_one();
     }
 
     fn poll(&self, wait: Duration) -> Option<Event> {
@@ -437,6 +447,10 @@ impl Media {
     pub fn poll(&self, wait: Duration) -> Option<Event> {
         self.events.poll(wait)
     }
+
+    pub(crate) fn events_notify(&self) -> Arc<tokio::sync::Notify> {
+        self.events.notify()
+    }
     pub fn read_video(&self, frame: &mut VideoFrame, width: u32, height: u32) -> bool {
         frame.request.viewport_width = width;
         frame.request.viewport_height = height;
@@ -447,7 +461,16 @@ impl Media {
         } else {
             result
         };
-        result > 0
+        if result > 0 {
+            let written = result as usize;
+            frame.bgra.truncate(written);
+            if frame.bgra.capacity() > written.saturating_mul(4).max(256 * 1024) {
+                frame.bgra.shrink_to(written);
+            }
+            true
+        } else {
+            false
+        }
     }
 }
 

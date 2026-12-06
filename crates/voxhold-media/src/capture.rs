@@ -38,9 +38,9 @@ use crate::{
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: u32 = 1;
 pub const BLOCK: usize = (SAMPLE_RATE / 100) as usize;
-/// Four 20 ms buffers are queued in the driver. They are only readiness: the
+/// Six 10 ms buffers are queued in the driver. They are only readiness: the
 /// 10 ms output cadence belongs to [`timeline::PcmJitter`].
-const BUFFERS: usize = 4;
+const BUFFERS: usize = 6;
 const LEVEL_INTERVAL: u32 = 5;
 
 mod timeline;
@@ -215,6 +215,16 @@ impl BlockProcessor {
             self.gate.reset();
             self.muted = params.muted;
         }
+        if params.muted {
+            let level = dsp::meter_level(block);
+            self.gate.reset();
+            // Drop APM state while muted so pre-mute speech energy cannot leak
+            // out of internal filter buffers when unmuting later.
+            self.apm = None;
+            self.key = None;
+            dsp::silence(block);
+            return (level, true);
+        }
         let wanted = ProcessingKey::from_params(&params);
         if self.key.as_ref() != Some(&wanted) {
             self.apm = Some(AudioProcessingModule::new(
@@ -229,11 +239,6 @@ impl BlockProcessor {
             let _ = apm.process_stream(block, SAMPLE_RATE as i32, CHANNELS as i32);
         }
         let level = dsp::meter_level(block);
-        if params.muted {
-            self.gate.reset();
-            dsp::silence(block);
-            return (level, true);
-        }
         if params.mode == NoiseMode::Threshold {
             self.gate.process(block, SAMPLE_RATE, params.threshold());
         } else {
@@ -384,6 +389,7 @@ fn capture_loop(
     let mut muted: bool;
     let mut permission = PermissionEpoch::new(&epoch);
     let mut acknowledged = false;
+    let mut acked_track_gen: Option<u64> = None;
     while !stop.load(Ordering::Acquire) {
         // Bind the permission generation before touching the driver queue.
         // Everything read in this pass belongs to this generation even if a
@@ -405,12 +411,16 @@ fn capture_loop(
                 break;
             }
             acknowledged = true;
+            acked_track_gen = None;
         }
-        // Acknowledge every pass, not only a changed generation. A new capture
-        // may start before its track replaces the sender; its acknowledgement
-        // must become effective only after `attach_source` names this instance.
-        if let Some(gate) = &gate {
-            gate.acknowledge(capture, generation);
+        // Only lock CaptureGate while this generation still needs confirmation
+        // (for instance when capture started before `attach_source`).
+        if acked_track_gen != Some(generation) {
+            if let Some(gate) = &gate {
+                if gate.acknowledge(capture, generation) {
+                    acked_track_gen = Some(generation);
+                }
+            }
         }
         // Driver readiness only fills the bounded jitter buffer. It never
         // decides when a block leaves: that is the 10 ms tick below.

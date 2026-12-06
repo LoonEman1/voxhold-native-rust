@@ -89,7 +89,7 @@ impl Voxhold {
                     .rounded(px(7.))
                     .bg(ink(p.surface))
                     .border_l_2()
-                    .border_color(ink(p.lime))
+                    .border_color(ink(p.story_accent))
                     .flex()
                     .items_center()
                     .gap_2()
@@ -149,6 +149,7 @@ impl Voxhold {
             .when(can_send, |button| {
                 button
                     .cursor_pointer()
+                    .hover(|s| s.bg(ink(p.accent_button_hover)))
                     .on_click(cx.listener(|s, _, w, cx| s.send(w, cx)))
             })
             .child(if self.is_sending() {

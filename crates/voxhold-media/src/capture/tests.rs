@@ -420,14 +420,14 @@ fn permission_epoch_discards_queued_audio_across_fast_ptt() {
     assert!(permission.changed(epoch.load(Ordering::Acquire)));
     jitter.reset(2);
     assert_eq!(jitter.len(), 0, "old audio was discarded");
-    jitter.push(&vec![222_i16; BLOCK * 2], 2);
+    jitter.push(&vec![222_i16; BLOCK], 2);
     let mut block = [0_i16; BLOCK];
     assert_eq!(
         jitter.tick(Instant::now(), &mut block),
         Tick::None,
-        "the new epoch must rebuild the 30 ms reserve first"
+        "the new epoch must rebuild the 20 ms reserve first"
     );
-    jitter.push(&vec![222_i16; BLOCK * 2], 2);
+    jitter.push(&vec![222_i16; BLOCK], 2);
     assert_eq!(jitter.tick(Instant::now(), &mut block), Tick::Send);
     assert_eq!(block[0], 0, "the first post-epoch block ramps in");
     assert!(block[FADE_SAMPLES..].iter().all(|sample| *sample == 222));
@@ -467,9 +467,9 @@ fn a_block_read_before_a_generation_change_is_not_sent_after_unmute() {
     assert_eq!(jitter.tick(Instant::now(), &mut block), Tick::None);
     // After the queue is reset, only blocks captured under the new
     // generation are eligible and they still wait for the reserve.
-    jitter.push(&vec![222_i16; BLOCK * 2], 8);
+    jitter.push(&vec![222_i16; BLOCK], 8);
     assert_eq!(jitter.tick(Instant::now(), &mut block), Tick::None);
-    jitter.push(&vec![222_i16; BLOCK * 2], 8);
+    jitter.push(&vec![222_i16; BLOCK], 8);
     assert_eq!(jitter.tick(Instant::now(), &mut block), Tick::Send);
     assert_eq!(block[0], 0, "the first post-epoch block ramps in");
     assert!(block[FADE_SAMPLES..].iter().all(|sample| *sample == 222));

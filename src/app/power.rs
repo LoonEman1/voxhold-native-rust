@@ -119,12 +119,6 @@ unsafe extern "system" fn power_proc(
             PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC => push(true),
             _ => {}
         }
-        if matches!(
-            wparam,
-            PBT_APMSUSPEND | PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC
-        ) {
-            return 0;
-        }
     }
     if msg == WM_NCDESTROY {
         unsafe {
@@ -134,28 +128,37 @@ unsafe extern "system" fn power_proc(
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
+pub(super) fn process_random_seed() -> u64 {
+    static SEED: OnceLock<u64> = OnceLock::new();
+    *SEED.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15);
+        nanos ^ (u64::from(std::process::id()).rotate_left(17))
+    })
+}
+
 impl Voxhold {
-    /// Install the window hook. The poller is started only when a call becomes
-    /// active (`update_power_poll`), so an idle window has no timer.
+    /// Install the window hook. The poller is started once signed in
+    /// (`update_power_poll`), so an idle auth window has no timer.
     pub(crate) fn install_power(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let _ = cx;
         install(window);
     }
 
-    /// Start or stop the foreground poller after a call starts or ends. This is
-    /// called from the panel's call handler, so every join/leave path reaches
-    /// it, including the room's own button and a server-ended call.
+    /// Start or stop the foreground poller while a session is active.
     pub(super) fn update_power_poll(&mut self, cx: &mut Context<Self>) {
-        let active = self.voice_call_active_for_power(cx);
+        let active = self.power_poll_active();
         if !active {
-            // Dropping a Task cancels it; no timer remains while idle.
+            // Dropping a Task cancels it; no timer remains while signed out.
             self.power_task = None;
             return;
         }
         if self.power_task.is_some() {
             return;
         }
-        // Transitions from before the call are stale.
+        // Transitions from before sign-in are stale.
         clear();
         let executor = cx.background_executor().clone();
         self.power_task = Some(cx.spawn(async move |this, cx| loop {
@@ -164,7 +167,7 @@ impl Voxhold {
                 break;
             };
             let active = view
-                .update(cx, |view, cx| view.voice_call_active_for_power(cx))
+                .update(cx, |view, _| view.power_poll_active())
                 .unwrap_or(false);
             if !active {
                 break;
@@ -176,16 +179,20 @@ impl Voxhold {
         }));
     }
 
-    pub(super) fn voice_call_active_for_power(&self, cx: &Context<Self>) -> bool {
-        self.voice
-            .as_ref()
-            .is_some_and(|panel| panel.read(cx).call_active())
+    pub(super) fn power_poll_active(&self) -> bool {
+        self.client.is_some()
     }
 
-    /// Apply one system power transition through the normal voice path: the
-    /// panel releases a held key, closes the microphone on suspend and asks the
-    /// media worker to reopen the sink on resume.
+    /// Apply one system power transition: on resume, wake the realtime
+    /// reconnect loop immediately; forward suspend/resume to the active voice
+    /// panel so it closes/reopens audio devices cleanly.
     pub(super) fn power_event(&mut self, resumed: bool, cx: &mut Context<Self>) {
+        if resumed {
+            if let Some(wake) = &self.realtime_wake {
+                wake.notify_one();
+            }
+        }
+        #[cfg(feature = "voxhold-media")]
         if let Some(panel) = &self.voice {
             panel.update(cx, |panel, cx| panel.power(resumed, cx));
         }

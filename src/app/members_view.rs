@@ -459,7 +459,7 @@ impl Voxhold {
                                         .truncate()
                                         .text_size(px(14.))
                                         .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(ink(name_color))
+                                        .text_color(ink(super::ui::role_ink(name_color, p.light)))
                                         .child(member.username.clone()),
                                 )
                                 .child(

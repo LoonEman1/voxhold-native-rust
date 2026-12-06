@@ -191,6 +191,7 @@ pub trait AudioProducer: Send {
 struct Shared {
     queue: Mutex<BlockQueue>,
     stop: AtomicBool,
+    has_failed: AtomicBool,
     failed: Mutex<Option<String>>,
     dropped: AtomicU64,
     device: Mutex<Option<AudioDeviceInfo>>,
@@ -201,6 +202,7 @@ impl Default for Shared {
         Self {
             queue: Mutex::new(BlockQueue::default()),
             stop: AtomicBool::new(false),
+            has_failed: AtomicBool::new(false),
             failed: Mutex::new(None),
             dropped: AtomicU64::new(0),
             device: Mutex::new(None),
@@ -214,6 +216,9 @@ impl Shared {
     }
 
     fn failure(&self) -> Option<String> {
+        if !self.has_failed.load(Ordering::Acquire) {
+            return None;
+        }
         self.failed.lock().ok().and_then(|failure| failure.clone())
     }
 
@@ -221,6 +226,7 @@ impl Shared {
         if let Ok(mut failure) = self.failed.lock() {
             if failure.is_none() {
                 *failure = Some(message.into());
+                self.has_failed.store(true, Ordering::Release);
             }
         }
     }
@@ -299,8 +305,8 @@ impl BlockBuffer {
     fn push(&mut self, samples: &[i16], mut emit: impl FnMut(Vec<i16>)) {
         self.pending.extend_from_slice(samples);
         while self.pending.len() >= BLOCK_SAMPLES {
-            let tail = self.pending.split_off(BLOCK_SAMPLES);
-            let block = std::mem::replace(&mut self.pending, tail);
+            let block = self.pending[..BLOCK_SAMPLES].to_vec();
+            self.pending.drain(..BLOCK_SAMPLES);
             emit(block);
         }
     }

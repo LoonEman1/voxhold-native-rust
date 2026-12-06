@@ -45,7 +45,9 @@ impl Voxhold {
             if light != self.system_light {
                 self.system_light = light;
                 self.palette = theme::Palette::resolve(self.theme_mode, light);
-                self.auth_background = None;
+                if let Some((_, _, _, old)) = self.auth_background.take() {
+                    let _ = window.drop_image(old);
+                }
                 gpui_component::Theme::change(component_theme_mode(light), Some(window), cx);
                 window_chrome::set_theme(window, light);
                 #[cfg(feature = "voxhold-media")]
@@ -57,6 +59,9 @@ impl Voxhold {
 
     pub(super) fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mode = self.theme_mode.toggled(self.system_light);
+        if let Some((_, _, _, old)) = self.auth_background.take() {
+            let _ = window.drop_image(old);
+        }
         self.apply_theme(mode, cx);
         gpui_component::Theme::change(component_theme_mode(self.palette.light), Some(window), cx);
         window_chrome::set_theme(window, self.palette.light);

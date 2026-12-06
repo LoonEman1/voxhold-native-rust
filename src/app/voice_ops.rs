@@ -820,7 +820,11 @@ impl Voxhold {
         }
         let key = event.keystroke.key.to_lowercase();
         let _ = window;
-        panel.update(cx, |panel, _| panel.release_push_to_talk_key(&key))
+        let released = panel.update(cx, |panel, _| panel.release_push_to_talk_key(&key));
+        if released {
+            cx.notify();
+        }
+        released
     }
 
     /// A required modifier was released while the main key is still down.
@@ -832,14 +836,18 @@ impl Voxhold {
         let Some(panel) = &self.voice else {
             return false;
         };
-        panel.update(cx, |panel, _| {
+        let released = panel.update(cx, |panel, _| {
             panel.release_push_to_talk_modifiers(
                 modifiers.control,
                 modifiers.shift,
                 modifiers.alt,
                 modifiers.platform,
             )
-        })
+        });
+        if released {
+            cx.notify();
+        }
+        released
     }
 
     /// Mouse forwarding for the player drag/resize. The player can leave its
@@ -855,29 +863,56 @@ impl Voxhold {
         let Some(panel) = &self.voice else {
             return;
         };
-        if !panel.read(cx).player_dragging() {
+        let (player_drag, audio_drag) = {
+            let voice = panel.read(cx);
+            (voice.player_dragging(), voice.stream_audio_dragging())
+        };
+        if !player_drag && !audio_drag {
             return;
         }
         if !pressed_left {
             panel.update(cx, |panel, cx| {
-                panel.player_pointer_up();
+                if player_drag {
+                    panel.player_pointer_up();
+                }
+                if audio_drag {
+                    panel.stream_audio_pointer_up(cx);
+                }
                 cx.notify();
             });
             cx.notify();
             return;
         }
         let (x, y) = (position.x.into(), position.y.into());
-        panel.update(cx, |panel, cx| panel.player_pointer_moved(x, y, cx));
+        panel.update(cx, |panel, cx| {
+            if player_drag {
+                panel.player_pointer_moved(x, y, cx);
+            }
+            if audio_drag {
+                panel.stream_audio_pointer_moved(x, true, cx);
+            }
+        });
         cx.notify();
     }
 
     pub(super) fn voice_pointer_released(&mut self, cx: &mut Context<Self>) {
         if let Some(panel) = &self.voice {
-            let was_dragging = panel.read(cx).player_dragging();
-            panel.update(cx, |panel, _| panel.player_pointer_up());
-            if was_dragging {
-                cx.notify();
+            let (player_drag, audio_drag) = {
+                let voice = panel.read(cx);
+                (voice.player_dragging(), voice.stream_audio_dragging())
+            };
+            if !player_drag && !audio_drag {
+                return;
             }
+            panel.update(cx, |panel, cx| {
+                if player_drag {
+                    panel.player_pointer_up();
+                }
+                if audio_drag {
+                    panel.stream_audio_pointer_up(cx);
+                }
+            });
+            cx.notify();
         }
     }
 }

@@ -31,6 +31,8 @@ mod session;
 #[cfg(windows)]
 mod av1;
 #[cfg(windows)]
+pub(crate) mod d3d11;
+#[cfg(windows)]
 mod driver_version;
 #[cfg(windows)]
 mod h264;
@@ -60,7 +62,7 @@ pub use probe::{HardwareProbe, ProbeCancel, ProbeOutcome};
 pub use service::{EncoderProbeService, EncoderRequest, EncoderRequestError, RevalidateError};
 pub use session::{
     AdapterEvidence, EncodeSubmit, EncodedAccessUnit, EncoderCounters, GpuEncoder,
-    GpuEncoderFailure, Nv12Frame, open_gpu_encoder,
+    GpuEncoderFailure, Nv12Frame, open_gpu_encoder, open_zero_copy_gpu_encoder,
 };
 
 #[cfg(not(windows))]

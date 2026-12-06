@@ -149,6 +149,9 @@ impl Voxhold {
         let mut refresh = false;
         match result {
             Ok((data, source, width, height)) => {
+                if let Some(old) = panel.crop.take().and_then(|crop| crop.preview) {
+                    let _ = window.drop_image(old);
+                }
                 panel.crop = Some(crate::personal_settings::CropDraft {
                     data,
                     source,
@@ -211,8 +214,8 @@ impl Voxhold {
         });
         cx.spawn_in(window, async move |this, window| {
             let image = task.await;
-            let _ = this.update_in(window, |s, _window, cx| {
-                s.apply_crop_preview(generation, pick, token, image, cx);
+            let _ = this.update_in(window, |s, window, cx| {
+                s.apply_crop_preview(generation, pick, token, image, window, cx);
             });
         })
         .detach();
@@ -228,6 +231,7 @@ impl Voxhold {
         pick: u64,
         token: u64,
         image: std::sync::Arc<gpui::RenderImage>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.active_settings != Some(SettingsKind::Personal) {
@@ -245,7 +249,9 @@ impl Voxhold {
         if draft.preview_token != token {
             return;
         }
-        draft.preview = Some(image);
+        if let Some(old) = draft.preview.replace(image) {
+            let _ = window.drop_image(old);
+        }
         cx.notify();
     }
 
@@ -297,7 +303,9 @@ impl Voxhold {
                 if let Some(panel) = &mut s.personal {
                     match result {
                         Ok(etag) => {
-                            panel.crop = None;
+                            if let Some(old) = panel.crop.take().and_then(|crop| crop.preview) {
+                                let _ = window.drop_image(old);
+                            }
                             panel.avatar_version = Some(etag);
                             panel.notice = "Аватар обновлён.".into();
                             panel.local_error.clear();
@@ -317,7 +325,7 @@ impl Voxhold {
         cx.notify();
     }
 
-    pub(super) fn remove_avatar(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn remove_avatar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -331,28 +339,31 @@ impl Voxhold {
                 .block_on(client.remove_avatar())
                 .map_err(|error| error.to_string())
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, window| {
             let result = task.await;
-            if let Some(this) = this.upgrade() {
-                this.update(cx, |s, cx| {
-                    if s.session_generation != session || !s.personal_settle(token) {
-                        return;
-                    }
-                    if let Some(panel) = &mut s.personal {
-                        match result {
-                            Ok(()) => {
-                                panel.clear_avatar();
-                                panel.avatar_missing = true;
-                                panel.notice = "Аватар удалён.".into();
+            let _ = this.update_in(window, |s, window, cx| {
+                if s.session_generation != session || !s.personal_settle(token) {
+                    return;
+                }
+                if let Some(panel) = &mut s.personal {
+                    match result {
+                        Ok(()) => {
+                            if let Some(old) = panel.avatar.take() {
+                                let _ = window.drop_image(old);
                             }
-                            Err(error) => panel.local_error = error,
+                            if let Some(old) = panel.crop.take().and_then(|crop| crop.preview) {
+                                let _ = window.drop_image(old);
+                            }
+                            panel.clear_avatar();
+                            panel.avatar_missing = true;
+                            panel.notice = "Аватар удалён.".into();
                         }
+                        Err(error) => panel.local_error = error,
                     }
-                    s.refresh_members(cx);
-                    cx.notify();
-                })
-                .ok();
-            }
+                }
+                s.refresh_members(cx);
+                cx.notify();
+            });
         })
         .detach();
         cx.notify();

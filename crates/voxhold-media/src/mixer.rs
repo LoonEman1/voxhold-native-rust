@@ -223,8 +223,11 @@ impl Limiter {
         }
         let mut released = false;
         if !limited && self.gain < 1.0 {
-            self.gain = (self.gain + (1.0 - self.gain) * LIMIT_RELEASE).min(1.0);
-            released = true;
+            let next_gain = (self.gain + (1.0 - self.gain) * LIMIT_RELEASE).min(1.0);
+            if peak * next_gain <= LIMIT_CEILING {
+                self.gain = next_gain;
+                released = true;
+            }
         }
         (limited, released)
     }
@@ -289,12 +292,17 @@ impl MixStats {
     }
 
     fn percentile(&self, percent: usize) -> u32 {
-        if self.latencies.is_empty() {
+        let len = self.latencies.len();
+        if len == 0 {
             return 0;
         }
-        let mut sorted: Vec<u32> = self.latencies.iter().copied().collect();
+        let mut buf = [0_u32; LATENCY_WINDOW];
+        for (slot, &value) in buf[..len].iter_mut().zip(self.latencies.iter()) {
+            *slot = value;
+        }
+        let sorted = &mut buf[..len];
         sorted.sort_unstable();
-        let rank = (percent * sorted.len()).div_ceil(100).max(1);
+        let rank = (percent * len).div_ceil(100).max(1);
         sorted[rank - 1]
     }
 
@@ -391,7 +399,9 @@ impl PlayoutPhase {
 /// The bus gains, source gains, limiter and meter of one playout path.
 pub struct Mixer {
     bus: [f64; 3],
+    applied_bus: [Option<f64>; 3],
     sources: BTreeMap<String, Source>,
+    applied_sources: BTreeMap<String, f64>,
     limiter: Limiter,
     stats: MixStats,
     scratch: Vec<f64>,
@@ -406,7 +416,9 @@ impl Default for Mixer {
     fn default() -> Self {
         Self {
             bus: [1.0; 3],
+            applied_bus: [None; 3],
             sources: BTreeMap::new(),
+            applied_sources: BTreeMap::new(),
             limiter: Limiter::default(),
             stats: MixStats::default(),
             scratch: Vec::new(),
@@ -446,10 +458,12 @@ impl Mixer {
 
     pub fn remove_source(&mut self, id: &str) {
         self.sources.remove(id);
+        self.applied_sources.remove(id);
     }
 
     pub fn clear_sources(&mut self) {
         self.sources.clear();
+        self.applied_sources.clear();
     }
 
     /// Mix one block of every source in `pool` through `bus`.
@@ -466,25 +480,67 @@ impl Mixer {
         }
         let mix = &mut self.scratch[..out.len()];
         mix.fill(0.0);
+        let ramp_len = (out.len() / 2).max(1);
         let mut sources = 0;
         for (id, queue) in pool.iter_mut() {
             let source = self.sources.get(id).copied().unwrap_or_default();
-            let gain = if source.muted { 0.0 } else { source.gain };
+            let target_gain = if source.muted { 0.0 } else { source.gain };
+            let start_gain = match self.applied_sources.get_mut(id.as_str()) {
+                Some(prev) => {
+                    let s = *prev;
+                    *prev = target_gain;
+                    s
+                }
+                None => {
+                    self.applied_sources.insert(id.clone(), target_gain);
+                    target_gain
+                }
+            };
             let block = &mut self.block[..out.len()];
             let present = queue.pop_into(block);
-            if gain == 0.0 {
+            if target_gain == 0.0 && start_gain == 0.0 {
                 continue;
             }
-            if present {
+            if present && target_gain > 0.0 {
                 sources += 1;
             }
-            for (value, sample) in mix.iter_mut().zip(block.iter()) {
-                *value += f64::from(*sample) / 32768.0 * gain;
+            if (target_gain - start_gain).abs() <= f64::EPSILON {
+                for (value, sample) in mix.iter_mut().zip(block.iter()) {
+                    *value += f64::from(*sample) / 32768.0 * target_gain;
+                }
+            } else {
+                let delta = target_gain - start_gain;
+                for (i, (value, sample)) in mix.iter_mut().zip(block.iter()).enumerate() {
+                    let gain = if i < ramp_len {
+                        start_gain + delta * (i + 1) as f64 / ramp_len as f64
+                    } else {
+                        target_gain
+                    };
+                    *value += f64::from(*sample) / 32768.0 * gain;
+                }
             }
         }
-        let bus_gain = self.bus[bus.index()];
-        for value in mix.iter_mut() {
-            *value *= bus_gain;
+        let bus_idx = bus.index();
+        let bus_target = self.bus[bus_idx];
+        let bus_start = self.applied_bus[bus_idx]
+            .replace(bus_target)
+            .unwrap_or(bus_target);
+        if (bus_target - bus_start).abs() <= f64::EPSILON {
+            if (bus_target - 1.0).abs() > f64::EPSILON {
+                for value in mix.iter_mut() {
+                    *value *= bus_target;
+                }
+            }
+        } else {
+            let delta = bus_target - bus_start;
+            for (i, value) in mix.iter_mut().enumerate() {
+                let gain = if i < ramp_len {
+                    bus_start + delta * (i + 1) as f64 / ramp_len as f64
+                } else {
+                    bus_target
+                };
+                *value *= gain;
+            }
         }
         let (limited, released) = self.limiter.process(mix);
         if limited {
@@ -896,6 +952,32 @@ mod tests {
         assert!(
             p95 < 2_000,
             "one 10 ms block cannot take longer than the quantum: {p95} us"
+        );
+    }
+
+    #[test]
+    fn sustained_hot_tone_holds_flat_limiter_gain_without_50hz_oscillation() {
+        let mut limiter = Limiter::default();
+        let mut prev_gain: Option<f64> = None;
+        let mut releases = 0_u32;
+        for _ in 0..20 {
+            let mut block = vec![1.9_f64; BLOCK_SAMPLES];
+            let (_, released) = limiter.process(&mut block);
+            if released {
+                releases += 1;
+            }
+            let current = limiter.gain();
+            if let Some(prev) = prev_gain {
+                assert!(
+                    (current - prev).abs() < 1e-12_f64,
+                    "sustained 200% tone must not pump gain: {prev} -> {current}"
+                );
+            }
+            prev_gain = Some(current);
+        }
+        assert_eq!(
+            releases, 0,
+            "limiter must not release while peak exceeds ceiling"
         );
     }
 }

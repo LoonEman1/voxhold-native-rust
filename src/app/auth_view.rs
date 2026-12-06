@@ -64,7 +64,7 @@ impl Voxhold {
                     .flex_none()
                     .text_size(px(12.))
                     .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(ink(p.lime))
+                    .text_color(ink(p.story_accent))
                     .cursor_pointer()
                     .on_click(cx.listener(|s, _, window, cx| s.retry_cleanup(window, cx)))
                     .child("Повторить очистку"),
@@ -77,7 +77,7 @@ impl Voxhold {
                     .flex_none()
                     .text_size(px(12.))
                     .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(ink(p.lime))
+                    .text_color(ink(p.story_accent))
                     .cursor_pointer()
                     .on_click(cx.listener(|s, _, window, cx| s.retry_auto_login(window, cx)))
                     .child("Повторить вход"),
@@ -93,7 +93,7 @@ impl Voxhold {
                     .flex_none()
                     .text_size(px(12.))
                     .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(ink(p.lime))
+                    .text_color(ink(p.story_accent))
                     .cursor_pointer()
                     .child("Выйти из Voxhold")
                     .on_click(cx.listener(|s, _, window, cx| s.quit_from_tray(window, cx))),
@@ -122,6 +122,7 @@ impl Voxhold {
             .bg(ink(p.field_bg))
             .border_1()
             .border_color(ink(p.field_border))
+            .hover(|s| s.border_color(ink(p.field_focus)))
             .flex()
             .items_center()
             .capture_key_down(cx.listener(|s, event: &gpui::KeyDownEvent, window, cx| {
@@ -306,7 +307,8 @@ impl Voxhold {
             .rounded(px(16.))
             .bg(ink(panel))
             .border_1()
-            .border_color(rgba(0xffffff24))
+            .border_color(ink(p.card_border))
+            .shadow_md()
             .overflow_hidden()
             .child(
                 div()
@@ -494,7 +496,7 @@ impl Voxhold {
                     .top(px(126.))
                     .text_size(px(12.))
                     .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(ink(p.lime))
+                    .text_color(ink(p.story_accent))
                     .child("..."),
             );
         for index in 0..3 {
@@ -514,13 +516,24 @@ impl Voxhold {
 
     /// Cached auth backdrop keyed by client area and theme, like the Go
     /// `pageBackground` raster. It is regenerated only when either changes.
-    pub(super) fn auth_background(&mut self, w: u32, h: u32) -> std::sync::Arc<gpui::RenderImage> {
+    pub(super) fn auth_background(
+        &mut self,
+        w: u32,
+        h: u32,
+        window: &mut Window,
+    ) -> std::sync::Arc<gpui::RenderImage> {
         if let Some((cw, ch, light, image)) = &self.auth_background {
             if *cw == w && *ch == h && *light == self.palette.light {
                 return image.clone();
             }
         }
-        let rgba = background::page_background(w.max(1), h.max(1), self.palette.light);
+        if let Some((_, _, _, old)) = self.auth_background.take() {
+            let _ = window.drop_image(old);
+        }
+        let mut rgba = background::page_background(w.max(1), h.max(1), self.palette.light);
+        for pixel in rgba.pixels_mut() {
+            pixel.0.swap(0, 2);
+        }
         let image = std::sync::Arc::new(gpui::RenderImage::new(smallvec::smallvec![
             image::Frame::new(rgba)
         ]));
@@ -528,7 +541,11 @@ impl Voxhold {
         image
     }
 
-    pub(super) fn render_auth(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_auth(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let (vw, vh) = self.viewport;
         let p = self.palette;
         let instance = self.auth.is_instance();
@@ -539,7 +556,7 @@ impl Voxhold {
             !self.auth.status.is_empty() || self.tray_close_blocked,
         );
         let compact = vw <= 760.0;
-        let background = self.auth_background(vw.round() as u32, vh.round() as u32);
+        let background = self.auth_background(vw.round() as u32, vh.round() as u32, window);
         let mut root = div()
             .relative()
             .size_full()
@@ -937,6 +954,7 @@ impl Voxhold {
                 .h(px(l.primary.h))
                 .rounded(px(11.))
                 .bg(accent)
+                .when(!busy, |b| b.hover(|s| s.bg(ink(p.accent_button_hover))))
                 .text_size(px(16.))
                 .font_weight(gpui::FontWeight::BOLD)
                 .text_color(ink(p.accent_button_ink))

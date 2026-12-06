@@ -36,7 +36,7 @@ use windows::{
             MF_E_TRANSFORM_NEED_MORE_INPUT,
             MF_E_TRANSFORM_NOT_POSSIBLE_FOR_CURRENT_INPUT_MEDIATYPE, MF_E_TRANSFORM_STREAM_CHANGE,
             MF_E_TRANSFORM_STREAM_INVALID_RESOLUTION, MF_E_TRANSFORM_TYPE_NOT_SET,
-            MF_EVENT_FLAG_NO_WAIT, MF_EVENT_MFT_INPUT_STREAM_ID, MF_MT_AVG_BITRATE,
+            MF_EVENT_FLAG_NO_WAIT, MF_EVENT_MFT_INPUT_STREAM_ID, MF_LOW_LATENCY, MF_MT_AVG_BITRATE,
             MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE,
             MF_MT_MPEG_SEQUENCE_HEADER, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC,
             MF_TRANSFORM_ASYNC_UNLOCK, MF_VERSION, MFCreateAttributes, MFCreateMediaType,
@@ -401,6 +401,9 @@ pub(crate) unsafe fn configure_types_for(
     bitrate: u32,
     adapter: &AdapterInfo,
 ) -> Result<(), StageError> {
+    if let Ok(attributes) = unsafe { transform.GetAttributes() } {
+        let _ = unsafe { attributes.SetUINT32(&MF_LOW_LATENCY, 1) };
+    }
     let profile = (codec == Codec::H264).then_some(eAVEncH264VProfile_ConstrainedBase.0 as u32);
     let output = unsafe { video_type(subtype, query, profile, bitrate) }
         .map_err(|error| classify(error, Stage::Profile, adapter))?;
@@ -521,11 +524,11 @@ unsafe fn pump_frames(
         }
         supply_input =
             match unsafe { receive_output(transform, output_size, provides_samples, adapter)? } {
-                Some(sample) => {
+                ReceiveOutcome::Sample(sample) => {
                     return unsafe { sample_bytes(&sample) }
                         .map_err(|error| classify(error, Stage::Output, adapter).into());
                 }
-                None => true,
+                ReceiveOutcome::StreamChanged | ReceiveOutcome::Empty => true,
             };
     }
     Err(
@@ -605,7 +608,7 @@ unsafe fn pump_events(
                 Err(error) => return Err(classify(error, Stage::Input, adapter).into()),
             }
         } else if kind == METransformHaveOutput.0 as u32 {
-            if let Some(sample) =
+            if let ReceiveOutcome::Sample(sample) =
                 unsafe { receive_output(transform, output_size, provides_samples, adapter)? }
             {
                 return unsafe { sample_bytes(&sample) }
@@ -620,14 +623,20 @@ unsafe fn pump_events(
     }
 }
 
-/// One `ProcessOutput` attempt. `Ok(None)` means "no sample yet": the encoder
-/// needs more input or renegotiated its output type.
+pub(crate) enum ReceiveOutcome {
+    Sample(IMFSample),
+    StreamChanged,
+    Empty,
+}
+
+/// One `ProcessOutput` attempt. `Empty` means "no sample yet": the encoder
+/// needs more input; `StreamChanged` means output stream info/type changed.
 pub(crate) unsafe fn receive_output(
     transform: &IMFTransform,
     output_size: u32,
     provides_samples: bool,
     adapter: &AdapterInfo,
-) -> Result<Option<IMFSample>, StageError> {
+) -> Result<ReceiveOutcome, StageError> {
     let sample = if provides_samples {
         None
     } else {
@@ -649,11 +658,11 @@ pub(crate) unsafe fn receive_output(
     let events = unsafe { ManuallyDrop::take(&mut data.pEvents) };
     drop(events);
     match result {
-        Ok(()) => Ok(sample),
-        Err(error) if error.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(None),
+        Ok(()) => Ok(sample.map_or(ReceiveOutcome::Empty, ReceiveOutcome::Sample)),
+        Err(error) if error.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => Ok(ReceiveOutcome::Empty),
         Err(error) if error.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
             unsafe { renegotiate_output(transform, adapter)? };
-            Ok(None)
+            Ok(ReceiveOutcome::StreamChanged)
         }
         Err(error) => Err(classify(error, Stage::Output, adapter).into()),
     }

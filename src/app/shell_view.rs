@@ -268,7 +268,7 @@ impl Render for Voxhold {
                     }
                 });
             }
-            return root.child(self.render_auth(cx)).into_any_element();
+            return root.child(self.render_auth(window, cx)).into_any_element();
         }
         if !self.shell_initialized {
             self.shell_initialized = true;

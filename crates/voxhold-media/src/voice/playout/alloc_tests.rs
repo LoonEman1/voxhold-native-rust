@@ -148,15 +148,11 @@ fn decoded_frames_reach_the_mixer_with_the_same_samples_and_order() {
     let mut epochs = Epochs::default();
     let mut pool = SourcePool::default();
     for expected in &blocks {
-        match receiver.try_recv().expect("one queued frame per push") {
-            Msg::Frame(id, epoch, block) => {
-                assert_eq!(id, "track");
-                assert_eq!(epoch, 1);
-                assert_eq!(&block, expected, "the queue keeps the exact PCM");
-                assert!(apply_frame(&mut epochs, &mut pool, &id, epoch, block));
-            }
-            _ => panic!("push_frame must enqueue a frame"),
-        }
+        let Msg::Frame(id, epoch, block) = receiver.try_recv().expect("one queued frame per push");
+        assert_eq!(id, "track");
+        assert_eq!(epoch, 1);
+        assert_eq!(&block, expected, "the queue keeps the exact PCM");
+        assert!(apply_frame(&mut epochs, &mut pool, &id, epoch, block));
     }
 
     let mut mixer = Mixer::default();

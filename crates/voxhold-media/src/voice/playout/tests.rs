@@ -86,6 +86,7 @@ pub(super) fn test_clip(capacity: usize) -> (PlayoutClip, Receiver<Msg>, Arc<Met
     let metrics = Arc::new(Metrics::default());
     let clip = PlayoutClip {
         sender,
+        controls: ControlSlot::default(),
         metrics: metrics.clone(),
         epochs: EpochTable::default(),
         owner: None,

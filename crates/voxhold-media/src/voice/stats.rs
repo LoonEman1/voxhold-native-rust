@@ -16,7 +16,7 @@ impl Session {
             self.input_connected = true;
             self.input_started_at = std::time::Instant::now();
         }
-        let Ok(Ok(report)) = time::timeout(Duration::from_millis(125), self.peer.get_stats()).await
+        let Ok(Ok(report)) = time::timeout(Duration::from_millis(400), self.peer.get_stats()).await
         else {
             return;
         };

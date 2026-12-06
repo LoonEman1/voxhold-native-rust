@@ -5,11 +5,18 @@
 //! [`FrameProducer`], so the capture failure policy, the drop counter and the
 //! synthetic frames stay independent of the peer and statistics code.
 
-use std::sync::Arc;
-
-use crate::screen_capture::{
-    CaptureFailure, CapturedImage, LatestImage, ScreenCapture, preview_from_i420,
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
+
+use super::PREP_CANCELLED;
+use crate::publisher::PublishRequest;
+use crate::screen_capture::{
+    CaptureFailure, CapturedImage, LatestImage, PreviewDemand, PreviewStore, ScreenCapture,
+    preview_from_i420,
+};
+use crate::video_encoder::{GpuEncoder, open_gpu_encoder, open_zero_copy_gpu_encoder};
 
 use libwebrtc::video_frame::I420Buffer;
 
@@ -19,6 +26,90 @@ pub trait FrameProducer: Send {
     fn next_frame(&mut self) -> Option<CapturedImage>;
     fn failure(&self) -> Option<CaptureFailure>;
     fn dropped(&self) -> u64;
+}
+
+/// Placeholder producer used when [`GpuEncoder::self_capturing`] is `true` and
+/// all capture + color conversion happens directly on the GPU inside the session.
+pub(super) struct NoopProducer;
+
+impl FrameProducer for NoopProducer {
+    fn next_frame(&mut self) -> Option<CapturedImage> {
+        None
+    }
+
+    fn failure(&self) -> Option<CaptureFailure> {
+        None
+    }
+
+    fn dropped(&self) -> u64 {
+        0
+    }
+}
+
+/// Open capture and (for GPU mode) the hardware encoder, preferring zero-copy
+/// WGC -> D3D11 VideoProcessor -> DXGI MFT when available and falling back to
+/// `ScreenCapture` + CPU-NV12 MFT otherwise.
+pub(super) fn open_capture_and_encoder(
+    request: &PublishRequest,
+    preview: Arc<PreviewStore>,
+    demand: Arc<PreviewDemand>,
+    cancelled: &AtomicBool,
+) -> Result<(Box<dyn FrameProducer>, Option<Box<dyn GpuEncoder>>), String> {
+    let target = request.capture_target();
+    if request.encoder.is_gpu() {
+        let query = request
+            .encoder_query()
+            .validate()
+            .map_err(|error| error.to_string())?;
+        let Some(resolved) = request.encoder.resolved(request.codec, query) else {
+            return Err(
+                "Аппаратный кодировщик этой попытки не подтверждён; выберите видеокарту снова."
+                    .into(),
+            );
+        };
+        let Some(adapter) = resolved.adapter.as_ref() else {
+            return Err("У выбранной видеокарты нет аппаратного кодировщика.".into());
+        };
+        let bitrate_bps = request.quality.bitrate_kbps.saturating_mul(1000);
+        if let Ok(gpu) = open_zero_copy_gpu_encoder(
+            &request.source,
+            adapter,
+            request.codec,
+            query,
+            bitrate_bps,
+            preview,
+            demand.clone(),
+        ) {
+            return Ok((Box::new(NoopProducer), Some(gpu)));
+        }
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(PREP_CANCELLED.into());
+        }
+        let latest = Arc::new(LatestImage::default());
+        let capture = ScreenCapture::start(
+            request.source.clone(),
+            target,
+            request.quality.fps,
+            latest.clone(),
+            demand,
+        )
+        .map_err(str::to_owned)?;
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(PREP_CANCELLED.into());
+        }
+        let gpu = open_gpu_encoder(adapter, request.codec, query, bitrate_bps)?;
+        return Ok((Box::new(DesktopProducer { capture, latest }), Some(gpu)));
+    }
+    let latest = Arc::new(LatestImage::default());
+    let capture = ScreenCapture::start(
+        request.source.clone(),
+        target,
+        request.quality.fps,
+        latest.clone(),
+        demand,
+    )
+    .map_err(str::to_owned)?;
+    Ok((Box::new(DesktopProducer { capture, latest }), None))
 }
 
 pub(super) struct DesktopProducer {

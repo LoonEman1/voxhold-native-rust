@@ -259,13 +259,13 @@ pub struct WinIn {
     /// Whether this instance raised the process timer resolution and must
     /// balance it on close.
     timer_raised: bool,
-    buffers: Vec<Box<[i16; super::BLOCK * 2]>>,
+    buffers: Vec<Box<[i16; super::BLOCK]>>,
     headers: Box<[WaveHdr]>,
     /// Header indexes in the order they were queued. The driver may complete
     /// later buffers first; emitting only the queue front preserves the PCM
     /// order even when the poll is delayed.
     queued: VecDeque<usize>,
-    prepared: usize,
+    prepared: [bool; super::BUFFERS],
     size: u32,
     failed: bool,
 }
@@ -310,16 +310,17 @@ impl WinIn {
             return Err(device_error(code));
         }
         let actual = actual_device(handle);
-        let identity_ok = actual.as_ref().is_some_and(|actual| {
-            chosen
-                .expected_endpoint
-                .as_deref()
-                .is_none_or(|expected| actual.endpoint.as_deref() == Some(expected))
-                && chosen
-                    .expected_name
+        let identity_ok = (chosen.expected_endpoint.is_none() && chosen.expected_name.is_none())
+            || actual.as_ref().is_some_and(|actual| {
+                chosen
+                    .expected_endpoint
                     .as_deref()
-                    .is_none_or(|expected| actual.name.starts_with(expected))
-        });
+                    .is_none_or(|expected| actual.endpoint.as_deref() == Some(expected))
+                    && chosen
+                        .expected_name
+                        .as_deref()
+                        .is_none_or(|expected| actual.name.starts_with(expected))
+            });
         if !identity_ok {
             unsafe {
                 waveInClose(handle);
@@ -329,7 +330,7 @@ impl WinIn {
         }
         let size = std::mem::size_of::<WaveHdr>() as u32;
         let buffers = (0..super::BUFFERS)
-            .map(|_| Box::new([0_i16; super::BLOCK * 2]))
+            .map(|_| Box::new([0_i16; super::BLOCK]))
             .collect::<Vec<_>>();
         let headers = (0..super::BUFFERS)
             .map(|_| WaveHdr {
@@ -351,7 +352,7 @@ impl WinIn {
             buffers,
             headers,
             queued: VecDeque::with_capacity(super::BUFFERS),
-            prepared: 0,
+            prepared: [false; super::BUFFERS],
             size,
             failed: false,
         };
@@ -359,14 +360,14 @@ impl WinIn {
             let buffer = device.buffers[index].as_mut_ptr();
             let header = &mut device.headers[index];
             header.data = buffer.cast();
-            header.buffer_length = (super::BLOCK * 2 * 2) as u32;
+            header.buffer_length = (super::BLOCK * 2) as u32;
             header.bytes_recorded = 0;
             header.flags = 0;
             if unsafe { waveInPrepareHeader(handle, header, size) } != 0 {
                 device.close();
                 return Err("Не удалось подготовить буфер микрофона.".into());
             }
-            device.prepared += 1;
+            device.prepared[index] = true;
             if !device.queue(index) {
                 device.close();
                 return Err("Не удалось передать буфер микрофону.".into());
@@ -453,8 +454,8 @@ impl WinIn {
             return false;
         }
         self.queued.clear();
-        for index in 0..self.prepared {
-            if !self.queue(index) {
+        for index in 0..super::BUFFERS {
+            if self.prepared[index] && !self.queue(index) {
                 return false;
             }
         }
@@ -534,23 +535,27 @@ impl WinIn {
             self.failed = true;
         }
         self.queued.clear();
-        for index in 0..self.prepared {
+        let mut unprepare_failed = false;
+        for index in 0..super::BUFFERS {
+            if !self.prepared[index] {
+                continue;
+            }
             let header = &mut self.headers[index];
             if unsafe { waveInUnprepareHeader(self.handle, header, self.size) } != 0 {
-                self.failed = true;
-                self.prepared = 0;
-                self.close_event();
-                return;
+                unprepare_failed = true;
+            } else {
+                self.prepared[index] = false;
             }
+        }
+        if unprepare_failed {
+            self.failed = true;
         }
         if unsafe { waveInClose(self.handle) } != 0 {
             self.failed = true;
-            self.prepared = 0;
-            self.close_event();
             return;
         }
         self.handle = 0;
-        self.prepared = 0;
+        self.prepared = [false; super::BUFFERS];
         self.close_event();
     }
 }

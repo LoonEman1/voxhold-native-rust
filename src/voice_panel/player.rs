@@ -299,6 +299,7 @@ impl VoicePanel {
     pub fn player_pointer_up(&mut self) {
         if self.player_drag.is_some() {
             self.player_placed = true;
+            self.sync_viewport();
         }
         self.player_drag = None;
     }
@@ -499,7 +500,8 @@ impl VoicePanel {
                     .rounded(px(12.))
                     .bg(rgb(c.surface))
                     .border_1()
-                    .border_color(rgb(c.line)),
+                    .border_color(rgb(c.line))
+                    .shadow_lg(),
                 cx,
             )
             .child(picture_div)
@@ -522,7 +524,11 @@ impl VoicePanel {
                             panel.player_pointer_down(point.x.into(), point.y.into());
                         }),
                     )
-                    .child(img("icons/grip.svg").w(px(12.)).h(px(14.)))
+                    .child(super::view::vector_icon(
+                        "icons/grip.svg",
+                        13.,
+                        rgb(c.muted),
+                    ))
                     .child(
                         div()
                             .text_size(px(12.))
@@ -544,10 +550,16 @@ impl VoicePanel {
                     .justify_center()
                     .cursor_pointer()
                     .track_focus(&self.player_actions[1])
+                    .rounded(px(6.))
+                    .hover(|s| s.bg(rgb(c.avatar_bg)))
                     .on_click(
                         cx.listener(|panel, _, window, _| panel.player_toggle_fullscreen(window)),
                     )
-                    .child(img("icons/maximize.svg").w(px(14.)).h(px(14.))),
+                    .child(super::view::vector_icon(
+                        "icons/maximize.svg",
+                        14.,
+                        rgb(c.fg),
+                    )),
             )
             .child(
                 div()
@@ -562,8 +574,10 @@ impl VoicePanel {
                     .justify_center()
                     .cursor_pointer()
                     .track_focus(&self.player_actions[2])
+                    .rounded(px(6.))
+                    .hover(|s| s.bg(rgb(c.danger_bg)))
                     .on_click(cx.listener(|panel, _, window, cx| panel.leave_stream(window, cx)))
-                    .child(img("icons/close.svg").w(px(13.)).h(px(13.))),
+                    .child(super::view::vector_icon("icons/close.svg", 13., rgb(c.fg))),
             )
             .child(
                 div()
@@ -724,8 +738,9 @@ impl VoicePanel {
         self.clear_player_frame(window);
         self.watching = None;
         self.watching_selection = None;
-        // Stop the 100 ms player ticker: the next watch starts a new one.
+        // Advance the player epoch so any armed coalescing deadline stops.
         self.frame_ticker = self.frame_ticker.wrapping_add(1);
+        self.frame_deadline_armed = false;
         self.last_frame_at = None;
         self.player_open = false;
         // The fullscreen view belongs to the player that is gone. The window

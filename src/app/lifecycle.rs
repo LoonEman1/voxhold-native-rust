@@ -37,6 +37,8 @@ impl Voxhold {
         // shared link drops the old task's handle: its later writes cannot
         // repaint the banner in a new session.
         self.realtime_link = None;
+        self.realtime_wake = None;
+        self.realtime_terminal = None;
         self.realtime_reconnecting = false;
         self.online_by_server.clear();
     }

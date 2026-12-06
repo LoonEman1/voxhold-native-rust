@@ -168,11 +168,29 @@ pub fn apply_gain(samples: &mut [i16], gain: f32) -> f32 {
     };
     let mut peak = 0.0_f32;
     for sample in samples.iter_mut() {
-        let value = (f32::from(*sample) / 32_768.0) * gain;
+        let value = soft_clip((f32::from(*sample) / 32_768.0) * gain);
         peak = peak.max(value.abs());
         *sample = to_pcm(value);
     }
     peak
+}
+
+/// C1 quadratic soft knee above `0.92` reaching exact full-scale `1.0` at `1.08`.
+#[inline]
+fn soft_clip(value: f32) -> f32 {
+    const KNEE: f32 = 0.92;
+    const CEIL: f32 = 1.08;
+    const SPAN: f32 = CEIL - KNEE;
+    let abs = value.abs();
+    if abs <= KNEE {
+        value
+    } else if abs >= CEIL {
+        1.0_f32.copysign(value)
+    } else {
+        let t = (abs - KNEE) / SPAN;
+        let shaped = KNEE + (1.0 - KNEE) * (2.0 * t - t * t);
+        shaped.copysign(value)
+    }
 }
 
 pub fn silence(samples: &mut [i16]) {
@@ -180,13 +198,14 @@ pub fn silence(samples: &mut [i16]) {
 }
 
 pub fn meter_level(samples: &[i16]) -> f32 {
-    dbfs(samples).map_or(0.0, |db| {
-        let rms = 10.0_f32.powf(db / 20.0);
-        (rms * METER_GAIN).min(1.0)
-    })
+    rms(samples).map_or(0.0, |level| (level * METER_GAIN).min(1.0))
 }
 
 pub fn dbfs(samples: &[i16]) -> Option<f32> {
+    rms(samples).map(|level| 20.0 * level.log10())
+}
+
+fn rms(samples: &[i16]) -> Option<f32> {
     if samples.is_empty() {
         return None;
     }
@@ -196,10 +215,7 @@ pub fn dbfs(samples: &[i16]) -> Option<f32> {
         energy += value * value;
     }
     let rms = (energy / samples.len() as f64).sqrt();
-    if rms <= 0.0 {
-        return None;
-    }
-    Some((20.0 * rms.log10()) as f32)
+    (rms > 0.0).then_some(rms as f32)
 }
 
 fn to_pcm(value: f32) -> i16 {

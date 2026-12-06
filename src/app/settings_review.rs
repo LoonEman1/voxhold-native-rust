@@ -855,7 +855,7 @@ async fn a_late_preview_for_the_old_avatar_file_does_not_replace_the_new_one(
     });
     let old_preview = preview(image::Rgba([255, 0, 0, 255]));
     let new_preview = preview(image::Rgba([0, 0, 255, 255]));
-    visual.update(|_window, app| {
+    visual.update(|window, app| {
         view.update(app, |v, cx| {
             let panel = v.personal.as_mut().unwrap();
             panel.crop = Some(draft(300, 300, 2));
@@ -863,14 +863,14 @@ async fn a_late_preview_for_the_old_avatar_file_does_not_replace_the_new_one(
                 // Moving the slider for B makes it token 2 as well.
                 draft.preview_token = 2;
             }
-            v.apply_crop_preview(generation, 2, 2, new_preview.clone(), cx);
+            v.apply_crop_preview(generation, 2, 2, new_preview.clone(), window, cx);
         });
     });
-    visual.update(|_window, app| {
+    visual.update(|window, app| {
         view.update(app, |v, cx| {
             // The preview computed from draft A after B was selected carries
             // A's file id and can coincidentally have B's token.
-            v.apply_crop_preview(generation, 1, 2, old_preview.clone(), cx);
+            v.apply_crop_preview(generation, 1, 2, old_preview.clone(), window, cx);
         });
     });
     view.read_with(&*visual, |v, _| {

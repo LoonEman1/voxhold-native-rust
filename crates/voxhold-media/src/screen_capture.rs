@@ -47,6 +47,8 @@ use tokio::sync::Notify;
 
 mod preview_demand;
 mod topology;
+#[cfg(windows)]
+pub(crate) mod wgc;
 
 pub use preview_demand::{PREVIEW_INTERVAL, PreviewDemand, PreviewThrottle};
 

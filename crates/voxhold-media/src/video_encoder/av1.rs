@@ -20,30 +20,51 @@ pub(crate) fn keyframe(frame: &[u8], sequence_header: &[u8]) -> Result<(), Strin
     if frame.is_empty() {
         return Err("пустой буфер".into());
     }
-    let frame_obus = obus(frame)?;
-    let hint_obus = if sequence_header.is_empty() {
-        Vec::new()
-    } else {
-        obus(sequence_header).unwrap_or_default()
-    };
-    let sequence = frame_obus
-        .iter()
-        .chain(hint_obus.iter())
-        .filter(|obu| obu.kind == KIND_SEQUENCE_HEADER)
-        .find_map(|obu| sequence_header_info(obu.payload))
-        .ok_or_else(|| {
-            "AV1: sequence header не найден, тип кадра нельзя подтвердить".to_string()
-        })?;
+    let mut sequence = None;
+    let _ = for_each_obu(frame, |obu| {
+        if obu.kind == KIND_SEQUENCE_HEADER {
+            sequence = sequence_header_info(obu.payload);
+            if sequence.is_some() {
+                return std::ops::ControlFlow::Break(());
+            }
+        }
+        std::ops::ControlFlow::Continue(())
+    })?;
+    if sequence.is_none() && !sequence_header.is_empty() {
+        let _ = for_each_obu(sequence_header, |obu| {
+            if obu.kind == KIND_SEQUENCE_HEADER {
+                sequence = sequence_header_info(obu.payload);
+                if sequence.is_some() {
+                    return std::ops::ControlFlow::Break(());
+                }
+            }
+            std::ops::ControlFlow::Continue(())
+        });
+    }
+    let sequence = sequence.ok_or_else(|| {
+        "AV1: sequence header не найден, тип кадра нельзя подтвердить".to_string()
+    })?;
     let mut saw_frame = false;
-    for obu in &frame_obus {
+    let mut result: Option<Result<(), String>> = None;
+    for_each_obu(frame, |obu| {
         if obu.kind == KIND_FRAME_HEADER || obu.kind == KIND_FRAME {
             saw_frame = true;
             match frame_kind(obu.payload, &sequence) {
-                Some(FrameKind::Key) => return Ok(()),
+                Some(FrameKind::Key) => {
+                    result = Some(Ok(()));
+                    return std::ops::ControlFlow::Break(());
+                }
                 Some(FrameKind::Other) => {}
-                None => return Err("AV1: заголовок кадра обрезан".into()),
+                None => {
+                    result = Some(Err("AV1: заголовок кадра обрезан".into()));
+                    return std::ops::ControlFlow::Break(());
+                }
             }
         }
+        std::ops::ControlFlow::Continue(())
+    })?;
+    if let Some(res) = result {
+        return res;
     }
     if saw_frame {
         Err("AV1: первый кадр не ключевой".into())
@@ -60,9 +81,15 @@ const KIND_FRAME: u8 = 6;
 /// session prepends the stored `MF_MT_MPEG_SEQUENCE_HEADER` only when the
 /// temporal unit lacks it, so a keyframe always carries the decoder config.
 pub(crate) fn has_sequence_header(bytes: &[u8]) -> bool {
-    obus(bytes)
-        .map(|obus| obus.iter().any(|obu| obu.kind == KIND_SEQUENCE_HEADER))
-        .unwrap_or(false)
+    let mut found = false;
+    let _ = for_each_obu(bytes, |obu| {
+        if obu.kind == KIND_SEQUENCE_HEADER {
+            found = true;
+            return std::ops::ControlFlow::Break(());
+        }
+        std::ops::ControlFlow::Continue(())
+    });
+    found
 }
 
 /// The parts of the sequence header the frame header depends on.
@@ -70,8 +97,6 @@ struct Sequence {
     /// In this mode every frame is intra: the spec forces
     /// `frame_type == KEY_FRAME` and omits the field from the frame header.
     reduced_still_picture: bool,
-    /// `delta_frame_id_length_minus_2 + 2 + additional_frame_id_length_minus_1 + 1`.
-    frame_id_bits: u32,
 }
 
 enum FrameKind {
@@ -84,13 +109,15 @@ struct Obu<'a> {
     payload: &'a [u8],
 }
 
-/// The OBUs of a low-overhead AV1 stream, split at their `obu_size` fields.
-fn obus(bytes: &[u8]) -> Result<Vec<Obu<'_>>, String> {
-    let mut units = Vec::new();
+/// Iterate low-overhead AV1 OBUs in-place without allocating a `Vec`.
+fn for_each_obu<'a>(
+    bytes: &'a [u8],
+    mut visit: impl FnMut(Obu<'a>) -> std::ops::ControlFlow<()>,
+) -> Result<(), String> {
     let mut index = 0usize;
     for _ in 0..512 {
         let Some(&header) = bytes.get(index) else {
-            return Ok(units);
+            return Ok(());
         };
         index += 1;
         if header & 0x80 != 0 {
@@ -100,9 +127,9 @@ fn obus(bytes: &[u8]) -> Result<Vec<Obu<'_>>, String> {
         let extension = header & 0x04 != 0;
         let has_size = header & 0x02 != 0;
         if extension {
-            let Some(_) = bytes.get(index) else {
-                return Ok(units);
-            };
+            if bytes.get(index).is_none() {
+                return Ok(());
+            }
             index += 1;
         }
         let size = if has_size {
@@ -110,7 +137,7 @@ fn obus(bytes: &[u8]) -> Result<Vec<Obu<'_>>, String> {
             let mut shift = 0u32;
             loop {
                 let Some(&byte) = bytes.get(index) else {
-                    return Ok(units);
+                    return Ok(());
                 };
                 index += 1;
                 size |= usize::from(byte & 0x7f) << shift;
@@ -129,10 +156,14 @@ fn obus(bytes: &[u8]) -> Result<Vec<Obu<'_>>, String> {
             bytes.len() - index
         };
         let end = index.saturating_add(size).min(bytes.len());
-        units.push(Obu {
+        if visit(Obu {
             kind,
             payload: &bytes[index..end],
-        });
+        })
+        .is_break()
+        {
+            return Ok(());
+        }
         index = end;
     }
     Err("AV1: слишком много OBU в буфере".into())
@@ -148,7 +179,6 @@ fn sequence_header_info(payload: &[u8]) -> Option<Sequence> {
         bits.bits(5)?; // seq_level_idx[0]
         return Some(Sequence {
             reduced_still_picture: true,
-            frame_id_bits: 0,
         });
     }
     let timing_info_present = bits.bit()? == 1;
@@ -186,16 +216,9 @@ fn sequence_header_info(payload: &[u8]) -> Option<Sequence> {
     let width_bits = bits.bits(4)? + 1;
     let height_bits = bits.bits(4)? + 1;
     bits.skip((width_bits + height_bits) as usize)?; // max frame size
-    let frame_id_bits = if bits.bit()? == 1 {
-        let delta = bits.bits(4)? + 2;
-        let additional = bits.bits(3)? + 1;
-        delta + additional
-    } else {
-        0
-    };
+    let _frame_id_present = bits.bit()? == 1;
     Some(Sequence {
         reduced_still_picture: false,
-        frame_id_bits,
     })
 }
 
@@ -209,7 +232,8 @@ fn frame_kind(payload: &[u8], sequence: &Sequence) -> Option<FrameKind> {
         // of coding a new key frame.
         return Some(FrameKind::Other);
     }
-    bits.skip(sequence.frame_id_bits as usize)?; // current_frame_id
+    // AV1 §5.9.2: `frame_type` (2 bits) immediately follows `show_existing_frame`,
+    // before `show_frame` and `current_frame_id`.
     match bits.bits(2)? {
         0 => Some(FrameKind::Key),
         _ => Some(FrameKind::Other),
@@ -335,8 +359,8 @@ mod tests {
         if show_existing {
             writer.put(0, 3); // frame_to_show_map_idx
         } else {
-            writer.put(0, frame_id_bits); // current_frame_id
-            writer.put(if key { 0 } else { 1 }, 2); // frame_type
+            writer.put(if key { 0 } else { 1 }, 2); // frame_type directly after show_existing_frame
+            writer.put(0, frame_id_bits); // trailing header fields / frame id
         }
         writer.put(0, 16); // tile data does not matter here
         writer.bytes()

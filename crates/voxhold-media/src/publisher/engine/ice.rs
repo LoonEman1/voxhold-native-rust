@@ -12,9 +12,9 @@ use crate::Candidate;
 /// Bounded pending ICE while no matching remote description exists (server contract).
 pub(super) const ICE_CAPACITY: usize = 64;
 const COMPLETED_UFRAG_CAPACITY: usize = 16;
-/// Grace aligned with backend v2.7.3's 3 s `restartICE` cycle so an ICE restart
+/// Grace aligned with backend's 4 s `restartICE` cycle so an ICE restart
 /// started near `DISCONNECT_TIMEOUT` is not aborted before recovery completes.
-pub(super) const ICE_RESTART_GRACE: Duration = Duration::from_secs(3);
+pub(super) const ICE_RESTART_GRACE: Duration = Duration::from_secs(6);
 
 /// ICE username fragments carried by the current remote SDP.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -235,7 +235,7 @@ mod tests {
         assert!(ice.disconnect_timed_out(
             disconnected_at,
             Duration::from_secs(8),
-            restart_at + Duration::from_secs(3),
+            restart_at + Duration::from_secs(6),
         ));
     }
 }

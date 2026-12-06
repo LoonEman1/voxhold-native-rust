@@ -102,7 +102,7 @@ impl VoicePanel {
             .rounded(px(8.))
             .border_1()
             .border_color(rgb(if active { c.accent_text } else { c.line }))
-            .bg(rgb(if active { c.danger_bg } else { c.surface }))
+            .bg(rgb(if active { c.accent_bg } else { c.surface }))
             .text_color(rgb(if !enabled {
                 c.line
             } else if active {
@@ -116,9 +116,12 @@ impl VoicePanel {
             .justify_center()
             .track_focus(&focus);
         if enabled {
-            button = button.cursor_pointer().on_click(
-                cx.listener(move |panel, _, window, cx| panel.activate_share(key, window, cx)),
-            );
+            button = button
+                .cursor_pointer()
+                .hover(|s| s.border_color(rgb(c.accent_text)))
+                .on_click(
+                    cx.listener(move |panel, _, window, cx| panel.activate_share(key, window, cx)),
+                );
         }
         button.child(label).into_any_element()
     }
@@ -189,7 +192,9 @@ impl VoicePanel {
         // The physical card width decides the thumbnail request. Moving the
         // picker to a 125/150% monitor starts a new preview generation.
         let requested = thumbnail_request_width(card_width, window.scale_factor());
-        self.set_thumbnail_width(requested, window, cx);
+        if requested > self.screen.preview_width {
+            self.set_thumbnail_width(requested, window, cx);
+        }
 
         let restart_live = self.screen.restart_source().cloned();
         let sources: Vec<ScreenSource> = if self.screen.restart {

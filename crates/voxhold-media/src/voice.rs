@@ -352,6 +352,10 @@ impl Session {
                     message: "Программный микшер не открылся: громкость участников не применяется, звук идёт напрямую.",
                 }),
             }
+        } else {
+            // Viewer sessions open their own stereo software playout; keep
+            // platform ADM playout disabled until an explicit Adm100 fallback.
+            audio.set_playout(false);
         }
         let playout_tracks: Arc<Mutex<TrackSet>> = Arc::new(Mutex::new(TrackSet::default()));
         // A saved device that is gone at join time must not fail the call:

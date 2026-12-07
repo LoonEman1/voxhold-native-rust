@@ -193,6 +193,7 @@ async fn run_session(
                         return end;
                     }
                     let outcomes = viewer.leave(Instant::now());
+                    live.close_stream();
                     let _ = live.apply(outcomes, viewer).await;
                     live.send_leave().await;
                     // A normal leave waits briefly for the acknowledgement so
@@ -208,7 +209,6 @@ async fn run_session(
                             _ => break,
                         }
                     }
-                    live.close_stream();
                     *connected_long |= live
                         .connected_since
                         .is_some_and(|since| since.elapsed() >= LONG_SESSION);

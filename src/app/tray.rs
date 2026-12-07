@@ -289,11 +289,11 @@ impl Voxhold {
         // The icon is live (this path is only reached for a registered tray),
         // so no tray error can still be blocking the close hook.
         self.clear_tray_error();
-        // A hidden window gets no activation event: release a held PTT now so
-        // the microphone cannot stay open behind the tray.
+        // A hidden window gets no activation event: release a held PTT now and
+        // pause screen preview / video demand while tucked in the tray.
         #[cfg(feature = "voxhold-media")]
         if let Some(voice) = self.voice.clone() {
-            voice.update(cx, |panel, _| panel.release_push_to_talk());
+            voice.update(cx, |panel, _| panel.on_window_hidden(window));
         }
         cx.notify();
     }
@@ -310,6 +310,7 @@ impl Voxhold {
         if !needs_show(self.hidden_to_tray, self.window_active) && !is_window_iconic(hwnd) {
             return;
         }
+        let was_hidden = self.hidden_to_tray;
         show_window(hwnd);
         if !cfg!(test) {
             window.activate_window();
@@ -318,6 +319,13 @@ impl Voxhold {
         // Windows can show the window while denying the foreground request.
         // Keep read receipts and notification suppression tied to actual focus.
         self.window_active = is_foreground_window(hwnd);
+        #[cfg(feature = "voxhold-media")]
+        if was_hidden {
+            let active = self.window_active;
+            if let Some(voice) = self.voice.clone() {
+                voice.update(cx, |panel, _| panel.on_window_shown(active, window));
+            }
+        }
         // The menu or the window is visible again, so the tray works; a stale
         // registration error must not keep the redundant exit banner around.
         self.clear_tray_error();

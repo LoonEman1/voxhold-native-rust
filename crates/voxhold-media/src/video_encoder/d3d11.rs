@@ -186,6 +186,7 @@ struct PreviewPipeline {
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
     last_src: (u32, u32),
+    cached_input_view: Option<(usize, ID3D11VideoProcessorInputView)>,
 }
 
 /// GPU-only BGRA->NV12 scaling and color conversion using `ID3D11VideoProcessor`.
@@ -204,6 +205,7 @@ pub(crate) struct D3d11VideoConverter {
     next_slot: usize,
     last_bgra: Option<ID3D11Texture2D>,
     last_bgra_size: (u32, u32),
+    cached_input_view: Option<(usize, ID3D11VideoProcessorInputView)>,
     preview: Option<PreviewPipeline>,
 }
 
@@ -266,6 +268,7 @@ impl D3d11VideoConverter {
             next_slot: 0,
             last_bgra: None,
             last_bgra_size: (0, 0),
+            cached_input_view: None,
             preview: None,
         };
         // Pre-validate VideoProcessorEnumerator + OutputView creation on nominal
@@ -278,6 +281,10 @@ impl D3d11VideoConverter {
         self.last_bgra.as_ref()
     }
 
+    pub(crate) fn has_in_flight_slots(&self) -> bool {
+        self.nv12_pool.iter().any(|slot| !slot.is_free())
+    }
+
     /// Copy the captured WGC surface to a GPU-resident `DEFAULT` BGRA texture
     /// (`CopyResource`, zero CPU copy). Ensures static keepalive and
     /// `CreateVideoProcessorInputView` always work reliably.
@@ -288,6 +295,13 @@ impl D3d11VideoConverter {
             return Err("Получен пустой кадр WGC (0x0).".into());
         }
         if self.last_bgra_size != (src_desc.Width, src_desc.Height) || self.last_bgra.is_none() {
+            // Clear cached views and drop old texture before creating the replacement so
+            // heap/COM pointer reuse cannot alias a stale `ID3D11VideoProcessorInputView`.
+            self.cached_input_view = None;
+            if let Some(p) = self.preview.as_mut() {
+                p.cached_input_view = None;
+            }
+            self.last_bgra = None;
             let cache_desc = D3D11_TEXTURE2D_DESC {
                 Width: src_desc.Width,
                 Height: src_desc.Height,
@@ -359,32 +373,43 @@ impl D3d11VideoConverter {
             .as_ref()
             .ok_or_else(|| "VideoProcessor отсутствует.".to_string())?;
 
-        let src_res: ID3D11Resource = src.cast().map_err(|e| format!("{e:?}"))?;
-        let input_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-            FourCC: 0,
-            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                Texture2D: D3D11_TEX2D_VPIV {
-                    MipSlice: 0,
-                    ArraySlice: 0,
+        let src_key = src.as_raw() as usize;
+        let input_view = if let Some((cached_key, cached_view)) = self.cached_input_view.as_ref()
+            && *cached_key == src_key
+        {
+            cached_view.clone()
+        } else {
+            let src_res: ID3D11Resource = src.cast().map_err(|e| format!("{e:?}"))?;
+            let input_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPIV {
+                        MipSlice: 0,
+                        ArraySlice: 0,
+                    },
                 },
-            },
+            };
+            let mut input_view: Option<ID3D11VideoProcessorInputView> = None;
+            unsafe {
+                self.video_device.CreateVideoProcessorInputView(
+                    &src_res,
+                    enumerator,
+                    &input_desc,
+                    Some(&mut input_view),
+                )
+            }
+            .map_err(|err| {
+                format!(
+                    "CreateVideoProcessorInputView: 0x{:08x}",
+                    err.code().0 as u32
+                )
+            })?;
+            let view = input_view
+                .ok_or_else(|| "CreateVideoProcessorInputView не вернул view.".to_string())?;
+            self.cached_input_view = Some((src_key, view.clone()));
+            view
         };
-        let mut input_view: Option<ID3D11VideoProcessorInputView> = None;
-        unsafe {
-            self.video_device.CreateVideoProcessorInputView(
-                &src_res,
-                enumerator,
-                &input_desc,
-                Some(&mut input_view),
-            )
-        }
-        .map_err(|err| {
-            format!(
-                "CreateVideoProcessorInputView: 0x{:08x}",
-                err.code().0 as u32
-            )
-        })?;
 
         let output_view = self.nv12_pool[slot_idx]
             .output_view
@@ -393,7 +418,7 @@ impl D3d11VideoConverter {
 
         let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: true.into(),
-            pInputSurface: ManuallyDrop::new(input_view),
+            pInputSurface: ManuallyDrop::new(Some(input_view)),
             ..Default::default()
         };
         let blt_result = unsafe {
@@ -433,32 +458,42 @@ impl D3d11VideoConverter {
                 .create_preview_pipeline(src_desc.Width, src_desc.Height, pw, ph)
                 .ok();
         }
-        let pipe = self.preview.as_ref()?;
-        let src_res: ID3D11Resource = src.cast().ok()?;
-        let input_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-            FourCC: 0,
-            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                Texture2D: D3D11_TEX2D_VPIV {
-                    MipSlice: 0,
-                    ArraySlice: 0,
+        let pipe = self.preview.as_mut()?;
+        let src_key = src.as_raw() as usize;
+        let input_view = if let Some((cached_key, cached_view)) = pipe.cached_input_view.as_ref()
+            && *cached_key == src_key
+        {
+            cached_view.clone()
+        } else {
+            let src_res: ID3D11Resource = src.cast().ok()?;
+            let input_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPIV {
+                        MipSlice: 0,
+                        ArraySlice: 0,
+                    },
                 },
-            },
+            };
+            let mut input_view: Option<ID3D11VideoProcessorInputView> = None;
+            unsafe {
+                self.video_device.CreateVideoProcessorInputView(
+                    &src_res,
+                    &pipe.enumerator,
+                    &input_desc,
+                    Some(&mut input_view),
+                )
+            }
+            .ok()?;
+            let view = input_view?;
+            pipe.cached_input_view = Some((src_key, view.clone()));
+            view
         };
-        let mut input_view: Option<ID3D11VideoProcessorInputView> = None;
-        unsafe {
-            self.video_device.CreateVideoProcessorInputView(
-                &src_res,
-                &pipe.enumerator,
-                &input_desc,
-                Some(&mut input_view),
-            )
-        }
-        .ok()?;
 
         let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: true.into(),
-            pInputSurface: ManuallyDrop::new(input_view),
+            pInputSurface: ManuallyDrop::new(Some(input_view)),
             ..Default::default()
         };
         let blt = unsafe {
@@ -648,6 +683,7 @@ impl D3d11VideoConverter {
             }
         }
 
+        self.cached_input_view = None;
         self.enumerator = Some(enumerator);
         self.processor = Some(processor);
         self.src_size = (src_w, src_h);
@@ -775,6 +811,7 @@ impl D3d11VideoConverter {
             enumerator,
             processor,
             last_src: (src_w, src_h),
+            cached_input_view: None,
         })
     }
 }

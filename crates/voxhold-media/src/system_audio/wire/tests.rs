@@ -378,3 +378,31 @@ fn a_window_stays_an_include_process_and_a_device_is_explicit_only() {
     );
     assert!(opened.label.contains("4242"), "{}", opened.label);
 }
+
+#[test]
+fn window_capture_rejects_mixers_voxhold_and_parent_trees_containing_voxhold() {
+    let tree = ProcessTree::new([
+        local_node(),
+        node(100, 0, Some("game.exe"), Some(10)),
+        node(200, 0, Some("voicemeeterx64.exe"), Some(20)),
+        node(300, 0, Some("chrome.exe"), Some(30)),
+        node(301, 300, Some("VoxHold.exe"), Some(31)),
+    ]);
+
+    assert!(
+        validate_window_capture_pid(100, &tree, 999, Some("VoxHold.exe")).is_ok(),
+        "isolated game window must be permitted"
+    );
+    assert!(
+        validate_window_capture_pid(999, &tree, 999, Some("VoxHold.exe")).is_err(),
+        "VoxHold own window must be rejected"
+    );
+    assert!(
+        validate_window_capture_pid(200, &tree, 999, Some("VoxHold.exe")).is_err(),
+        "virtual mixer window must be rejected"
+    );
+    assert!(
+        validate_window_capture_pid(300, &tree, 999, Some("VoxHold.exe")).is_err(),
+        "browser parent process containing VoxHold in its subtree must be rejected"
+    );
+}

@@ -301,6 +301,26 @@ impl Render for Voxhold {
             self.update.hover = false;
             self.hovered_message = 0;
         }
+        #[cfg(feature = "voxhold-media")]
+        if self.fullscreen_player_open(cx) {
+            let personal_empty = self.personal_mode && self.conversation.is_none();
+            let voice_room = !personal_empty && self.voice_room_visible();
+            if let Some(voice) = self.voice.clone() {
+                let area = crate::voice_room::Rect::new(0., 0., vw, vh);
+                let scale = window.scale_factor();
+                if let Some(overlay) = voice.update(cx, |panel, cx| {
+                    panel.set_room_painted(voice_room);
+                    panel.set_dock_visible(false);
+                    panel.fullscreen_player_overlay(area, scale, window, cx)
+                }) {
+                    root = root.child(overlay);
+                    if matches!(self.update.phase, crate::update::UpdatePhase::Installing) {
+                        root = root.child(self.update_install_overlay());
+                    }
+                    return root.into_any_element();
+                }
+            }
+        }
         if !mobile {
             root = root.child(
                 div()

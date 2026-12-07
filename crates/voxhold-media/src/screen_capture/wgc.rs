@@ -203,6 +203,16 @@ impl WgcCapture {
         self.closed.load(Ordering::Acquire)
     }
 
+    /// Best-effort Win11 24H2+ (`IGraphicsCaptureSession5`) frame-rate cap so DWM
+    /// does not composite 144-240 Hz capture frames for a 30/60 FPS stream.
+    /// Ignored cleanly on older Windows builds where `IGraphicsCaptureSession5` is absent.
+    pub(crate) fn set_min_update_interval(&self, interval: std::time::Duration) {
+        let ticks = (interval.as_nanos() / 100).clamp(1, i64::MAX as u128) as i64;
+        let _ = self
+            .session
+            .SetMinUpdateInterval(windows::Foundation::TimeSpan { Duration: ticks });
+    }
+
     /// Take the newest queued WGC frame if any is ready, closing older queued
     /// frames immediately so the 2-slot capture pool never stalls.
     pub(crate) fn try_next_frame(&mut self) -> Result<Option<WgcFrame>, CaptureFailure> {

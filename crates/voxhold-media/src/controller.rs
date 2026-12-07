@@ -424,15 +424,25 @@ impl VoiceController {
                         .iter()
                         .map(|(track, mid)| (track.clone(), mid.clone()))
                         .collect();
+                    let mut removed_tracks = Vec::new();
                     for (track, mid) in known {
                         if let Some(owner) = owners.get(&mid) {
                             self.tracks.insert(track, owner.clone());
-                        } else {
-                            self.tracks.remove(&track);
+                        } else if self.tracks.remove(&track).is_some() {
+                            removed_tracks.push(track);
                         }
                     }
                     self.owners = owners;
                     let mut actions = vec![Action::Media(Command::Offer { sdp: sdp.into() })];
+                    // Silence removed/deactivated receivers right away so a
+                    // draining NativeAudioStream cannot play at default gain.
+                    for track in removed_tracks {
+                        actions.push(Action::Media(Command::Volume {
+                            track_id: track,
+                            gain: 0.0,
+                            muted: true,
+                        }));
+                    }
                     // Apply the configured gain again to receivers that
                     // survived the renegotiation without another on_track.
                     for (track, owner) in &self.tracks {

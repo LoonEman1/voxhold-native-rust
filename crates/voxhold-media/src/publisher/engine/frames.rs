@@ -150,11 +150,15 @@ pub(super) async fn gpu_frame_loop<S>(
 ) where
     S: EncodedSource + Send + 'static,
 {
-    let interval = Duration::from_secs(1) / fps.clamp(1, crate::publisher::MAX_SCREEN_FPS);
-    let mut tick = tokio::time::interval(interval);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let self_capturing = encoder.self_capturing();
     let packet_notify = encoder.packet_notify();
+    let interval = if self_capturing && packet_notify.is_some() {
+        Duration::from_millis(100)
+    } else {
+        Duration::from_secs(1) / fps.clamp(1, crate::publisher::MAX_SCREEN_FPS)
+    };
+    let mut tick = tokio::time::interval(interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut window = Instant::now();
     let mut sent_in_window = 0_u32;
     let mut first = false;

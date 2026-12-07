@@ -6,6 +6,7 @@ pub mod dsp;
 pub mod mixer;
 pub mod preview;
 pub mod publisher;
+mod rt_thread;
 pub mod screen_capture;
 pub mod system_audio;
 mod video;
@@ -454,23 +455,8 @@ impl Media {
     pub fn read_video(&self, frame: &mut VideoFrame, width: u32, height: u32) -> bool {
         frame.request.viewport_width = width;
         frame.request.viewport_height = height;
-        let result = self.video.read(&mut frame.request, &mut frame.bgra);
-        let result = if result < 0 {
-            frame.bgra.resize(result.unsigned_abs(), 0);
-            self.video.read(&mut frame.request, &mut frame.bgra)
-        } else {
-            result
-        };
-        if result > 0 {
-            let written = result as usize;
-            frame.bgra.truncate(written);
-            if frame.bgra.capacity() > written.saturating_mul(4).max(256 * 1024) {
-                frame.bgra.shrink_to(written);
-            }
-            true
-        } else {
-            false
-        }
+        self.video
+            .read_into_vec(&mut frame.request, &mut frame.bgra)
     }
 }
 

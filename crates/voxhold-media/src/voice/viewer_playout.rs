@@ -339,6 +339,7 @@ fn run(
     owner: ViewerOwner,
     wake: Arc<WakeSignal>,
 ) {
+    let _rt_guard = crate::rt_thread::ProAudioGuard::enter();
     let initial = audio.snapshot();
     let mut applied_revision = initial.revision;
     let mut dsp = ViewerDsp::new(initial.config);

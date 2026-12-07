@@ -432,9 +432,13 @@ fn worker(
     let frame_interval = Duration::from_secs_f64(
         1.0 / f64::from(query.fps.clamp(1, crate::publisher::MAX_SCREEN_FPS)),
     );
+    wgc.set_min_update_interval(frame_interval);
     let mut next_capture_at = Instant::now();
     let mut last_submit_at = Instant::now();
     let mut preview_throttle = PreviewThrottle::default();
+    let mut bgra_gen = 0u64;
+    let mut last_preview_gen = 0u64;
+    let mut last_preview_width = 0u32;
     let mut pending: VecDeque<(ID3D11Texture2D, i64)> = VecDeque::new();
     let mut key_pending = true;
     let mut key_submitted = false;
@@ -481,6 +485,7 @@ fn worker(
                 }
                 Ok(Some(wgc_frame)) => {
                     worked = true;
+                    bgra_gen = bgra_gen.wrapping_add(1);
                     let cached = converter.update_last_bgra(&wgc_frame.texture);
                     drop(wgc_frame);
                     if let Err(err) = cached {
@@ -490,12 +495,17 @@ fn worker(
                     }
                     if let Some(tex) = converter.last_bgra_texture() {
                         let tex_owned = tex.clone();
-                        if let Some(preview_w) = preview_throttle.poll(now, &demand) {
-                            if let Some(frame) = demand
+                        if !demand.is_enabled() {
+                            let _ = preview_throttle.poll(now, &demand);
+                            last_preview_gen = 0;
+                            last_preview_width = 0;
+                        } else if let Some(preview_w) = preview_throttle.poll(now, &demand)
+                            && let Some(frame) = demand
                                 .published_preview(converter.capture_preview(&tex_owned, preview_w))
-                            {
-                                preview.publish(frame);
-                            }
+                        {
+                            preview.publish(frame);
+                            last_preview_gen = bgra_gen;
+                            last_preview_width = preview_w;
                         }
                         if pending.len() >= INPUT_QUEUE {
                             shared
@@ -525,12 +535,23 @@ fn worker(
                 Ok(None) => {
                     if let Some(tex) = converter.last_bgra_texture() {
                         let tex_owned = tex.clone();
-                        if let Some(preview_w) = preview_throttle.poll(now, &demand) {
-                            if let Some(frame) = demand
+                        if !demand.is_enabled() {
+                            let _ = preview_throttle.poll(now, &demand);
+                            last_preview_gen = 0;
+                            last_preview_width = 0;
+                        } else if bgra_gen != 0
+                            && (bgra_gen != last_preview_gen
+                                || demand
+                                    .width()
+                                    .clamp(2, crate::screen_capture::MAX_PREVIEW_WIDTH)
+                                    != last_preview_width)
+                            && let Some(preview_w) = preview_throttle.poll(now, &demand)
+                            && let Some(frame) = demand
                                 .published_preview(converter.capture_preview(&tex_owned, preview_w))
-                            {
-                                preview.publish(frame);
-                            }
+                        {
+                            preview.publish(frame);
+                            last_preview_gen = bgra_gen;
+                            last_preview_width = preview_w;
                         }
                         let timed_keepalive = last_submit_at.elapsed() >= STATIC_KEEPALIVE;
                         if timed_keepalive && key_pending {
@@ -717,7 +738,19 @@ fn worker(
         }
 
         if !worked {
-            timer.wait(CAPTURE_WATCHDOG_POLL);
+            let mft_busy = !pending.is_empty()
+                || converter.has_in_flight_slots()
+                || (shared.counters.submitted.load(Ordering::Relaxed)
+                    > shared.counters.encoded.load(Ordering::Relaxed)
+                    && last_submit_at.elapsed() < Duration::from_millis(25));
+            if mft_busy {
+                timer.wait(CAPTURE_WATCHDOG_POLL);
+            } else {
+                let wait = next_capture_at
+                    .saturating_duration_since(Instant::now())
+                    .clamp(CAPTURE_WATCHDOG_POLL, Duration::from_millis(8));
+                timer.wait(wait);
+            }
         }
     }
 

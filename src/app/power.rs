@@ -162,7 +162,20 @@ impl Voxhold {
         clear();
         let executor = cx.background_executor().clone();
         self.power_task = Some(cx.spawn(async move |this, cx| loop {
-            executor.timer(std::time::Duration::from_millis(250)).await;
+            let interval = this
+                .upgrade()
+                .and_then(|view| {
+                    view.read_with(cx, |view, cx| {
+                        if view.power_poll_fast(cx) {
+                            std::time::Duration::from_millis(250)
+                        } else {
+                            std::time::Duration::from_millis(2_000)
+                        }
+                    })
+                    .ok()
+                })
+                .unwrap_or(std::time::Duration::from_millis(2_000));
+            executor.timer(interval).await;
             let Some(view) = this.upgrade() else {
                 break;
             };
@@ -183,6 +196,20 @@ impl Voxhold {
         self.client.is_some()
     }
 
+    fn power_poll_fast(&self, cx: &gpui::App) -> bool {
+        #[cfg(feature = "voxhold-media")]
+        {
+            self.voice
+                .as_ref()
+                .is_some_and(|panel| panel.read(cx).phase() != crate::voice_room::CallPhase::Idle)
+        }
+        #[cfg(not(feature = "voxhold-media"))]
+        {
+            let _ = cx;
+            false
+        }
+    }
+
     /// Apply one system power transition: on resume, wake the realtime
     /// reconnect loop immediately; forward suspend/resume to the active voice
     /// panel so it closes/reopens audio devices cleanly.
@@ -192,10 +219,15 @@ impl Voxhold {
                 wake.notify_one();
             }
         }
+        let mut notified = false;
         #[cfg(feature = "voxhold-media")]
         if let Some(panel) = &self.voice {
             panel.update(cx, |panel, cx| panel.power(resumed, cx));
+            cx.notify();
+            notified = true;
         }
-        cx.notify();
+        if resumed && !notified {
+            cx.notify();
+        }
     }
 }

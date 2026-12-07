@@ -201,15 +201,19 @@ impl VoicePanel {
                 self.sync_output_gain();
             }
             VoiceUpdate::Playout(stats) => {
-                let changed = self
+                let state_changed = self
                     .playout
                     .as_ref()
                     .is_none_or(|prev| prev.running != stats.running);
+                let visible_changed = self
+                    .playout
+                    .as_ref()
+                    .is_none_or(|prev| playout_display_changed(prev, &stats));
                 self.playout = Some(stats);
                 // A final `AdmFallback` report or a reopened mixer changes the
                 // playback path: keep the sent numeric gain in step.
                 self.sync_output_gain();
-                repaint = changed || self.room_painted;
+                repaint = state_changed || (self.room_painted && visible_changed);
             }
             VoiceUpdate::Ended(error) => {
                 self.handle.take();
@@ -254,7 +258,15 @@ impl VoicePanel {
     fn update_local_level(&mut self, level: f64, speaking: bool, cx: &mut Context<Self>) -> bool {
         let speaking = speaking && self.phase == CallPhase::Connected && !self.controls.muted;
         let changed = self.local_speaking != speaking;
-        let repaint = changed || (self.room_painted && (self.local_level - level).abs() > 0.04);
+        // While muted, suppress UI repaints on noisy pre-gate updates while still
+        // recording `local_level` for tests/settings transitions before `refresh_capture`.
+        let effective = if self.controls.muted { 0.0 } else { level };
+        let prev_effective = if self.controls.muted {
+            0.0
+        } else {
+            self.local_level
+        };
+        let repaint = changed || (self.room_painted && (prev_effective - effective).abs() > 0.04);
         self.local_speaking = speaking;
         self.local_level = level;
         if changed {
@@ -272,4 +284,20 @@ impl VoicePanel {
     ) -> bool {
         self.apply_update(update, window, cx)
     }
+}
+
+fn playout_display_changed(
+    prev: &voxhold_media::mixer::PlayoutStats,
+    next: &voxhold_media::mixer::PlayoutStats,
+) -> bool {
+    prev.running != next.running
+        || prev.phase != next.phase
+        || prev.underruns != next.underruns
+        || prev.dropped != next.dropped
+        || prev.limited_blocks != next.limited_blocks
+        || prev.limiter_releases != next.limiter_releases
+        || prev.reconnects != next.reconnects
+        || prev.latency_ms != next.latency_ms
+        || (f64::from(prev.level) - f64::from(next.level)).abs() >= 0.005
+        || prev.p95_micros.abs_diff(next.p95_micros) >= 20
 }

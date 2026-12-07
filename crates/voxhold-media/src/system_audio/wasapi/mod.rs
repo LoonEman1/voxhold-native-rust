@@ -654,6 +654,7 @@ fn map_capture_error(error: windows::core::Error) -> Failure {
 /// One capture session. It reports how it ended; the retry policy in
 /// [`retry`] decides whether the session proved itself stable.
 fn capture(shared: &Shared, opened: &Opened) -> SessionEnd {
+    let _rt_guard = crate::rt_thread::ProAudioGuard::enter();
     // A fresh converter for every client: a reopen starts a new time axis, and
     // the old fractional position must not leak into a different device.
     let mut converter = Converter::new(opened.format);

@@ -95,6 +95,35 @@ fn device_ids_resolve_exactly_then_by_name() {
 }
 
 #[test]
+fn output_endpoint_guid_resolves_for_cues_and_tones() {
+    let devices = vec![
+        (
+            0,
+            "Headphones".to_owned(),
+            Some("{0.0.0.00000000}.{11111111-1111-1111-1111-111111111111}".to_owned()),
+        ),
+        (
+            2,
+            "VoiceMeeter Input".to_owned(),
+            Some("{0.0.0.00000000}.{22222222-2222-2222-2222-222222222222}".to_owned()),
+        ),
+    ];
+    assert_eq!(
+        resolve_output_device(
+            "{0.0.0.00000000}.{11111111-1111-1111-1111-111111111111}",
+            &devices
+        ),
+        Some(0)
+    );
+    assert_eq!(
+        resolve_output_device("0:VoiceMeeter Input", &devices),
+        Some(2)
+    );
+    assert_eq!(resolve_output_device("", &devices), Some(WAVE_MAPPER));
+    assert_eq!(resolve_output_device("missing-guid", &devices), None);
+}
+
+#[test]
 fn a_pending_cue_is_replaced_and_drop_cannot_be_revived() {
     let player = CuePlayer::detached();
     let first = join_cue();

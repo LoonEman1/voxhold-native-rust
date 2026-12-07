@@ -45,18 +45,19 @@ pub(crate) fn is_minimized(window: &Window) -> bool {
     }
 }
 
-/// `IsIconic` for one raw window handle. A null handle is not a window and
-/// answers `false`.
+/// Whether the platform window is minimized or hidden to tray (`!IsWindowVisible`).
 #[cfg(windows)]
 fn is_iconic(hwnd: isize) -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::IsIconic;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindowVisible};
     if hwnd == 0 {
         return false;
     }
-    // SAFETY: `IsIconic` only reads the state of the handle it is given. The
-    // handle comes from the live GPUI window, and a stale one makes the call
-    // answer `false` rather than touch memory in this process.
-    unsafe { IsIconic(hwnd as *mut core::ffi::c_void) != 0 }
+    // SAFETY: `IsIconic` and `IsWindowVisible` only query state of the live
+    // HWND; a null handle returns `false` above.
+    unsafe {
+        let raw = hwnd as *mut core::ffi::c_void;
+        IsIconic(raw) != 0 || IsWindowVisible(raw) == 0
+    }
 }
 
 #[cfg(all(test, windows))]

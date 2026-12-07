@@ -805,6 +805,7 @@ fn run(
     mut epochs: EpochTable,
     wake: Arc<WakeSignal>,
 ) {
+    let _rt_guard = crate::rt_thread::ProAudioGuard::enter();
     let mut mixer = Mixer::default();
     let mut pool = SourcePool::default();
     let mut block = vec![0_i16; BLOCK_SAMPLES];

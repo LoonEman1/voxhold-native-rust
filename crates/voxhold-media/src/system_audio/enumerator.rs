@@ -37,29 +37,57 @@ pub(crate) struct RawSession {
 }
 
 /// Verified re-output executable basenames. This is a small, documented known
-/// list for FxSound and the Voicemeeter family, not a universal virtual-mixer
-/// detector. A readable image that is not in this list is still classified as
-/// [`SessionRole::Original`]; an unrecognized mixer therefore remains a
-/// limitation that needs live diagnosis or a window share. Only an unreadable
+/// list for FxSound, the Voicemeeter family, virtual cables/routers and Windows
+/// audio-routing hosts (`audiodg`/`svchost` used by "Listen to this device"),
+/// not a universal virtual-mixer detector. A readable image that is not in this
+/// list is still classified as [`SessionRole::Original`]; only an unreadable
 /// image is [`SessionRole::Unknown`] and makes the plan unconfirmed.
 const KNOWN_REOUTPUT_IMAGES: &[&str] = &[
     "fxsound",
+    "fxsoundservice",
+    "dfx",
+    "dfxsharedapp64",
+    "dfxsharedapp32",
     "voicemeeter",
+    "voicemeeterx64",
     "voicemeeter8",
     "voicemeeter8x64",
     "voicemeeter_x64",
     "voicemeeterpro",
+    "voicemeeterprox64",
     "voicemeeterpro_x64",
     "steelseriessonar",
+    "steelseriessonarsvc",
     "sonar",
     "steelseriesgg",
+    "steelseriesggclient",
     "wavelink",
     "wavelinkse",
     "vbmatrix",
+    "vbmatrixx64",
+    "vbmatrix_x64",
+    "vbanreceptor",
+    "vbantalkie",
+    "vban2talkie",
     "audiorepeater",
     "audiorepeater_ks",
     "audiorepeater_mme",
+    "audiorepeater_wdm",
     "vac",
+    "audiorouter",
+    "audiodg",
+    "svchost",
+    "obs64",
+    "obs32",
+    "rzthxhelper",
+    "razerappengine",
+    "nahimicservice",
+    "nahimic3",
+    "nahimicsvc64",
+    "nahimicsvc32",
+    "sonicstudio3",
+    "ss3svc64",
+    "ss3svc32",
 ];
 
 /// Normalize an executable path or basename for the known list: only the last
@@ -73,10 +101,13 @@ pub(crate) fn normalized_image_basename(name: &str) -> String {
 }
 
 /// Whether the readable image basename is one of the verified re-output
-/// executables in [`KNOWN_REOUTPUT_IMAGES`].
+/// executables in [`KNOWN_REOUTPUT_IMAGES`] or known VB-Audio mixer prefixes.
 pub(crate) fn is_known_reoutput_image(name: &str) -> bool {
     let normalized = normalized_image_basename(name);
     KNOWN_REOUTPUT_IMAGES.contains(&normalized.as_str())
+        || normalized.starts_with("voicemeeter")
+        || normalized.starts_with("vbmatrix")
+        || normalized.starts_with("audiorepeater")
 }
 
 /// Verified origin mapping. Known re-output images are marked explicitly and
@@ -335,14 +366,23 @@ mod tests {
         for image in [
             "FxSound.exe",
             "C:\\Program Files\\Voicemeeter\\voicemeeter.exe",
+            "voicemeeterx64.exe",
+            "voicemeeterprox64.exe",
             "VOICEMEETER8X64.EXE",
             "VOICEMEETER8.EXE",
             "voicemeeter_x64.exe",
             "voicemeeterpro.exe",
             "voicemeeterpro_x64.exe",
+            "vbmatrixx64.exe",
+            "vbmatrix_x64.exe",
             "SteelSeriesSonar.exe",
             "WaveLink.exe",
             "audiorepeater_ks.exe",
+            "audiorepeater_wdm.exe",
+            "audiodg.exe",
+            "svchost.exe",
+            "dfx.exe",
+            "obs64.exe",
         ] {
             assert!(is_known_reoutput_image(image), "{image}");
         }
@@ -352,6 +392,74 @@ mod tests {
             normalized_image_basename("C:\\Users\\alice\\FxSound.EXE"),
             "fxsound"
         );
+    }
+
+    #[test]
+    fn listen_to_this_device_and_64bit_voicemeeter_sessions_are_marked_reoutput() {
+        let mut audiodg = raw(410, 10);
+        audiodg.image_name = Some("C:\\Windows\\System32\\audiodg.exe".into());
+        audiodg.endpoint_id = "physical-headphones".into();
+        let mut svchost = raw(411, 11);
+        svchost.image_name = Some("svchost.exe".into());
+        svchost.endpoint_id = "physical-headphones".into();
+        let mut vm_x64 = raw(412, 12);
+        vm_x64.image_name = Some("voicemeeterx64.exe".into());
+        let mut vm_pro_x64 = raw(413, 13);
+        vm_pro_x64.image_name = Some("voicemeeterprox64.exe".into());
+        let mut game = raw(414, 14);
+        game.image_name = Some("game.exe".into());
+        let tree = ProcessTree::new([
+            ProcessNode {
+                pid: 410,
+                parent: 0,
+                image_name: Some("audiodg.exe".into()),
+                creation_time: Some(10),
+            },
+            ProcessNode {
+                pid: 411,
+                parent: 0,
+                image_name: Some("svchost.exe".into()),
+                creation_time: Some(11),
+            },
+            ProcessNode {
+                pid: 412,
+                parent: 0,
+                image_name: Some("voicemeeterx64.exe".into()),
+                creation_time: Some(12),
+            },
+            ProcessNode {
+                pid: 413,
+                parent: 0,
+                image_name: Some("voicemeeterprox64.exe".into()),
+                creation_time: Some(13),
+            },
+            ProcessNode {
+                pid: 414,
+                parent: 0,
+                image_name: Some("game.exe".into()),
+                creation_time: Some(14),
+            },
+        ]);
+        let raws = [audiodg, svchost, vm_x64, vm_pro_x64, game];
+        let roles = RoleMap::from_raw_sessions(&raws, &tree);
+        assert_eq!(roles.role(10), SessionRole::Reoutput);
+        assert_eq!(roles.role(11), SessionRole::Reoutput);
+        assert_eq!(roles.role(12), SessionRole::Reoutput);
+        assert_eq!(roles.role(13), SessionRole::Reoutput);
+        assert_eq!(roles.role(14), SessionRole::Original);
+
+        let snapshots: Vec<_> = raws.iter().map(|r| snapshot(r, &tree, &roles)).collect();
+        let plan = crate::system_audio::plan::plan_monitor_capture(
+            &snapshots,
+            &tree,
+            414_000,
+            Some("voxhold-native-rust.exe"),
+        );
+        assert_eq!(plan.roots, vec![414]);
+        assert!(plan.excluded_roots.contains(&410));
+        assert!(plan.excluded_roots.contains(&411));
+        assert!(plan.excluded_roots.contains(&412));
+        assert!(plan.excluded_roots.contains(&413));
     }
 
     #[test]

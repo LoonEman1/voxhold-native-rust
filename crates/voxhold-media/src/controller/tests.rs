@@ -519,3 +519,40 @@ fn reset_transport_clears_stale_tracks_and_untagged_error_while_joined_is_ignore
     assert!(controller.tracks.is_empty());
     assert!(controller.speaking.is_empty());
 }
+
+#[test]
+fn renegotiated_offer_mutes_tracks_dropped_from_owners() {
+    let mut controller = VoiceController::new(1, 2, Controls::default(), false);
+    controller.joined = true;
+    controller.participants = vec![Participant {
+        connection_id: "alice".into(),
+        user_id: 7,
+        ..Participant::default()
+    }];
+    controller.owners.insert("0".into(), "alice".into());
+    controller.media_event(Event::Track {
+        track_id: "track-old".into(),
+        stream_id: None,
+        mid: Some("0".into()),
+    });
+    assert!(controller.tracks.contains_key("track-old"));
+
+    let offer_without_mid0 = "v=0\r\no=- 1 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=inactive\r\n";
+    let actions = controller.on_signal_with_id(
+        "voice.webrtc_offer",
+        "",
+        &json!({"sdp": offer_without_mid0}),
+    );
+    assert!(!controller.tracks.contains_key("track-old"));
+    assert!(
+        actions.iter().any(|action| matches!(
+            action,
+            Action::Media(Command::Volume {
+                track_id,
+                gain,
+                muted: true
+            }) if track_id == "track-old" && *gain == 0.0
+        )),
+        "dropped track must be explicitly muted on renegotiation: {actions:?}"
+    );
+}

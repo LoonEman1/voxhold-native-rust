@@ -38,9 +38,10 @@ use crate::{
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: u32 = 1;
 pub const BLOCK: usize = (SAMPLE_RATE / 100) as usize;
-/// Six 10 ms buffers are queued in the driver. They are only readiness: the
-/// 10 ms output cadence belongs to [`timeline::PcmJitter`].
-const BUFFERS: usize = 6;
+/// Sixteen 10 ms buffers (160 ms kernel DMA headroom) keep `waveIn` from dropping
+/// hardware samples during OS scheduler stalls while adding zero steady-state
+/// latency; the 10 ms output cadence belongs to [`timeline::PcmJitter`].
+const BUFFERS: usize = 16;
 const LEVEL_INTERVAL: u32 = 5;
 
 mod timeline;
@@ -216,14 +217,13 @@ impl BlockProcessor {
             self.muted = params.muted;
         }
         if params.muted {
-            let level = dsp::meter_level(block);
             self.gate.reset();
             // Drop APM state while muted so pre-mute speech energy cannot leak
             // out of internal filter buffers when unmuting later.
             self.apm = None;
             self.key = None;
             dsp::silence(block);
-            return (level, true);
+            return (0.0, true);
         }
         let wanted = ProcessingKey::from_params(&params);
         if self.key.as_ref() != Some(&wanted) {
@@ -378,6 +378,7 @@ fn capture_loop(
     failed: Arc<AtomicBool>,
     shared: Arc<SharedStats>,
 ) {
+    let _rt_guard = crate::rt_thread::ProAudioGuard::enter();
     let mut processor = BlockProcessor::default();
     let mut jitter = PcmJitter::new();
     let mut block = [0_i16; BLOCK];

@@ -155,6 +155,26 @@ pub fn resolve_device(id: &str, devices: &[(u32, String)]) -> Option<u32> {
         .map(|(index, _)| *index)
 }
 
+/// Resolve an output preference against `(winmm_index, winmm_name, endpoint_id)`.
+/// Modern settings save Core Audio endpoint GUIDs; match them exactly before
+/// falling back to legacy `"index:name"` / bare name lookup.
+pub fn resolve_output_device(id: &str, devices: &[(u32, String, Option<String>)]) -> Option<u32> {
+    if id.is_empty() {
+        return Some(WAVE_MAPPER);
+    }
+    if let Some((index, _, _)) = devices
+        .iter()
+        .find(|(_, _, endpoint)| endpoint.as_deref() == Some(id))
+    {
+        return Some(*index);
+    }
+    let names: Vec<(u32, String)> = devices
+        .iter()
+        .map(|(index, name, _)| (*index, name.clone()))
+        .collect();
+    resolve_device(id, &names)
+}
+
 /// Endpoint ids do not contain the WinMM display name. Resolve them only when
 /// one current input has that name; two identical microphones are ambiguous.
 pub fn unique_index_by_name(name: &str, devices: &[(u32, String)]) -> Option<u32> {
@@ -477,6 +497,13 @@ mod windows {
         devices
     }
 
+    pub(super) fn output_devices_with_endpoints() -> Vec<(u32, String, Option<String>)> {
+        output_devices()
+            .into_iter()
+            .map(|(index, name)| (index, name, crate::devices::output_endpoint_id(index)))
+            .collect()
+    }
+
     struct Opened {
         handle: usize,
         rate: u32,
@@ -660,8 +687,8 @@ mod windows {
     /// completion; a stop request (player dropped) resets the device and returns
     /// within one poll tick. Errors stay silent because a cue is optional.
     pub(super) fn play_cue(job: &CueJob, stop: &AtomicBool) {
-        let devices = output_devices();
-        let Some(device) = resolve_device(&job.device, &devices) else {
+        let devices = output_devices_with_endpoints();
+        let Some(device) = resolve_output_device(&job.device, &devices) else {
             return;
         };
         let _ = play_cue_device(device, &job.spec, job.volume, stop);
@@ -806,8 +833,8 @@ pub fn start_level(_device_id: &str) -> Result<LevelPreview, String> {
 /// Play the Go interface tone on the selected WinMM output and wait 350 ms.
 #[cfg(windows)]
 pub fn play_tone(device_id: &str, volume: i64) -> Result<(), String> {
-    let devices = windows::output_devices();
-    let Some(device) = resolve_device(device_id, &devices) else {
+    let devices = windows::output_devices_with_endpoints();
+    let Some(device) = resolve_output_device(device_id, &devices) else {
         return Err(UNAVAILABLE_DEVICE.into());
     };
     windows::play_tone_device(device, volume)

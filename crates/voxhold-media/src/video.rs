@@ -43,10 +43,37 @@ struct Frame {
 }
 
 #[derive(Default)]
+struct Nv12Scratch {
+    width: u32,
+    height: u32,
+    y_stride: u32,
+    uv_stride: u32,
+    y: Vec<u8>,
+    uv: Vec<u8>,
+}
+
+impl Nv12Scratch {
+    fn prepare(&mut self, width: u32, height: u32) {
+        if self.width == width && self.height == height {
+            return;
+        }
+        self.width = width;
+        self.height = height;
+        self.y_stride = width;
+        self.uv_stride = width.div_ceil(2) * 2;
+        let y_len = self.y_stride.saturating_mul(height) as usize;
+        let uv_len = self.uv_stride.saturating_mul(height.div_ceil(2)) as usize;
+        self.y.resize(y_len, 0);
+        self.uv.resize(uv_len, 0);
+    }
+}
+
+#[derive(Default)]
 pub struct VideoStore {
     next_sequence: AtomicU64,
     latest: Mutex<Option<Arc<Frame>>>,
     scratch: Mutex<Option<I420Buffer>>,
+    nv12_scratch: Mutex<Nv12Scratch>,
     /// Test-only: number of pictures actually scaled and converted. A skipped
     /// identity (same sequence and size, or no frame) does not count.
     #[cfg(test)]
@@ -75,10 +102,53 @@ impl VideoStore {
         self.scratch.lock().unwrap().take();
     }
 
+    #[cfg(test)]
     pub fn read(&self, request: &mut VideoRead, output: &mut [u8]) -> isize {
         let Some(frame) = self.latest.lock().unwrap().clone() else {
             return 0;
         };
+        self.convert_frame(&frame, request, output)
+    }
+
+    /// Single-lock read into a growable BGRA buffer, avoiding the duplicate
+    /// mutex lock and size-probe pass when `output` starts empty after swap.
+    pub fn read_into_vec(&self, request: &mut VideoRead, output: &mut Vec<u8>) -> bool {
+        let Some(frame) = self.latest.lock().unwrap().clone() else {
+            return false;
+        };
+        let source = &frame.video.buffer;
+        let (width, height) = fit(
+            source.width(),
+            source.height(),
+            request.viewport_width,
+            request.viewport_height,
+        );
+        if width == 0
+            || height == 0
+            || (request.sequence == frame.sequence
+                && request.width == width
+                && request.height == height)
+        {
+            return false;
+        }
+        let len = (width * height * 4) as usize;
+        if output.len() < len {
+            output.resize(len, 0);
+        }
+        let written = self.convert_frame(&frame, request, &mut output[..len]);
+        if written > 0 {
+            let written = written as usize;
+            output.truncate(written);
+            if output.capacity() > written.saturating_mul(4).max(256 * 1024) {
+                output.shrink_to(written);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn convert_frame(&self, frame: &Frame, request: &mut VideoRead, output: &mut [u8]) -> isize {
         let source = &frame.video.buffer;
         let (width, height) = fit(
             source.width(),
@@ -108,6 +178,22 @@ impl VideoStore {
                 let converted = source.to_i420();
                 bgra(&converted, output, width, height);
             }
+        } else if let Some(nv12) = source.as_nv12() {
+            let mut scratch = self.nv12_scratch.lock().unwrap();
+            scratch.prepare(width, height);
+            if !scale_nv12(nv12, &mut scratch) {
+                return 0;
+            }
+            nv12_to_argb(
+                &scratch.y,
+                scratch.y_stride,
+                &scratch.uv,
+                scratch.uv_stride,
+                output,
+                width * 4,
+                width as i32,
+                height as i32,
+            );
         } else {
             let converted;
             let source = if let Some(buffer) = source.as_i420() {
@@ -229,6 +315,43 @@ unsafe extern "C" {
         output_height: i32,
         filter: i32,
     ) -> i32;
+    fn NV12Scale(
+        src_y: *const u8,
+        src_stride_y: i32,
+        src_uv: *const u8,
+        src_stride_uv: i32,
+        src_width: i32,
+        src_height: i32,
+        dst_y: *mut u8,
+        dst_stride_y: i32,
+        dst_uv: *mut u8,
+        dst_stride_uv: i32,
+        dst_width: i32,
+        dst_height: i32,
+        filter: i32,
+    ) -> i32;
+}
+
+fn scale_nv12(source: &NV12Buffer, output: &mut Nv12Scratch) -> bool {
+    let (sy, suv) = source.strides();
+    let (src_y, src_uv) = source.data();
+    unsafe {
+        NV12Scale(
+            src_y.as_ptr(),
+            sy as i32,
+            src_uv.as_ptr(),
+            suv as i32,
+            source.width() as i32,
+            source.height() as i32,
+            output.y.as_mut_ptr(),
+            output.y_stride as i32,
+            output.uv.as_mut_ptr(),
+            output.uv_stride as i32,
+            output.width as i32,
+            output.height as i32,
+            2, // kFilterBilinear
+        ) == 0
+    }
 }
 
 fn scale_i420(source: &I420Buffer, output: &mut I420Buffer) -> bool {
@@ -474,5 +597,114 @@ mod tests {
         // A second read at the same viewport and sequence is a no-op, so the
         // UI settles after the repaint instead of forcing another frame.
         assert_eq!(store.read(&mut request, &mut output), 0);
+    }
+
+    #[test]
+    fn nv12_downscales_directly_via_nv12_scale_and_single_lock_read_into_vec() {
+        let store = VideoStore::default();
+        let mut nv12 = NV12Buffer::new(16, 8);
+        let (sy, suv) = nv12.strides();
+        let (y, uv) = nv12.data_mut();
+        for row in 0..8usize {
+            let luma = if row < 4 { RED.0 } else { BLUE.0 };
+            for col in 0..16usize {
+                y[row * sy as usize + col] = luma;
+            }
+        }
+        for row in 0..4usize {
+            let (u_val, v_val) = if row < 2 {
+                (RED.1, RED.2)
+            } else {
+                (BLUE.1, BLUE.2)
+            };
+            for col in 0..8usize {
+                uv[row * suv as usize + col * 2] = u_val;
+                uv[row * suv as usize + col * 2 + 1] = v_val;
+            }
+        }
+        assert!(store.publish(libwebrtc::video_frame::VideoFrame::new(
+            libwebrtc::video_frame::VideoRotation::VideoRotation0,
+            Box::new(nv12) as Box<dyn VideoBuffer>,
+        )));
+
+        let mut request = VideoRead {
+            viewport_width: 8,
+            viewport_height: 4,
+            ..VideoRead::default()
+        };
+        let mut output = Vec::new();
+        assert!(store.read_into_vec(&mut request, &mut output));
+        assert_eq!((request.width, request.height), (8, 4));
+        assert_eq!(output.len(), 8 * 4 * 4);
+        assert_eq!(store.conversions(), 1);
+        // Top row must stay red (`R > 250`, `B < 4`), bottom row blue (`B > 250`, `R < 4`).
+        assert!(
+            output[2] > 250 && output[0] < 4,
+            "top red: {:?}",
+            &output[..4]
+        );
+        let bottom = 3 * 8 * 4;
+        assert!(
+            output[bottom] > 250 && output[bottom + 2] < 4,
+            "bottom blue: {:?}",
+            &output[bottom..bottom + 4]
+        );
+        // Repeat with unchanged sequence and viewport does not re-convert.
+        assert!(!store.read_into_vec(&mut request, &mut output));
+        assert_eq!(store.conversions(), 1);
+    }
+
+    #[test]
+    #[ignore = "micro-benchmark run explicitly with --ignored --nocapture"]
+    fn bench_nv12_direct_scale_vs_legacy_i420_path() {
+        use libwebrtc::video_frame::native::VideoFrameBufferExt;
+
+        let mut src_nv12 = NV12Buffer::new(1920, 1080);
+        let (_sy, _suv) = src_nv12.strides();
+        let (y, uv) = src_nv12.data_mut();
+        y.fill(81);
+        for chunk in uv.chunks_exact_mut(2) {
+            chunk[0] = 90;
+            chunk[1] = 240;
+        }
+
+        let iters = 100usize;
+        let dst_w = 1280u32;
+        let dst_h = 720u32;
+        let mut out_bgra = vec![0u8; (dst_w * dst_h * 4) as usize];
+
+        // Legacy path: NV12 -> I420 (C++ alloc ~3.11 MB) + I420Scale + i420_to_argb
+        let mut scaled_i420 = I420Buffer::new(dst_w, dst_h);
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            let tmp = src_nv12.to_i420();
+            assert!(scale_i420(&tmp, &mut scaled_i420));
+            bgra(&scaled_i420, &mut out_bgra, dst_w, dst_h);
+        }
+        let legacy_us = t0.elapsed().as_micros() / iters as u128;
+
+        // New path: direct libyuv NV12Scale into reusable scratch + nv12_to_argb
+        let mut nv12_scratch = Nv12Scratch::default();
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            nv12_scratch.prepare(dst_w, dst_h);
+            assert!(scale_nv12(&src_nv12, &mut nv12_scratch));
+            nv12_to_argb(
+                &nv12_scratch.y,
+                nv12_scratch.y_stride,
+                &nv12_scratch.uv,
+                nv12_scratch.uv_stride,
+                &mut out_bgra,
+                dst_w * 4,
+                dst_w as i32,
+                dst_h as i32,
+            );
+        }
+        let direct_us = t1.elapsed().as_micros() / iters as u128;
+
+        println!(
+            "1080p->720p NV12->BGRA avg over {iters} iters: legacy={legacy_us} us/frame (~3.11 MB temp I420/frame), direct={direct_us} us/frame (0 B steady-state temp)"
+        );
+        assert!(direct_us > 0);
     }
 }

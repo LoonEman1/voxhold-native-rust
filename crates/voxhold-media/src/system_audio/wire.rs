@@ -86,6 +86,12 @@ pub(crate) struct SystemPlatform;
 
 impl AudioPlatform for SystemPlatform {
     fn open_scope(&self, scope: CaptureScope) -> Result<Box<dyn AudioProducer>, String> {
+        #[cfg(windows)]
+        if let CaptureScope::Process { pid } = scope {
+            let tree = super::enumerator::fresh_process_tree()?;
+            let local_image = super::enumerator::local_image_name();
+            validate_window_capture_pid(pid, &tree, std::process::id(), local_image.as_deref())?;
+        }
         SystemAudio::start(scope).map(|capture| Box::new(capture) as Box<dyn AudioProducer>)
     }
 
@@ -96,6 +102,70 @@ impl AudioPlatform for SystemPlatform {
     fn preflight_monitor(&self, cancelled: &AtomicBool) -> Result<String, String> {
         preflight_monitor_plan(cancelled)
     }
+}
+
+/// Reject window process-loopback targets that belong to Voxhold, to a known
+/// virtual mixer re-output, or whose process subtree contains Voxhold/mixer
+/// (for example a browser/launcher that started Voxhold).
+pub(crate) fn validate_window_capture_pid(
+    pid: u32,
+    tree: &super::process_tree::ProcessTree,
+    local_pid: u32,
+    local_image: Option<&str>,
+) -> Result<(), String> {
+    use super::process_tree::{Ancestry, image_name};
+
+    if pid == 0 {
+        return Err("Процесс выбранного окна не определён.".into());
+    }
+    let local_image = local_image.map(image_name).filter(|name| !name.is_empty());
+    let is_voxhold_pid = |candidate: u32| {
+        (local_pid != 0 && candidate == local_pid)
+            || local_image.is_some_and(|local| {
+                tree.image_name(candidate)
+                    .is_some_and(|img| img.eq_ignore_ascii_case(local))
+            })
+    };
+    let is_reoutput_pid = |candidate: u32| {
+        tree.image_name(candidate)
+            .is_some_and(super::enumerator::is_known_reoutput_image)
+    };
+
+    if is_voxhold_pid(pid) {
+        return Err(
+            "Выбранное окно принадлежит Voxhold; захват его звука приведёт к эху собеседников."
+                .into(),
+        );
+    }
+    if is_reoutput_pid(pid) {
+        return Err(
+            "Выбранное окно принадлежит виртуальному аудиомикшеру; захват его звука продублирует голоса собеседников."
+                .into(),
+        );
+    }
+    for candidate in tree.pids() {
+        if candidate == pid {
+            continue;
+        }
+        if tree.subtree_relation(pid, candidate) == Ancestry::Descendant
+            && (is_voxhold_pid(candidate) || is_reoutput_pid(candidate))
+        {
+            return Err(
+                "Дерево процессов выбранного окна включает Voxhold или виртуальный микшер; захват звука отклонён для защиты от эха."
+                    .into(),
+            );
+        }
+    }
+    if local_pid != 0
+        && tree.node(pid).is_some()
+        && tree.node(local_pid).is_some()
+        && tree.subtree_relation(pid, local_pid) == Ancestry::Unknown
+    {
+        return Err(
+            "Не удалось подтвердить изоляцию дерева процессов выбранного окна от Voxhold.".into(),
+        );
+    }
+    Ok(())
 }
 
 /// A plan resolved from one snapshot. Root sessions are kept for the factory's

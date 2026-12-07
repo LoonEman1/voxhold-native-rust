@@ -173,6 +173,19 @@ impl VoicePanel {
         }
     }
 
+    /// Window was hidden to tray: release PTT and clear GPU/preview demand.
+    pub(crate) fn on_window_hidden(&mut self, window: &Window) {
+        self.window_activation(false);
+        self.sync_screen_preview_demand(window);
+    }
+
+    /// Window was restored from tray: resume player/preview wakes when visible.
+    pub(crate) fn on_window_shown(&mut self, active: bool, window: &Window) {
+        self.window_activation(active);
+        self.sync_screen_preview_demand(window);
+        self.wake.notify_one();
+    }
+
     /// One poll, serialized by the GPUI entity update. The event task, the
     /// clock and the frame deadline all call this; no two polls run at once
     /// on the UI thread, so one update is applied and one picture taken.

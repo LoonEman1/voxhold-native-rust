@@ -114,6 +114,113 @@ mod windows {
         (!id.is_empty()).then_some(id)
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct PropertyKey {
+        fmtid: windows::core::GUID,
+        pid: u32,
+    }
+
+    const PKEY_DEVICE_FRIENDLY_NAME: PropertyKey = PropertyKey {
+        fmtid: windows::core::GUID::from_u128(0xa45c_254e_df1c_4efd_8020_67d1_46a8_50e0),
+        pid: 14,
+    };
+
+    #[windows::core::interface("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99")]
+    unsafe trait IPropertyStoreMinimal: windows::core::IUnknown {
+        fn get_count(&self, props: *mut u32) -> windows::core::HRESULT;
+        fn get_at(&self, index: u32, key: *mut PropertyKey) -> windows::core::HRESULT;
+        fn get_value(
+            &self,
+            key: *const PropertyKey,
+            value: *mut windows::Win32::System::Com::StructuredStorage::PROPVARIANT,
+        ) -> windows::core::HRESULT;
+    }
+
+    /// Read untruncated Core Audio friendly names keyed by `IMMDevice::GetId()`.
+    /// WinMM caps truncate virtual mixer labels at 31 UTF-16 code units, which
+    /// makes `VoiceMeeter Input` / `AUX` / `VAIO3` indistinguishable on Russian Windows.
+    fn friendly_names_by_endpoint() -> std::collections::HashMap<String, String> {
+        use std::collections::HashMap;
+        use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+        use windows::Win32::Media::Audio::{
+            DEVICE_STATE_ACTIVE, IMMDeviceEnumerator, MMDeviceEnumerator, eAll,
+        };
+        use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
+        use windows::Win32::System::Com::{
+            CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+            CoUninitialize,
+        };
+        use windows::Win32::System::Variant::VT_LPWSTR;
+        use windows::core::Interface;
+
+        let mut names = HashMap::new();
+        unsafe {
+            let co = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let uninit = co.is_ok();
+            if co.is_err() && co != RPC_E_CHANGED_MODE {
+                return names;
+            }
+            let _ = (|| -> windows::core::Result<()> {
+                let enumerator: IMMDeviceEnumerator =
+                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+                let collection = enumerator.EnumAudioEndpoints(eAll, DEVICE_STATE_ACTIVE)?;
+                let count = collection.GetCount()?;
+                for idx in 0..count {
+                    let Ok(device) = collection.Item(idx) else {
+                        continue;
+                    };
+                    let Ok(id_pwstr) = device.GetId() else {
+                        continue;
+                    };
+                    let endpoint_id = id_pwstr.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(id_pwstr.0 as *const core::ffi::c_void));
+                    if endpoint_id.is_empty() {
+                        continue;
+                    }
+                    // IMMDevice vtable[4] = OpenPropertyStore(STGM_READ=0, ppProperties)
+                    type OpenPropertyStoreFn = unsafe extern "system" fn(
+                        *mut core::ffi::c_void,
+                        u32,
+                        *mut *mut core::ffi::c_void,
+                    )
+                        -> windows::core::HRESULT;
+                    let raw = device.as_raw();
+                    let vtbl = *(raw as *const *const usize);
+                    let open_store: OpenPropertyStoreFn =
+                        std::mem::transmute::<usize, OpenPropertyStoreFn>(*vtbl.add(4));
+                    let mut store_raw: *mut core::ffi::c_void = core::ptr::null_mut();
+                    if open_store(raw, 0, &mut store_raw).is_err() || store_raw.is_null() {
+                        continue;
+                    }
+                    let store = IPropertyStoreMinimal::from_raw(store_raw);
+                    let mut prop = PROPVARIANT::default();
+                    if store
+                        .get_value(&PKEY_DEVICE_FRIENDLY_NAME, &mut prop)
+                        .is_ok()
+                    {
+                        if prop.Anonymous.Anonymous.vt == VT_LPWSTR {
+                            let pwsz = prop.Anonymous.Anonymous.Anonymous.pwszVal;
+                            if !pwsz.is_null() {
+                                if let Ok(friendly) = pwsz.to_string() {
+                                    if !friendly.is_empty() {
+                                        names.insert(endpoint_id, friendly);
+                                    }
+                                }
+                            }
+                        }
+                        let _ = PropVariantClear(&mut prop);
+                    }
+                }
+                Ok(())
+            })();
+            if uninit {
+                CoUninitialize();
+            }
+        }
+        names
+    }
+
     /// Stable Core Audio endpoint id for a WinMM output index. The ADM exposes
     /// this same value as `playout_device_guid`; the saved output preference
     /// must use it because WinMM indexes are reused and reordered.
@@ -183,10 +290,16 @@ mod windows {
     /// interface id from settings written before the switch to the endpoint
     /// id.
     pub fn endpoint_name(id: &str) -> Option<String> {
+        let friendly = friendly_names_by_endpoint();
+        if let Some(name) = friendly.get(id) {
+            return Some(name.clone());
+        }
         for index in 0..unsafe { waveInGetNumDevs() } {
-            if endpoint_id(index).as_deref() == Some(id)
-                || legacy_interface_id(index).as_deref() == Some(id)
-            {
+            let ep = endpoint_id(index);
+            if ep.as_deref() == Some(id) || legacy_interface_id(index).as_deref() == Some(id) {
+                if let Some(name) = ep.as_deref().and_then(|eid| friendly.get(eid)) {
+                    return Some(name.clone());
+                }
                 let mut caps: WaveInCaps = unsafe { zeroed() };
                 if unsafe {
                     waveInGetDevCapsW(index as usize, &mut caps, size_of::<WaveInCaps>() as u32)
@@ -202,14 +315,21 @@ mod windows {
         String::from_utf16_lossy(&name[..name.iter().position(|c| *c == 0).unwrap_or(name.len())])
     }
     pub fn list() -> Vec<AudioDevice> {
+        let friendly = friendly_names_by_endpoint();
         let mut devices = Vec::new();
         unsafe {
             for index in 0..waveInGetNumDevs() {
                 let mut caps: WaveInCaps = zeroed();
                 if waveInGetDevCapsW(index as usize, &mut caps, size_of::<WaveInCaps>() as u32) == 0
                 {
-                    let name = label(&caps.name);
-                    let id = endpoint_id(index).unwrap_or_else(|| format!("{index}:{name}"));
+                    let winmm_name = label(&caps.name);
+                    let ep = endpoint_id(index);
+                    let name = ep
+                        .as_deref()
+                        .and_then(|eid| friendly.get(eid))
+                        .cloned()
+                        .unwrap_or_else(|| winmm_name.clone());
+                    let id = ep.unwrap_or_else(|| format!("{index}:{winmm_name}"));
                     devices.push(AudioDevice {
                         id,
                         name,
@@ -222,8 +342,14 @@ mod windows {
                 if waveOutGetDevCapsW(index as usize, &mut caps, size_of::<WaveOutCaps>() as u32)
                     == 0
                 {
-                    let name = label(&caps.name);
-                    let id = output_endpoint_id(index).unwrap_or_else(|| format!("{index}:{name}"));
+                    let winmm_name = label(&caps.name);
+                    let ep = output_endpoint_id(index);
+                    let name = ep
+                        .as_deref()
+                        .and_then(|eid| friendly.get(eid))
+                        .cloned()
+                        .unwrap_or_else(|| winmm_name.clone());
+                    let id = ep.unwrap_or_else(|| format!("{index}:{winmm_name}"));
                     devices.push(AudioDevice {
                         id,
                         name,

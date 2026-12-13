@@ -980,6 +980,11 @@ impl Voxhold {
         if !self.auth.status.is_empty() || self.tray_close_blocked {
             root = root.child(self.auth_error_row(l.error, cx));
         }
+        if let Some(banner) =
+            self.render_auth_update_banner_slot(l.card.x, l.card.bottom(), l.card.w, vh, cx)
+        {
+            root = root.child(banner);
+        }
         root.into_any_element()
     }
 }

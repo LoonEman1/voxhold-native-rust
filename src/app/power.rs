@@ -13,34 +13,41 @@
 
 use super::*;
 use std::sync::{Mutex, OnceLock};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
-/// Last queued transition: `true` is a resume. One slot is enough; a suspend
-/// followed by a resume before the poll runs must not replay the old suspend.
-fn queue() -> &'static Mutex<Vec<bool>> {
-    static QUEUE: OnceLock<Mutex<Vec<bool>>> = OnceLock::new();
-    QUEUE.get_or_init(|| Mutex::new(Vec::new()))
+static CHANNEL: OnceLock<Mutex<Option<UnboundedSender<bool>>>> = OnceLock::new();
+
+fn sender_slot() -> &'static Mutex<Option<UnboundedSender<bool>>> {
+    CHANNEL.get_or_init(|| Mutex::new(None))
 }
 
-pub(crate) fn clear() {
-    if let Ok(mut queue) = queue().lock() {
-        queue.clear();
+#[cfg_attr(not(feature = "voxhold-media"), allow(dead_code))]
+fn push(resumed: bool) {
+    if let Ok(guard) = sender_slot().lock() {
+        if let Some(sender) = guard.as_ref() {
+            let _ = sender.send(resumed);
+        }
     }
 }
 
-pub(crate) fn take() -> Option<bool> {
-    queue().lock().ok()?.pop()
+fn install_channel() -> UnboundedReceiver<bool> {
+    let (sender, receiver) = unbounded_channel();
+    if let Ok(mut guard) = sender_slot().lock() {
+        *guard = Some(sender);
+    }
+    receiver
 }
 
-fn push(resumed: bool) {
-    if let Ok(mut queue) = queue().lock() {
-        queue.clear();
-        queue.push(resumed);
+pub(crate) fn clear() {
+    if let Ok(mut guard) = sender_slot().lock() {
+        *guard = None;
     }
 }
 
 /// Install the subclass once. It is idempotent: a second call would fail inside
 /// `SetWindowSubclass` for the same id and is ignored.
 #[cfg(windows)]
+#[cfg_attr(not(feature = "voxhold-media"), allow(dead_code))]
 pub(crate) fn install(window: &gpui::Window) {
     use raw_window_handle::RawWindowHandle;
     if cfg!(test) {
@@ -56,10 +63,15 @@ pub(crate) fn install(window: &gpui::Window) {
     if hwnd.is_null() {
         return;
     }
-    // Touch the queue so the callback never sees an uninitialised OnceLock.
-    let _ = queue();
+    // Touch the sender slot so the callback never sees an uninitialised OnceLock.
+    let _ = sender_slot();
     unsafe {
-        let _ = SetWindowSubclass(hwnd, Some(power_proc), SUBCLASS_ID, 0);
+        let _ = win32_power::SetWindowSubclass(
+            hwnd,
+            Some(win32_power::power_proc),
+            win32_power::SUBCLASS_ID,
+            0,
+        );
     }
 }
 
@@ -67,65 +79,63 @@ pub(crate) fn install(window: &gpui::Window) {
 pub(crate) fn install(_window: &gpui::Window) {}
 
 #[cfg(windows)]
-const SUBCLASS_ID: usize = 0x5648_5057; // "VHPW"
-#[cfg(windows)]
-const WM_POWERBROADCAST: u32 = 0x0218;
-#[cfg(windows)]
-const PBT_APMSUSPEND: usize = 0x0004;
-#[cfg(windows)]
-const PBT_APMRESUMESUSPEND: usize = 0x0007;
-#[cfg(windows)]
-const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
-#[cfg(windows)]
-const WM_NCDESTROY: u32 = 0x0082;
+#[cfg_attr(not(feature = "voxhold-media"), allow(dead_code))]
+mod win32_power {
+    use super::push;
 
-type SubclassProc =
-    unsafe extern "system" fn(*mut core::ffi::c_void, u32, usize, isize, usize, usize) -> isize;
+    pub const SUBCLASS_ID: usize = 0x5648_5057; // "VHPW"
+    const WM_POWERBROADCAST: u32 = 0x0218;
+    const PBT_APMSUSPEND: usize = 0x0004;
+    const PBT_APMRESUMESUSPEND: usize = 0x0007;
+    const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+    const WM_NCDESTROY: u32 = 0x0082;
 
-#[cfg(windows)]
-#[link(name = "comctl32")]
-unsafe extern "system" {
-    fn SetWindowSubclass(
-        hwnd: *mut core::ffi::c_void,
-        proc_: Option<SubclassProc>,
-        id: usize,
-        data: usize,
-    ) -> i32;
-    fn RemoveWindowSubclass(
-        hwnd: *mut core::ffi::c_void,
-        proc_: Option<SubclassProc>,
-        id: usize,
-    ) -> i32;
-    fn DefSubclassProc(
+    type SubclassProc =
+        unsafe extern "system" fn(*mut core::ffi::c_void, u32, usize, isize, usize, usize) -> isize;
+
+    #[link(name = "comctl32")]
+    unsafe extern "system" {
+        pub fn SetWindowSubclass(
+            hwnd: *mut core::ffi::c_void,
+            proc_: Option<SubclassProc>,
+            id: usize,
+            data: usize,
+        ) -> i32;
+        fn RemoveWindowSubclass(
+            hwnd: *mut core::ffi::c_void,
+            proc_: Option<SubclassProc>,
+            id: usize,
+        ) -> i32;
+        fn DefSubclassProc(
+            hwnd: *mut core::ffi::c_void,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize;
+    }
+
+    pub unsafe extern "system" fn power_proc(
         hwnd: *mut core::ffi::c_void,
         msg: u32,
         wparam: usize,
         lparam: isize,
-    ) -> isize;
-}
-
-#[cfg(windows)]
-unsafe extern "system" fn power_proc(
-    hwnd: *mut core::ffi::c_void,
-    msg: u32,
-    wparam: usize,
-    lparam: isize,
-    _id: usize,
-    _data: usize,
-) -> isize {
-    if msg == WM_POWERBROADCAST {
-        match wparam {
-            PBT_APMSUSPEND => push(false),
-            PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC => push(true),
-            _ => {}
+        _id: usize,
+        _data: usize,
+    ) -> isize {
+        if msg == WM_POWERBROADCAST {
+            match wparam {
+                PBT_APMSUSPEND => push(false),
+                PBT_APMRESUMESUSPEND | PBT_APMRESUMEAUTOMATIC => push(true),
+                _ => {}
+            }
         }
-    }
-    if msg == WM_NCDESTROY {
-        unsafe {
-            let _ = RemoveWindowSubclass(hwnd, Some(power_proc), SUBCLASS_ID);
+        if msg == WM_NCDESTROY {
+            unsafe {
+                let _ = RemoveWindowSubclass(hwnd, Some(power_proc), SUBCLASS_ID);
+            }
         }
+        unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
     }
-    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
 pub(super) fn process_random_seed() -> u64 {
@@ -142,39 +152,42 @@ pub(super) fn process_random_seed() -> u64 {
 impl Voxhold {
     /// Install the window hook. The poller is started once signed in
     /// (`update_power_poll`), so an idle auth window has no timer.
+    #[cfg_attr(not(feature = "voxhold-media"), allow(dead_code))]
     pub(crate) fn install_power(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let _ = cx;
         install(window);
     }
 
-    /// Start or stop the foreground poller while a session is active.
+    /// Start or stop the event-driven power listener while a session is active.
     pub(super) fn update_power_poll(&mut self, cx: &mut Context<Self>) {
         let active = self.power_poll_active();
         if !active {
-            // Dropping a Task cancels it; no timer remains while signed out.
+            // Dropping the Task and clearing the sender leaves 0 timers while signed out.
+            clear();
             self.power_task = None;
             return;
         }
         if self.power_task.is_some() {
             return;
         }
-        // Transitions from before sign-in are stale.
-        clear();
-        let executor = cx.background_executor().clone();
-        self.power_task = Some(cx.spawn(async move |this, cx| loop {
-            executor.timer(std::time::Duration::from_millis(250)).await;
-            let Some(view) = this.upgrade() else {
-                break;
-            };
-            let active = view
-                .update(cx, |view, _| view.power_poll_active())
-                .unwrap_or(false);
-            if !active {
-                break;
-            }
-            if let Some(resumed) = take() {
-                view.update(cx, |view, cx| view.power_event(resumed, cx))
-                    .ok();
+        let mut receiver = install_channel();
+        self.power_task = Some(cx.spawn(async move |this, cx| {
+            while let Some(resumed) = receiver.recv().await {
+                let Some(view) = this.upgrade() else {
+                    break;
+                };
+                let still_active = view
+                    .update(cx, |view, cx| {
+                        if !view.power_poll_active() {
+                            return false;
+                        }
+                        view.power_event(resumed, cx);
+                        true
+                    })
+                    .unwrap_or(false);
+                if !still_active {
+                    break;
+                }
             }
         }));
     }
@@ -184,18 +197,25 @@ impl Voxhold {
     }
 
     /// Apply one system power transition: on resume, wake the realtime
-    /// reconnect loop immediately; forward suspend/resume to the active voice
-    /// panel so it closes/reopens audio devices cleanly.
+    /// reconnect loop and session clock immediately; forward suspend/resume to
+    /// the active voice panel so it closes/reopens audio devices cleanly.
     pub(super) fn power_event(&mut self, resumed: bool, cx: &mut Context<Self>) {
         if resumed {
             if let Some(wake) = &self.realtime_wake {
                 wake.notify_one();
             }
+            self.session_wake.notify_one();
         }
+        #[allow(unused_mut)]
+        let mut notified = false;
         #[cfg(feature = "voxhold-media")]
         if let Some(panel) = &self.voice {
             panel.update(cx, |panel, cx| panel.power(resumed, cx));
+            cx.notify();
+            notified = true;
         }
-        cx.notify();
+        if resumed && !notified {
+            cx.notify();
+        }
     }
 }

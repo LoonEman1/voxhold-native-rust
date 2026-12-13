@@ -651,7 +651,7 @@ impl Voxhold {
                 let enabled = !self.notifications.enabled;
                 // The permanent tray icon stays registered; the preference
                 // only controls balloons.
-                let changed = self.notifications.set_enabled(enabled);
+                let changed = self.notifications.set_enabled_bg(enabled);
                 if !changed {
                     if let Some(panel) = &mut self.channel_notifications {
                         panel.error = self.notifications.error.clone();

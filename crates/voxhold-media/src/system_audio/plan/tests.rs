@@ -178,8 +178,8 @@ fn a_session_image_alone_can_mark_voxhold() {
     // does. That is enough to exclude the PID and its child.
     let mut voxhold = session(1, 300);
     voxhold.image_name = Some("C:\\Voxhold\\voxhold-native-rust.exe".into());
-    let tree = trees(&[(300, 0), (150, 300)]);
-    let result = plan_monitor_capture(&[voxhold, session(2, 150)], &tree, LOCAL, Some(LOCAL_IMAGE));
+    let tree = trees(&[(300, 0), (350, 300)]);
+    let result = plan_monitor_capture(&[voxhold, session(2, 350)], &tree, LOCAL, Some(LOCAL_IMAGE));
     assert!(result.roots.is_empty(), "{result:?}");
     assert!(result.excluded_roots.is_empty(), "{result:?}");
     assert!(result.has_missing_audio(), "{result:?}");
@@ -191,9 +191,9 @@ fn a_tree_image_voxhold_marks_the_whole_pid_and_descendants() {
     local.image_name = Some("voxhold-native-rust.exe".into());
     let mut voxhold = node(300, 0);
     voxhold.image_name = Some("voxhold-native-rust.exe".into());
-    let tree = ProcessTree::new([local, voxhold, node(150, 300)]);
+    let tree = ProcessTree::new([local, voxhold, node(350, 300)]);
     let result = plan_monitor_capture(
-        &[session(1, 300), session(2, 150)],
+        &[session(1, 300), session(2, 350)],
         &tree,
         LOCAL,
         Some(LOCAL_IMAGE),
@@ -439,7 +439,25 @@ fn a_plan_with_only_excluded_sessions_has_no_roots_and_reports_missing_audio() {
 
 #[test]
 fn a_parent_cycle_is_unknown_and_not_a_pair_of_roots() {
-    let result = plan(&[session(1, 10), session(2, 11)], &[(10, 11), (11, 10)]);
+    let mut n10 = node(10, 11);
+    n10.creation_time = Some(1_000);
+    let mut n11 = node(11, 10);
+    n11.creation_time = Some(1_000);
+    let mut s1 = session(1, 10);
+    s1.creation_time = Some(1_000);
+    let mut s2 = session(2, 11);
+    s2.creation_time = Some(1_000);
+    let tree = ProcessTree::new([
+        n10,
+        n11,
+        ProcessNode {
+            pid: LOCAL,
+            parent: 0,
+            image_name: Some("voxhold-native-rust.exe".into()),
+            creation_time: Some(1),
+        },
+    ]);
+    let result = plan_monitor_capture(&[s1, s2], &tree, LOCAL, Some(LOCAL_IMAGE));
     assert!(result.roots.is_empty(), "{result:?}");
     assert_eq!(result.excluded_roots, vec![10, 11]);
     assert!(result.has_unknown_ancestry(), "{result:?}");

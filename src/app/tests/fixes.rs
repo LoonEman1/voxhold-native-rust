@@ -844,23 +844,25 @@ async fn reconnect_batch_refreshes_the_open_conversation(cx: &mut TestAppContext
         "has_more": false
     })
     .to_string();
-    let server = TestServer::spawn(vec![
+    let server = TestServer::spawn_concurrent_routed(vec![
+        Reply::new(200, "[]").with_path("/api/v1/me/servers"),
+        Reply::new(200, "[]").with_path("/api/v1/servers/1/channels"),
+        Reply::new(200, "[]").with_path("/api/v1/servers/1/members"),
         Reply::new(200, "{\"conversations\":[]}").with_path("/api/v1/me/conversations"),
         Reply::new(200, &page).with_path("/api/v1/conversations/5/messages"),
     ]);
-    let (tx, rx) = std::sync::mpsc::sync_channel(8);
-    tx.send(voxhold_api::RealtimeEvent {
-        kind: "channels.changed".into(),
-        data: serde_json::json!({"server_id": 1}),
-        ..Default::default()
-    })
-    .unwrap();
-    tx.send(voxhold_api::RealtimeEvent {
-        kind: "native.reconnected".into(),
-        data: serde_json::json!({}),
-        ..Default::default()
-    })
-    .unwrap();
+    let batch = vec![
+        voxhold_api::RealtimeEvent {
+            kind: "channels.changed".into(),
+            data: serde_json::json!({"server_id": 1}),
+            ..Default::default()
+        },
+        voxhold_api::RealtimeEvent {
+            kind: "native.reconnected".into(),
+            data: serde_json::json!({}),
+            ..Default::default()
+        },
+    ];
     visual.update(|window, app| {
         view.update(app, |v, cx| {
             v.client = Some(Client::new(&server.base).unwrap());
@@ -868,14 +870,10 @@ async fn reconnect_batch_refreshes_the_open_conversation(cx: &mut TestAppContext
             v.channel = 5;
             v.conversation = Some(conversation(5));
             v.access_pending = false;
-            v.events = Some(std::sync::Arc::new(std::sync::Mutex::new(rx)));
             v.events_overflow = Default::default();
-            v.schedule_events(v.realtime_generation, window, cx);
+            v.deliver_test_events(batch, window, cx);
         });
     });
-    // The batch dispatcher is driven by a 150 ms timer; advance the test clock
-    // so it runs without waiting on wall time.
-    visual.executor().advance_clock(Duration::from_millis(200));
     wait_entity(&mut visual, &view, |v| {
         v.messages.iter().any(|row| row.id == 7)
     });
@@ -883,8 +881,6 @@ async fn reconnect_batch_refreshes_the_open_conversation(cx: &mut TestAppContext
         view.update(app, |v, _| {
             assert_eq!(v.channel, 5);
             assert!(v.in_conversation());
-            v.events = None;
-            v.realtime_generation = v.realtime_generation.wrapping_add(1);
         });
     });
 }

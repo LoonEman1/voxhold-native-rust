@@ -16,7 +16,9 @@ use crate::screen_capture::{
     CaptureFailure, CapturedImage, LatestImage, PreviewDemand, PreviewStore, ScreenCapture,
     preview_from_i420,
 };
-use crate::video_encoder::{GpuEncoder, open_gpu_encoder, open_zero_copy_gpu_encoder};
+use crate::video_encoder::{
+    GpuEncoder, open_gpu_encoder, open_zero_copy_gpu_encoder_for_resolution,
+};
 
 use libwebrtc::video_frame::I420Buffer;
 
@@ -71,11 +73,12 @@ pub(super) fn open_capture_and_encoder(
             return Err("У выбранной видеокарты нет аппаратного кодировщика.".into());
         };
         let bitrate_bps = request.quality.bitrate_kbps.saturating_mul(1000);
-        if let Ok(gpu) = open_zero_copy_gpu_encoder(
+        if let Ok(gpu) = open_zero_copy_gpu_encoder_for_resolution(
             &request.source,
             adapter,
             request.codec,
             query,
+            request.quality.resolution,
             bitrate_bps,
             preview,
             demand.clone(),

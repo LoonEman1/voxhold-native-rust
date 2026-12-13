@@ -12,6 +12,7 @@ impl VoicePanel {
     /// Release the incoming player picture, if one is held. The slot is empty
     /// before `drop_image` runs, which is what the next repaint must observe.
     pub(super) fn clear_player_frame(&mut self, window: &mut Window) {
+        *self.player_slot.borrow_mut() = None;
         if let Some(previous) = self.frame.take() {
             self.release_player_image(window, previous);
         }
@@ -20,6 +21,7 @@ impl VoicePanel {
     /// Install the newest decoded frame and release the previous one only
     /// after the slot already points at the new picture.
     pub(super) fn set_player_frame(&mut self, window: &mut Window, image: Arc<RenderImage>) {
+        *self.player_slot.borrow_mut() = Some(image.clone());
         let previous = self.frame.replace(image);
         if let Some(previous) = previous {
             self.release_player_image(window, previous);

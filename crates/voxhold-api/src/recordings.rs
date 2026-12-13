@@ -232,7 +232,15 @@ impl Client {
 }
 
 async fn read_wire_capped(mut response: reqwest::Response, max: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
+    if let Some(len) = response.content_length() {
+        if len > max as u64 {
+            return Err(Error::InvalidResponse("invalid recording preview size"));
+        }
+    }
+    let initial = response
+        .content_length()
+        .map_or(0, |len| (len as usize).min(max).min(1024 * 1024));
+    let mut out = Vec::with_capacity(initial);
     while let Some(chunk) = response.chunk().await.map_err(|_| Error::Network)? {
         if out.len().saturating_add(chunk.len()) > max {
             return Err(Error::InvalidResponse("invalid recording preview size"));

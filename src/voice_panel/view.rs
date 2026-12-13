@@ -204,9 +204,9 @@ impl VoicePanel {
                     .justify_center()
                     .cursor_pointer()
                     .track_focus(focus)
-                    .on_click(
-                        cx.listener(|panel, _, window, _| panel.player_toggle_fullscreen(window)),
-                    )
+                    .on_click(cx.listener(|panel, _, window, cx| {
+                        panel.player_toggle_fullscreen(window, cx)
+                    }))
                     .child("На весь экран"),
             );
         } else if active {
@@ -557,6 +557,10 @@ impl VoicePanel {
         // strips stay strictly above the viewport top edge so cards never collide.
         if active {
             let level = (self.local_level as f32).clamp(0., 1.);
+            let muted = self.controls.muted;
+            self.mic_meter.update(cx, |meter, _| {
+                meter.sync(level, muted, c.avatar_bg, c.muted, c.accent);
+            });
             body = body.child(
                 div()
                     .absolute()
@@ -569,20 +573,7 @@ impl VoicePanel {
                     .text_size(px(10.))
                     .text_color(rgb(c.muted))
                     .child("Микрофон")
-                    .child(
-                        div()
-                            .w(px(90.))
-                            .h(px(5.))
-                            .rounded(px(3.))
-                            .bg(rgb(c.avatar_bg))
-                            .child(div().h(px(5.)).w(px(90. * level)).rounded(px(3.)).bg(rgb(
-                                if self.controls.muted {
-                                    c.muted
-                                } else {
-                                    c.accent
-                                },
-                            ))),
-                    ),
+                    .child(self.mic_meter.clone()),
             );
             let mut right_meta = div()
                 .absolute()

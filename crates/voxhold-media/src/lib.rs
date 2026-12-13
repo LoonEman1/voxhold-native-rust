@@ -6,6 +6,7 @@ pub mod dsp;
 pub mod mixer;
 pub mod preview;
 pub mod publisher;
+mod rt_thread;
 pub mod screen_capture;
 pub mod system_audio;
 mod video;
@@ -359,12 +360,36 @@ impl Media {
     pub fn new_with_viewer_audio(
         viewer_audio: viewer_audio::ViewerAudioSlot,
     ) -> Result<Self, MediaError> {
-        Self::new_with_capture_and_audio(Arc::new(CaptureGate::default()), viewer_audio)
+        let video_pause = VIEWER_MEDIA_HOOK
+            .with(|cell| cell.borrow().as_ref().map(|hook| hook.video_pause.clone()));
+        let media = Self::new_with_capture_and_audio_and_pause(
+            Arc::new(CaptureGate::default()),
+            viewer_audio,
+            video_pause.unwrap_or_default(),
+        )?;
+        VIEWER_MEDIA_HOOK.with(|cell| {
+            if let Some(hook) = cell.borrow_mut().as_mut() {
+                hook.commands = Some(media.commands.clone());
+            }
+        });
+        Ok(media)
     }
 
     fn new_with_capture_and_audio(
         capture: Arc<CaptureGate>,
         viewer_audio: viewer_audio::ViewerAudioSlot,
+    ) -> Result<Self, MediaError> {
+        Self::new_with_capture_and_audio_and_pause(
+            capture,
+            viewer_audio,
+            Arc::new(video::VideoPauseSignal::default()),
+        )
+    }
+
+    fn new_with_capture_and_audio_and_pause(
+        capture: Arc<CaptureGate>,
+        viewer_audio: viewer_audio::ViewerAudioSlot,
+        video_pause: Arc<video::VideoPauseSignal>,
     ) -> Result<Self, MediaError> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -372,7 +397,7 @@ impl Media {
             .map_err(|_| MediaError::Runtime)?;
         let (commands, rx) = mpsc::channel(COMMAND_CAPACITY);
         let events = Arc::new(Events::default());
-        let video = Arc::new(VideoStore::default());
+        let video = Arc::new(VideoStore::with_pause(video_pause));
         let stop = Arc::new(tokio::sync::Notify::new());
         let (worker_events, worker_capture, worker_video) =
             (events.clone(), capture.clone(), video.clone());
@@ -451,26 +476,15 @@ impl Media {
     pub(crate) fn events_notify(&self) -> Arc<tokio::sync::Notify> {
         self.events.notify()
     }
+    pub fn set_video_paused(&self, paused: bool) -> bool {
+        self.video.set_paused(paused)
+    }
+
     pub fn read_video(&self, frame: &mut VideoFrame, width: u32, height: u32) -> bool {
         frame.request.viewport_width = width;
         frame.request.viewport_height = height;
-        let result = self.video.read(&mut frame.request, &mut frame.bgra);
-        let result = if result < 0 {
-            frame.bgra.resize(result.unsigned_abs(), 0);
-            self.video.read(&mut frame.request, &mut frame.bgra)
-        } else {
-            result
-        };
-        if result > 0 {
-            let written = result as usize;
-            frame.bgra.truncate(written);
-            if frame.bgra.capacity() > written.saturating_mul(4).max(256 * 1024) {
-                frame.bgra.shrink_to(written);
-            }
-            true
-        } else {
-            false
-        }
+        self.video
+            .read_into_vec(&mut frame.request, &mut frame.bgra)
     }
 }
 
@@ -490,6 +504,40 @@ impl Drop for Media {
             let _ = worker.join();
         }
     }
+}
+
+struct ViewerMediaHook {
+    video_pause: Arc<video::VideoPauseSignal>,
+    commands: Option<mpsc::Sender<Command>>,
+}
+
+thread_local! {
+    static VIEWER_MEDIA_HOOK: std::cell::RefCell<Option<ViewerMediaHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn with_viewer_media_hook<R>(
+    video_pause: Arc<video::VideoPauseSignal>,
+    f: impl FnOnce() -> R,
+) -> (R, Option<mpsc::Sender<Command>>) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            VIEWER_MEDIA_HOOK.with(|cell| {
+                *cell.borrow_mut() = None;
+            });
+        }
+    }
+    VIEWER_MEDIA_HOOK.with(|cell| {
+        *cell.borrow_mut() = Some(ViewerMediaHook {
+            video_pause,
+            commands: None,
+        });
+    });
+    let _reset = Reset;
+    let result = f();
+    let commands = VIEWER_MEDIA_HOOK.with(|cell| cell.borrow_mut().take().and_then(|h| h.commands));
+    (result, commands)
 }
 
 #[derive(Default)]
@@ -758,6 +806,21 @@ mod tests {
             !capture.enabled(),
             "the next transport must not clear an explicit leave latch"
         );
+    }
+
+    #[test]
+    fn viewer_media_hook_shares_pause_signal_and_captures_command_channel() {
+        let pause = Arc::new(video::VideoPauseSignal::default());
+        let (media_res, cmds) = with_viewer_media_hook(pause.clone(), || {
+            Media::new_with_viewer_audio(viewer_audio::ViewerAudioSlot::default())
+        });
+        let media = media_res.unwrap();
+        let cmds = cmds.expect("viewer media hook must capture commands sender");
+        assert!(!media.video.is_paused());
+        pause.set_paused(true);
+        assert!(media.video.is_paused());
+        assert!(cmds.try_send(Command::Suspend).is_ok());
+        assert!(cmds.try_send(Command::Resume).is_ok());
     }
 }
 pub mod devices;

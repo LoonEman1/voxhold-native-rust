@@ -84,6 +84,7 @@ impl Voxhold {
             .bg(ink(p.surface))
             .border_r_1()
             .border_color(ink(p.line))
+            .when(self.viewport.0 <= layout::MOBILE_MAX_WIDTH, |d| d.occlude())
             .child(
                 div()
                     .h(px(67.))

@@ -101,6 +101,7 @@ impl Drop for InstanceGuard {
                     self.mapping_handle = 0;
                 }
                 if self.mutex_handle != 0 {
+                    let _ = ReleaseMutex(self.mutex_handle as *mut core::ffi::c_void);
                     let _ = windows_sys::Win32::Foundation::CloseHandle(
                         self.mutex_handle as *mut core::ffi::c_void,
                     );
@@ -300,10 +301,18 @@ const PAGE_READWRITE: u32 = 0x04;
 const FILE_MAP_WRITE: u32 = 0x0002;
 #[cfg(windows)]
 const FILE_MAP_READ: u32 = 0x0004;
+#[cfg(windows)]
+const WAIT_OBJECT_0: u32 = 0x0000_0000;
+#[cfg(windows)]
+const WAIT_ABANDONED: u32 = 0x0000_0080;
+#[cfg(windows)]
+const UPDATE_HANDSHAKE_WAIT_MS: u32 = 10_000;
 
 #[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn ReleaseMutex(mutex: *mut core::ffi::c_void) -> i32;
+    fn WaitForSingleObject(handle: *mut core::ffi::c_void, milliseconds: u32) -> u32;
     fn CreateFileMappingW(
         file: *mut core::ffi::c_void,
         security_attributes: *const core::ffi::c_void,
@@ -466,22 +475,40 @@ fn notify_existing_instance(key: &str, activate_msg: u32) {
 
 #[cfg(windows)]
 fn acquire_windows(scope: &LaunchScope) -> InstanceLock {
+    acquire_windows_with_wait(scope, UPDATE_HANDSHAKE_WAIT_MS)
+}
+
+#[cfg(windows)]
+fn acquire_windows_with_wait(scope: &LaunchScope, wait_ms: u32) -> InstanceLock {
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
 
     let activate_msg = register_activate_message(&scope.key);
     let wide_mutex = to_wide_z(&mutex_name(&scope.key));
-    let mutex = unsafe { CreateMutexW(std::ptr::null(), 0, wide_mutex.as_ptr()) };
+    let mutex = unsafe { CreateMutexW(std::ptr::null(), 1, wide_mutex.as_ptr()) };
     if mutex.is_null() {
         // Fail-open if the OS denies creating the local mutex.
         return InstanceLock::Bypassed;
     }
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        if scope.bypass {
+            let wait = unsafe { WaitForSingleObject(mutex, wait_ms) };
+            if wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED {
+                let (mapping, view) = create_shared_slot(&mapping_name(&scope.key));
+                return InstanceLock::Primary(InstanceGuard {
+                    mutex_handle: mutex as isize,
+                    mapping_handle: mapping as isize,
+                    view_ptr: view as usize,
+                    activate_msg,
+                });
+            }
+            unsafe {
+                let _ = CloseHandle(mutex);
+            }
+            return InstanceLock::Bypassed;
+        }
         unsafe {
             let _ = CloseHandle(mutex);
-        }
-        if scope.bypass {
-            return InstanceLock::Bypassed;
         }
         notify_existing_instance(&scope.key, activate_msg);
         return InstanceLock::Secondary;
@@ -639,16 +666,101 @@ mod tests {
         };
         drop(layout_guard);
 
-        // `--update-handshake` bypasses Secondary exit even while Primary exists.
-        assert!(matches!(
-            acquire_scope(&handshake_scope),
-            InstanceLock::Bypassed
-        ));
-
         drop(guard);
         assert!(matches!(
             acquire_scope(&default_scope),
             InstanceLock::Primary(_)
         ));
+
+        // `--update-handshake` falls back to `Bypassed` if the old owner does
+        // not release within the wait timeout.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let held_scope = default_scope.clone();
+        let holder = std::thread::spawn(move || {
+            let held = match acquire_scope(&held_scope) {
+                InstanceLock::Primary(guard) => guard,
+                _ => panic!("holder thread must acquire primary lock"),
+            };
+            tx.send(()).unwrap();
+            let _ = done_rx.recv();
+            drop(held);
+        });
+        rx.recv().unwrap();
+        assert!(matches!(
+            acquire_windows_with_wait(&handshake_scope, 30),
+            InstanceLock::Bypassed
+        ));
+        done_tx.send(()).unwrap();
+        holder.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn update_handshake_waits_for_exiting_primary_and_acquires_single_instance_lock() {
+        let install = temp_dir_path("upd-acquire");
+        let default_scope = scope_from_args(std::iter::empty(), &install);
+        let handshake_scope = scope_from_args(
+            [
+                "--update-handshake".to_string(),
+                r"C:\Temp\handshake.ok".to_string(),
+            ]
+            .into_iter(),
+            &install,
+        );
+
+        // Old primary runs on another thread and exits shortly after the new
+        // `--update-handshake` launch begins waiting.
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let held_scope = default_scope.clone();
+        let old_process = std::thread::spawn(move || {
+            let held = match acquire_scope(&held_scope) {
+                InstanceLock::Primary(guard) => guard,
+                _ => panic!("old primary must acquire lock"),
+            };
+            ready_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            drop(held);
+        });
+        ready_rx.recv().unwrap();
+
+        let new_guard = match acquire_scope(&handshake_scope) {
+            InstanceLock::Primary(guard) => guard,
+            _ => panic!("--update-handshake must wait and acquire Primary lock"),
+        };
+        old_process.join().unwrap();
+
+        // A subsequent shortcut click must now see the new process as Primary
+        // and exit as Secondary rather than spawning a duplicate instance.
+        assert!(matches!(
+            acquire_scope(&default_scope),
+            InstanceLock::Secondary
+        ));
+        drop(new_guard);
+
+        // If the exiting thread terminates without explicitly calling ReleaseMutex
+        // (`WAIT_ABANDONED`), `--update-handshake` still acquires Primary.
+        let abandoned_scope = default_scope.clone();
+        let abandoned_key = abandoned_scope.key.clone();
+        let abandoned_thread = std::thread::spawn(move || {
+            let guard = match acquire_scope(&abandoned_scope) {
+                InstanceLock::Primary(guard) => guard,
+                _ => panic!("must acquire primary lock"),
+            };
+            // Leak the guard on thread exit so Windows marks the mutex abandoned
+            // when the thread terminates while still owning it.
+            std::mem::forget(guard);
+        });
+        abandoned_thread.join().unwrap();
+        let recovered_guard = match acquire_scope(&handshake_scope) {
+            InstanceLock::Primary(guard) => guard,
+            _ => panic!("--update-handshake must acquire abandoned Primary lock"),
+        };
+        assert!(matches!(
+            acquire_scope(&default_scope),
+            InstanceLock::Secondary
+        ));
+        drop(recovered_guard);
+        let _ = abandoned_key;
     }
 }

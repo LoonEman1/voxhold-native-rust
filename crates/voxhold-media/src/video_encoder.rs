@@ -63,6 +63,7 @@ pub use service::{EncoderProbeService, EncoderRequest, EncoderRequestError, Reva
 pub use session::{
     AdapterEvidence, EncodeSubmit, EncodedAccessUnit, EncoderCounters, GpuEncoder,
     GpuEncoderFailure, Nv12Frame, open_gpu_encoder, open_zero_copy_gpu_encoder,
+    open_zero_copy_gpu_encoder_for_resolution,
 };
 
 #[cfg(not(windows))]

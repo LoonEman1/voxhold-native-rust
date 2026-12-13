@@ -35,6 +35,8 @@ const MAX_RECONNECTS: u32 = 14;
 const INITIAL_JOIN_RETRIES: u32 = 2;
 const LONG_SESSION: Duration = Duration::from_secs(30);
 const ICE_RECOVERY_TIMEOUT: Duration = Duration::from_secs(12);
+const ICE_FAILED_TIMEOUT: Duration = Duration::from_millis(2_500);
+const INPLACE_RECONNECT_GRACE: Duration = Duration::from_secs(11);
 const VOICE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
 const VOICE_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
 const VOICE_WAKE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -69,6 +71,7 @@ mod player;
 use player::install_stream;
 mod preflight;
 mod prep;
+mod reconnect;
 mod recovery;
 mod requests;
 mod screen;
@@ -297,6 +300,20 @@ impl VoiceHandle {
         self.requests.wake();
     }
 
+    /// Pause or resume background remote video decoding/conversion when the
+    /// window is minimized or hidden to tray.
+    pub fn set_video_paused(&self, paused: bool) {
+        let prev = self.requests.video_pause.set_paused(paused);
+        if let Ok(mut slot) = self.requests.video_paused.lock() {
+            *slot = Some(paused);
+        }
+        if prev && !paused {
+            self.requests.request_frame();
+        } else {
+            self.requests.wake();
+        }
+    }
+
     /// Take the last prepared picture and ask the worker for the next one.
     /// The request is a last-value flag: the UI never converts pixels, it only
     /// states that a picture is wanted, and the background loop scales the
@@ -457,7 +474,9 @@ struct Live {
     output: Option<String>,
     output_working: bool,
     stream: Option<StreamViewer>,
+    stream_commands: Option<tokio::sync::mpsc::Sender<Command>>,
     stream_selection: Option<u64>,
+    video_pause: Arc<crate::video::VideoPauseSignal>,
     /// Screen-share state machine of this socket session. It survives viewer
     /// switches and never survives a reconnect.
     publisher: crate::publisher::Publisher,
@@ -518,6 +537,7 @@ struct Live {
     updates: Arc<Updates>,
     /// Panel wake of this handle; a published player picture sets it.
     wake: Arc<Notify>,
+    ice_disconnected_since: Option<Instant>,
     ice_failed_since: Option<Instant>,
     connected_since: Option<Instant>,
 }
@@ -582,16 +602,39 @@ impl Live {
         &mut self,
         controller: &mut VoiceController,
     ) -> Result<bool, SessionEnd> {
+        self.drain_voice_media_inner(controller, None).await
+    }
+
+    pub(super) async fn drain_voice_media_offline(
+        &mut self,
+        controller: &mut VoiceController,
+        queued_sends: &mut Vec<Signal>,
+    ) -> Result<bool, SessionEnd> {
+        self.drain_voice_media_inner(controller, Some(queued_sends))
+            .await
+    }
+
+    async fn drain_voice_media_inner(
+        &mut self,
+        controller: &mut VoiceController,
+        mut offline_sends: Option<&mut Vec<Signal>>,
+    ) -> Result<bool, SessionEnd> {
         while let Some(event) = self.media.poll(Duration::ZERO) {
             match &event {
                 Event::State { state: "connected" } => {
+                    self.ice_disconnected_since = None;
                     self.ice_failed_since = None;
                     self.connected_since.get_or_insert_with(Instant::now);
                     self.updates.push(VoiceUpdate::Connected);
                 }
                 Event::State {
-                    state: "disconnected" | "failed",
+                    state: "disconnected",
                 } => {
+                    self.ice_disconnected_since.get_or_insert_with(Instant::now);
+                    self.ice_failed_since = None;
+                }
+                Event::State { state: "failed" } => {
+                    self.ice_disconnected_since.get_or_insert_with(Instant::now);
                     self.ice_failed_since.get_or_insert_with(Instant::now);
                 }
                 Event::State { state: "closed" } => {
@@ -633,7 +676,11 @@ impl Live {
             let applied = controller.applied_audio.clone();
             let playout = controller.playout;
             let actions = controller.media_event(event);
-            if !self.execute(actions).await? {
+            let ok = match offline_sends.as_deref_mut() {
+                Some(queue) => self.execute_offline(actions, queue)?,
+                None => self.execute(actions).await?,
+            };
+            if !ok {
                 return Ok(false);
             }
             if controller.applied_audio != applied {
@@ -670,7 +717,24 @@ impl Live {
         Ok(true)
     }
 
-    async fn drain_viewer(&mut self, viewer: &mut Viewer) -> Result<bool, SessionEnd> {
+    pub(super) async fn drain_viewer(&mut self, viewer: &mut Viewer) -> Result<bool, SessionEnd> {
+        self.drain_viewer_with_mode(viewer, None).await
+    }
+
+    pub(super) async fn drain_viewer_offline(
+        &mut self,
+        viewer: &mut Viewer,
+        queued_sends: &mut Vec<Signal>,
+    ) -> Result<bool, SessionEnd> {
+        self.drain_viewer_with_mode(viewer, Some(queued_sends))
+            .await
+    }
+
+    async fn drain_viewer_with_mode(
+        &mut self,
+        viewer: &mut Viewer,
+        mut offline_sends: Option<&mut Vec<Signal>>,
+    ) -> Result<bool, SessionEnd> {
         let (width, height) = self.viewport;
         // One request allows one prepared picture per drain batch. Events
         // (signaling, stats, audio) do not consume it, so a request that
@@ -731,7 +795,11 @@ impl Live {
                     Vec::new()
                 }
             };
-            match self.apply(outcomes, viewer).await {
+            let applied = match offline_sends.as_deref_mut() {
+                Some(queue) => self.apply_offline(outcomes, viewer, queue).await,
+                None => self.apply(outcomes, viewer).await,
+            };
+            match applied {
                 Ok(true) => {}
                 Ok(false) => {
                     result = Ok(false);
@@ -767,6 +835,32 @@ impl Live {
         Ok(true)
     }
 
+    pub(super) fn execute_offline(
+        &mut self,
+        actions: Vec<Action>,
+        queued_sends: &mut Vec<Signal>,
+    ) -> Result<bool, SessionEnd> {
+        for action in actions {
+            match action {
+                Action::Media(command) => self
+                    .media
+                    .command(command)
+                    .map_err(|error| SessionEnd::Error(format!("Ошибка медиадвижка: {error:?}")))?,
+                Action::Send(signal) => {
+                    if queued_sends.len() < 64 {
+                        queued_sends.push(signal);
+                    }
+                }
+                Action::Notice(message) => {
+                    self.updates.push(VoiceUpdate::DeviceError(message.into()))
+                }
+                Action::Reconnect => return Ok(false),
+                Action::Closed(message) => return Err(SessionEnd::Error(message.into())),
+            }
+        }
+        Ok(true)
+    }
+
     async fn send_signal(&mut self, signal: Signal) -> Result<(), SessionEnd> {
         // The live stand test needs the exact signaling the session sent and
         // the answer mid; the test-only probe is empty in every other build.
@@ -779,10 +873,29 @@ impl Live {
     /// Execute viewer decisions in order. A failed engine start is converted
     /// back into state-machine outcomes, so the intent is cleared the same way
     /// as any other failure.
-    async fn apply(
+    pub(super) async fn apply(
         &mut self,
         outcomes: Vec<ViewerOutcome>,
         viewer: &mut Viewer,
+    ) -> Result<bool, SessionEnd> {
+        self.apply_with_mode(outcomes, viewer, None).await
+    }
+
+    pub(super) async fn apply_offline(
+        &mut self,
+        outcomes: Vec<ViewerOutcome>,
+        viewer: &mut Viewer,
+        queued_sends: &mut Vec<Signal>,
+    ) -> Result<bool, SessionEnd> {
+        self.apply_with_mode(outcomes, viewer, Some(queued_sends))
+            .await
+    }
+
+    async fn apply_with_mode(
+        &mut self,
+        outcomes: Vec<ViewerOutcome>,
+        viewer: &mut Viewer,
+        mut offline_sends: Option<&mut Vec<Signal>>,
     ) -> Result<bool, SessionEnd> {
         let mut work: VecDeque<ViewerOutcome> = outcomes.into();
         while let Some(outcome) = work.pop_front() {
@@ -799,13 +912,17 @@ impl Live {
                     // signaling thread if that ever changes.
                     let mut audio = viewer.audio_config(selection);
                     audio.muted = muted;
-                    match StreamViewer::start_with_audio(
-                        self.servers.clone(),
-                        self.policy.clone(),
-                        self.output.clone(),
-                        audio,
-                        attempt,
-                    ) {
+                    let (started, stream_commands) =
+                        crate::with_viewer_media_hook(self.video_pause.clone(), || {
+                            StreamViewer::start_with_audio(
+                                self.servers.clone(),
+                                self.policy.clone(),
+                                self.output.clone(),
+                                audio,
+                                attempt,
+                            )
+                        });
+                    match started {
                         Ok(engine) => {
                             // A replacement engine has its own frame sequence.
                             // Keeping the old identity would hide its first
@@ -818,7 +935,12 @@ impl Live {
                                 engine,
                                 selection,
                             );
-                            if let Err(end) = self.send_signal(request).await {
+                            self.stream_commands = stream_commands;
+                            if let Some(queue) = offline_sends.as_deref_mut() {
+                                if queue.len() < 64 {
+                                    queue.push(request);
+                                }
+                            } else if let Err(end) = self.send_signal(request).await {
                                 self.close_stream();
                                 return Err(end);
                             }
@@ -838,7 +960,15 @@ impl Live {
                 ViewerOutcome::Close => {
                     self.close_stream();
                 }
-                ViewerOutcome::Send(signal) => self.send_signal(signal).await?,
+                ViewerOutcome::Send(signal) => {
+                    if let Some(queue) = offline_sends.as_deref_mut() {
+                        if queue.len() < 64 {
+                            queue.push(signal);
+                        }
+                    } else {
+                        self.send_signal(signal).await?;
+                    }
+                }
                 ViewerOutcome::Offer(sdp) => {
                     let failure = self
                         .stream

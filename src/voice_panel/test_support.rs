@@ -952,8 +952,8 @@ impl VoicePanel {
 
     /// The production window-activation path with an explicit answer: a GPUI
     /// test window never reports itself as active.
-    pub fn test_window_activated(&mut self) {
-        self.window_activation(true);
+    pub fn test_window_activated(&mut self, window: &Window) {
+        self.window_activation(true, window);
     }
 
     /// Put one update into the real coalescing queue, exactly as the worker
@@ -986,6 +986,10 @@ impl VoicePanel {
     /// The live-clock second the last poll recorded, for the 1 s tick test.
     pub fn test_live_clock_second(&self) -> Option<i64> {
         self.live_clock_second
+    }
+
+    pub fn test_room_painted(&self) -> bool {
+        self.room_painted
     }
 }
 

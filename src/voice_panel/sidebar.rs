@@ -52,26 +52,29 @@ impl VoicePanel {
     /// live `M:SS` label even when this client is not in the call.
     fn room_stream_clock(&self) -> bool {
         self.room_painted
+            && !self.player_fullscreen
             && self
                 .room_streams()
                 .iter()
                 .any(|item| item.started_at_ms > 0)
     }
 
-    /// Whether the one-second tick has a reason to poll: a call, an open
-    /// handle, or a painted room list with a running foreign stream. Without
-    /// any of them an idle panel must not poll. Only the stream label is gated
-    /// by the window: a minimized window draws no `M:SS`, while a call or an
-    /// open handle still needs its clock.
-    pub(super) fn live_clock_due(&self, window: &Window) -> bool {
-        self.call_active()
-            || self.handle.is_some()
-            || (!self.window_minimized(window) && self.room_stream_clock())
+    #[cfg(test)]
+    pub(crate) fn test_room_stream_clock(&self) -> bool {
+        self.room_stream_clock()
     }
 
-    pub(super) fn live_clock_changed(&mut self) -> bool {
-        let next = self
-            .room_stream_clock()
+    /// Whether the one-second tick has a reason to poll: a call, an open
+    /// handle, or a painted room list with a running foreign stream — all gated
+    /// on the window not being minimized/hidden so minimized or tray-hidden
+    /// windows never fire 1 Hz `cx.notify()` repaints.
+    pub(super) fn live_clock_due(&self, window: &Window) -> bool {
+        !self.window_minimized(window)
+            && (self.call_active() || self.handle.is_some() || self.room_stream_clock())
+    }
+
+    pub(super) fn live_clock_changed(&mut self, window: &Window) -> bool {
+        let next = (!self.window_minimized(window) && self.room_stream_clock())
             .then(|| voice_room::now_millis() / 1000);
         let changed = self.live_clock_second != next;
         self.live_clock_second = next;

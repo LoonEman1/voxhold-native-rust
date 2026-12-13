@@ -301,7 +301,7 @@ impl VoicePanel {
             .map(|(id, _)| id);
         match focused {
             Some("stream-exit-full") => {
-                self.exit_fullscreen(window);
+                self.exit_fullscreen(window, cx);
                 true
             }
             Some("stream-audio") => {
@@ -340,7 +340,7 @@ impl VoicePanel {
             Some("pip-settings-fullscreen") => {
                 self.pip_settings = false;
                 if self.player_open {
-                    self.player_toggle_fullscreen(window);
+                    self.player_toggle_fullscreen(window, cx);
                 }
                 true
             }
@@ -439,7 +439,7 @@ impl VoicePanel {
             "pip-settings-fullscreen" => {
                 self.pip_settings = false;
                 if self.player_open {
-                    self.player_toggle_fullscreen(window);
+                    self.player_toggle_fullscreen(window, cx);
                 }
             }
             "pip-settings-leave" => {
@@ -469,9 +469,13 @@ impl VoicePanel {
         let corner = local(geometry.corner);
         let panel_rect = picture;
 
-        let image = match role {
-            PipRole::Viewer => self.frame.clone(),
-            PipRole::Publisher => self.screen.preview.clone(),
+        let has_image = match role {
+            PipRole::Viewer => self.frame.is_some(),
+            PipRole::Publisher => self.screen.preview.is_some(),
+        };
+        let canvas = match role {
+            PipRole::Viewer => self.player_canvas.clone(),
+            PipRole::Publisher => self.preview_canvas.clone(),
         };
         // The demand of this frame needs no stored rect: the publisher picture
         // is pure geometry of the PiP box, so the poll and the panel render
@@ -488,19 +492,14 @@ impl VoicePanel {
             .overflow_hidden()
             .bg(rgb(0x080808))
             .on_click(
-                cx.listener(move |panel, event: &gpui::ClickEvent, window, _| {
+                cx.listener(move |panel, event: &gpui::ClickEvent, window, cx| {
                     if role == PipRole::Viewer && event.click_count() == 2 {
-                        panel.player_double_click(window);
+                        panel.player_double_click(window, cx);
                     }
                 }),
             );
-        if let Some(image) = image {
-            picture_div = picture_div.child(
-                img(image)
-                    .w_full()
-                    .h_full()
-                    .object_fit(gpui::ObjectFit::Contain),
-            );
+        if has_image {
+            picture_div = picture_div.child(canvas);
         }
         if !status.is_empty() {
             picture_div = picture_div.child(
@@ -603,11 +602,9 @@ impl VoicePanel {
                         .justify_center()
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(
-                            cx.listener(|panel, _, window, _| {
-                                panel.player_toggle_fullscreen(window)
-                            }),
-                        )
+                        .on_click(cx.listener(|panel, _, window, cx| {
+                            panel.player_toggle_fullscreen(window, cx)
+                        }))
                         .child(super::view::vector_icon(
                             "icons/maximize.svg",
                             12.,

@@ -11,8 +11,10 @@ use crate::error::{Result, UpdateError};
 use crate::timefmt::parse_rfc3339_utc;
 use crate::urls::validate_update_url;
 
-/// Manifest schema implemented by this crate.
+/// Manifest schema implemented by this crate (`latest.json`).
 pub const SCHEMA_VERSION: u32 = 1;
+/// Manifest schema 2 (`latest-v2.json`) with signed file table and per-file `VXZS` patches.
+pub const SCHEMA_V2_VERSION: u32 = 2;
 /// Channel used by the public beta release.
 pub const BETA_CHANNEL: &str = "beta";
 /// Hard cap for a downloaded package or delta.
@@ -41,7 +43,7 @@ pub struct SetupPackage {
     pub sha256: String,
 }
 
-/// Delta package entry.
+/// Delta package entry (schema 1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeltaEntry {
@@ -52,7 +54,18 @@ pub struct DeltaEntry {
     pub sha256: String,
 }
 
-/// Parsed and validated update manifest.
+/// Per-file `VXZS` patch bundle entry (schema 2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeltaV2Entry {
+    pub from_version: String,
+    pub from_files_sha256: String,
+    pub url: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+/// Parsed and validated update manifest (schema 1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -68,16 +81,34 @@ pub struct Manifest {
     pub deltas: Vec<DeltaEntry>,
 }
 
+/// Parsed and validated schema-2 update manifest (`latest-v2.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManifestV2 {
+    pub schema: u32,
+    pub channel: String,
+    pub version: String,
+    pub min_windows: String,
+    pub published_at: String,
+    pub notes: String,
+    pub authenticode: bool,
+    pub full: FullPackage,
+    pub setup: SetupPackage,
+    pub files: Vec<crate::package::PackageFile>,
+    pub deltas: Vec<DeltaV2Entry>,
+}
+
 /// A manifest whose detached Ed25519 signature has been verified.
 ///
 /// The inner manifest is private and the only constructors are
 /// [`crate::verify::verify_and_parse`] and
 /// [`crate::check::check_signed_manifest`], so [`crate::stage::stage_update`]
 /// cannot be called with an unsigned document. Release tooling that creates
-/// and signs a manifest keeps using [`Manifest`] directly.
+/// and signs a manifest keeps using [`Manifest`] / [`ManifestV2`] directly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedManifest {
     manifest: Manifest,
+    v2: Option<ManifestV2>,
     /// Exact bytes the detached signature covered.
     raw: Vec<u8>,
     /// Base64 detached signature. Empty for an in-memory test value that was
@@ -95,23 +126,61 @@ impl VerifiedManifest {
     pub(crate) fn new(manifest: Manifest) -> Self {
         Self {
             manifest,
+            v2: None,
             raw: Vec::new(),
             signature: String::new(),
         }
     }
 
-    /// Wrap a manifest together with the bytes and signature that verified it.
+    /// Wrap a schema-1 manifest together with the bytes and signature that verified it.
     pub(crate) fn with_proof(manifest: Manifest, raw: Vec<u8>, signature: String) -> Self {
         Self {
             manifest,
+            v2: None,
             raw,
             signature,
         }
     }
 
-    /// Borrow the verified manifest.
+    /// Wrap a schema-2 manifest together with the bytes and signature that verified it.
+    pub(crate) fn with_proof_v2(v2: ManifestV2, raw: Vec<u8>, signature: String) -> Self {
+        let manifest = Manifest {
+            schema: SCHEMA_VERSION,
+            channel: v2.channel.clone(),
+            version: v2.version.clone(),
+            min_windows: v2.min_windows.clone(),
+            published_at: v2.published_at.clone(),
+            notes: v2.notes.clone(),
+            authenticode: v2.authenticode,
+            full: v2.full.clone(),
+            setup: v2.setup.clone(),
+            deltas: Vec::new(),
+        };
+        Self {
+            manifest,
+            v2: Some(v2),
+            raw,
+            signature,
+        }
+    }
+
+    /// Borrow the normalized schema-1 view of the verified manifest.
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
+    }
+
+    /// Borrow the schema-2 manifest when parsed from `latest-v2.json`.
+    pub fn v2(&self) -> Option<&ManifestV2> {
+        self.v2.as_ref()
+    }
+
+    /// Schema version of the verified document (`1` or `2`).
+    pub fn schema_version(&self) -> u32 {
+        if self.v2.is_some() {
+            SCHEMA_V2_VERSION
+        } else {
+            SCHEMA_VERSION
+        }
     }
 
     /// Exact signed bytes, or an empty slice for an unsigned test value.
@@ -124,7 +193,7 @@ impl VerifiedManifest {
         &self.signature
     }
 
-    /// Take the verified manifest.
+    /// Take the normalized manifest view.
     pub fn into_manifest(self) -> Manifest {
         self.manifest
     }
@@ -350,6 +419,99 @@ impl Manifest {
         self.deltas.iter().find(|delta| {
             delta.from_version == from_version.to_string()
                 && delta.from_package_sha256 == from_package_sha256
+                && delta.size < self.full.size
+        })
+    }
+}
+
+impl ManifestV2 {
+    /// Parse a schema-2 manifest and validate every field without trusting the JSON.
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let manifest: Self = serde_json::from_slice(bytes)
+            .map_err(|error| UpdateError::InvalidManifest(error.to_string()))?;
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    /// Serialize to canonical compact JSON.
+    pub fn to_json(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("manifest v2 serialization cannot fail")
+    }
+
+    /// Serialize to indented JSON with a trailing newline.
+    pub fn to_pretty_json(&self) -> Vec<u8> {
+        let mut bytes =
+            serde_json::to_vec_pretty(self).expect("manifest v2 serialization cannot fail");
+        bytes.push(b'\n');
+        bytes
+    }
+
+    /// Build the canonical [`crate::package::PackageIndex`] for this release.
+    pub fn package_index(&self) -> crate::package::PackageIndex {
+        crate::package::PackageIndex::new(self.version.clone(), self.files.clone())
+    }
+
+    /// Strict field validation.
+    pub fn validate(&self) -> Result<()> {
+        if self.schema != SCHEMA_V2_VERSION {
+            return Err(UpdateError::UnsupportedSchema(self.schema));
+        }
+        if self.channel.trim().is_empty() || self.channel.len() > 32 {
+            return Err(UpdateError::InvalidManifest("channel is empty".into()));
+        }
+        Version::parse(&self.version)
+            .map_err(|_| UpdateError::InvalidVersion(self.version.clone()))?;
+        WindowsVersion::from_str(&self.min_windows)?;
+        if parse_rfc3339_utc(&self.published_at).is_none() {
+            return Err(UpdateError::InvalidManifest(
+                "published_at is not an RFC 3339 UTC timestamp".into(),
+            ));
+        }
+        if self.notes.len() > MAX_NOTES_BYTES {
+            return Err(UpdateError::InvalidManifest("notes are too large".into()));
+        }
+        validate_url(&self.full.url)?;
+        validate_size("full", self.full.size)?;
+        validate_sha256("full.sha256", &self.full.sha256)?;
+        validate_sha256("full.package_sha256", &self.full.package_sha256)?;
+        if self.full.sha256 != self.full.package_sha256 {
+            return Err(UpdateError::InvalidManifest(
+                "full.sha256 and full.package_sha256 must match".into(),
+            ));
+        }
+        validate_url(&self.setup.url)?;
+        validate_size("setup", self.setup.size)?;
+        validate_sha256("setup.sha256", &self.setup.sha256)?;
+        self.package_index().validate()?;
+        if self.deltas.len() > MAX_DELTAS {
+            return Err(UpdateError::InvalidManifest("too many deltas".into()));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for delta in &self.deltas {
+            Version::parse(&delta.from_version)
+                .map_err(|_| UpdateError::InvalidVersion(delta.from_version.clone()))?;
+            validate_sha256("delta.from_files_sha256", &delta.from_files_sha256)?;
+            validate_sha256("delta.sha256", &delta.sha256)?;
+            validate_url(&delta.url)?;
+            validate_size("delta", delta.size)?;
+            if !seen.insert((delta.from_version.clone(), delta.from_files_sha256.clone())) {
+                return Err(UpdateError::InvalidManifest(
+                    "duplicate delta base entry".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Pick a v2 per-file patch bundle matching the installed version and files hash.
+    pub fn select_delta(
+        &self,
+        from_version: &Version,
+        from_files_sha256: &str,
+    ) -> Option<&DeltaV2Entry> {
+        self.deltas.iter().find(|delta| {
+            delta.from_version == from_version.to_string()
+                && delta.from_files_sha256 == from_files_sha256
                 && delta.size < self.full.size
         })
     }

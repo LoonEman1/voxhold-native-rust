@@ -371,6 +371,25 @@ impl Live {
         outcomes: Vec<PublisherOutcome>,
         viewer: &mut Viewer,
     ) -> Result<bool, SessionEnd> {
+        self.apply_screen_with_mode(outcomes, viewer, None).await
+    }
+
+    pub(super) async fn apply_screen_offline(
+        &mut self,
+        outcomes: Vec<PublisherOutcome>,
+        viewer: &mut Viewer,
+        queued_sends: &mut Vec<Signal>,
+    ) -> Result<bool, SessionEnd> {
+        self.apply_screen_with_mode(outcomes, viewer, Some(queued_sends))
+            .await
+    }
+
+    async fn apply_screen_with_mode(
+        &mut self,
+        outcomes: Vec<PublisherOutcome>,
+        viewer: &mut Viewer,
+        mut offline_sends: Option<&mut Vec<Signal>>,
+    ) -> Result<bool, SessionEnd> {
         let mut work: VecDeque<PublisherOutcome> = outcomes.into();
         while let Some(outcome) = work.pop_front() {
             match outcome {
@@ -412,11 +431,23 @@ impl Live {
                 }
                 PublisherOutcome::LeaveViewer => {
                     let outcomes = viewer.leave(Instant::now());
-                    if !self.apply(outcomes, viewer).await? {
+                    let ok = match offline_sends.as_deref_mut() {
+                        Some(queue) => self.apply_offline(outcomes, viewer, queue).await?,
+                        None => self.apply(outcomes, viewer).await?,
+                    };
+                    if !ok {
                         return Ok(false);
                     }
                 }
-                PublisherOutcome::Send(signal) => self.send_signal(signal).await?,
+                PublisherOutcome::Send(signal) => {
+                    if let Some(queue) = offline_sends.as_deref_mut() {
+                        if queue.len() < 64 {
+                            queue.push(signal);
+                        }
+                    } else {
+                        self.send_signal(signal).await?;
+                    }
+                }
                 PublisherOutcome::SetBitrate {
                     attempt,
                     op,
@@ -520,11 +551,31 @@ impl Live {
     /// Leave/logout/reconnect: the pending capture is cancelled and the running
     /// one starts closing before the socket is touched (the join itself runs on
     /// the release thread), and a late picker of this session is rejected.
+    /// Leave/logout/reconnect: the pending capture is cancelled and the running
+    /// one starts closing before the socket is touched (the join itself runs on
+    /// the release thread), and a late picker of this session is rejected.
     pub(super) async fn abandon_screen(&mut self, viewer: &mut Viewer) -> Result<(), SessionEnd> {
+        self.abandon_screen_with_mode(viewer, None).await
+    }
+
+    pub(super) async fn abandon_screen_offline(&mut self, viewer: &mut Viewer) {
+        let mut discarded = Vec::new();
+        let _ = self
+            .abandon_screen_with_mode(viewer, Some(&mut discarded))
+            .await;
+    }
+
+    async fn abandon_screen_with_mode(
+        &mut self,
+        viewer: &mut Viewer,
+        offline_sends: Option<&mut Vec<Signal>>,
+    ) -> Result<(), SessionEnd> {
         self.drop_restart_prep();
         let _ = self.cancel_screen_prep(None);
         let outcomes = self.publisher.abandon();
-        let _ = self.apply_screen(outcomes, viewer).await?;
+        let _ = self
+            .apply_screen_with_mode(outcomes, viewer, offline_sends)
+            .await?;
         self.release_engine();
         self.screen_demand.disable();
         self.screen_preview.clear();
@@ -940,15 +991,39 @@ impl Live {
         controller: &crate::controller::VoiceController,
         viewer: &mut Viewer,
     ) -> Result<(), SessionEnd> {
+        self.handle_screen_command_with_mode(command, controller, viewer, None)
+            .await
+    }
+
+    pub(super) async fn handle_screen_command_offline(
+        &mut self,
+        command: ScreenCommand,
+        controller: &crate::controller::VoiceController,
+        viewer: &mut Viewer,
+        queued_sends: &mut Vec<Signal>,
+    ) -> Result<(), SessionEnd> {
+        self.handle_screen_command_with_mode(command, controller, viewer, Some(queued_sends))
+            .await
+    }
+
+    async fn handle_screen_command_with_mode(
+        &mut self,
+        command: ScreenCommand,
+        controller: &crate::controller::VoiceController,
+        viewer: &mut Viewer,
+        mut offline_sends: Option<&mut Vec<Signal>>,
+    ) -> Result<(), SessionEnd> {
         let now = Instant::now();
         match command {
             ScreenCommand::OpenPicker { picker } => {
                 let outcomes = self.publisher.begin_picker(picker);
-                self.apply_screen(outcomes, viewer).await?;
+                self.apply_screen_with_mode(outcomes, viewer, offline_sends)
+                    .await?;
             }
             ScreenCommand::CancelPicker { picker } => {
                 let outcomes = self.publisher.cancel_picker(picker);
-                self.apply_screen(outcomes, viewer).await?;
+                self.apply_screen_with_mode(outcomes, viewer, offline_sends)
+                    .await?;
             }
             ScreenCommand::Stop => {
                 // One stop intent also cancels a capture that is still being
@@ -956,21 +1031,24 @@ impl Live {
                 self.drop_restart_prep();
                 let _ = self.cancel_screen_prep(None);
                 let outcomes = self.publisher.stop(now);
-                self.apply_screen(outcomes, viewer).await?;
+                self.apply_screen_with_mode(outcomes, viewer, offline_sends)
+                    .await?;
             }
             ScreenCommand::CancelRestart { op } => {
                 // The dialog that requested the change is gone. The live
                 // attempt was never stopped and stays exactly as it was; a
                 // cancel of an older operation is ignored.
                 let outcomes = self.cancel_restart_for_op(op);
-                self.apply_screen(outcomes, viewer).await?;
+                self.apply_screen_with_mode(outcomes, viewer, offline_sends)
+                    .await?;
             }
             ScreenCommand::ContinueOnCpu => {
                 // The failed GPU attempt already released its encoder and sent
                 // `stream.stop`; this starts a fresh CPU attempt through the
                 // ordinary preparation and `stream.start` path.
                 let outcomes = self.publisher.continue_on_cpu(now);
-                self.apply_screen(outcomes, viewer).await?;
+                self.apply_screen_with_mode(outcomes, viewer, offline_sends)
+                    .await?;
             }
             ScreenCommand::Publish {
                 picker,
@@ -979,9 +1057,11 @@ impl Live {
                 slot_available,
             } => {
                 let connection = self.set_connection(controller.resume_connection_id.clone());
-                self.apply_screen(connection, viewer).await?;
+                self.apply_screen_with_mode(connection, viewer, offline_sends.as_deref_mut())
+                    .await?;
                 let joined = self.set_joined(controller.joined);
-                self.apply_screen(joined, viewer).await?;
+                self.apply_screen_with_mode(joined, viewer, offline_sends.as_deref_mut())
+                    .await?;
                 self.access = ScreenAccess {
                     stream_permission,
                     slot_available,
@@ -989,7 +1069,8 @@ impl Live {
                 self.publisher.set_access(self.access_value());
                 let viewer_active = viewer_conflicts(viewer);
                 let outcomes = self.publisher.publish(picker, request, viewer_active, now);
-                self.apply_screen(outcomes, viewer).await?;
+                self.apply_screen_with_mode(outcomes, viewer, offline_sends)
+                    .await?;
             }
             ScreenCommand::Restart {
                 op,
@@ -1012,9 +1093,11 @@ impl Live {
                 let _ = self.cancel_screen_prep(None);
                 self.drop_restart_prep();
                 let connection = self.set_connection(controller.resume_connection_id.clone());
-                self.apply_screen(connection, viewer).await?;
+                self.apply_screen_with_mode(connection, viewer, offline_sends.as_deref_mut())
+                    .await?;
                 let joined = self.set_joined(controller.joined);
-                self.apply_screen(joined, viewer).await?;
+                self.apply_screen_with_mode(joined, viewer, offline_sends.as_deref_mut())
+                    .await?;
                 self.access = ScreenAccess {
                     stream_permission,
                     slot_available,
@@ -1027,17 +1110,20 @@ impl Live {
                     .unwrap_or(QualityChange::Restart);
                 if change == QualityChange::LiveBitrate {
                     let outcomes = self.publisher.apply_quality(op, request, now);
-                    self.apply_screen(outcomes, viewer).await?;
+                    self.apply_screen_with_mode(outcomes, viewer, offline_sends)
+                        .await?;
                     return Ok(());
                 }
                 let outcomes = self.publisher.preflight_started(op);
-                self.apply_screen(outcomes, viewer).await?;
+                self.apply_screen_with_mode(outcomes, viewer, offline_sends.as_deref_mut())
+                    .await?;
                 if self.publisher.phase() != crate::publisher::Phase::Live {
                     return Ok(());
                 }
                 if let Err(message) = self.start_restart_prep(op, request) {
                     let outcomes = self.publisher.preflight_failed(op, &message);
-                    self.apply_screen(outcomes, viewer).await?;
+                    self.apply_screen_with_mode(outcomes, viewer, offline_sends)
+                        .await?;
                 }
             }
         }

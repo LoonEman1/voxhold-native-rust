@@ -88,7 +88,7 @@ async fn fullscreen_player_occludes_underlying_hover_tooltips_and_clicks(cx: &mu
         voice.update(app, |panel, cx| {
             panel.test_attach_detached_handle();
             panel.watch(audio_publication(7, "bob-screen", 2), window, cx);
-            panel.player_toggle_fullscreen(window);
+            panel.player_toggle_fullscreen(window, cx);
         });
     });
     draw(&mut visual);
@@ -312,7 +312,7 @@ async fn pip_with_audio_exposes_fullscreen_and_panel_clears_footer(cx: &mut Test
 
     // Exit fullscreen, then enter via PiP header button.
     visual.update(|window, app| {
-        voice.update(app, |panel, _| panel.exit_fullscreen(window));
+        voice.update(app, |panel, cx| panel.exit_fullscreen(window, cx));
     });
     draw(&mut visual);
     assert!(!voice.read_with(&*visual, |panel, _| panel.player_fullscreen()));
@@ -326,7 +326,7 @@ async fn pip_with_audio_exposes_fullscreen_and_panel_clears_footer(cx: &mut Test
 
     // Exit fullscreen, then enter via double-click on pip-picture.
     visual.update(|window, app| {
-        voice.update(app, |panel, _| panel.exit_fullscreen(window));
+        voice.update(app, |panel, cx| panel.exit_fullscreen(window, cx));
     });
     draw(&mut visual);
     let pic_pt = center_of(&mut visual, "pip-picture");

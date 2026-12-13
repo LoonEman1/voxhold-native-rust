@@ -56,9 +56,9 @@ use crate::{
 };
 
 /// How long the capture may deliver nothing before the attempt is failed.
-/// Covers a minimized window, a closed window and an unplugged monitor that
-/// the capturer reports late or not at all.
-const FRAME_TIMEOUT: Duration = Duration::from_secs(5);
+/// Covers a 3.5-5 s Windows HDR / display-mode toggle as well as a closed
+/// window or unplugged monitor that the capturer reports late or not at all.
+const FRAME_TIMEOUT: Duration = Duration::from_secs(7);
 /// A disconnection that does not recover is treated as a dead SFU session.
 const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(18);
 /// The server may hold up to 64 pending candidates; a burst plus an offer must
@@ -861,6 +861,7 @@ async fn run(
     // failure paths use to offer «Продолжить на процессоре». The codec never
     // changes and nothing is substituted automatically.
     let cpu_available = negotiation::sender_profile(request.codec).is_ok();
+    let source_identity = request.source.identity();
     let pump = match gpu.take() {
         Some(encoder) => tokio::spawn(gpu_frame_loop(
             producer,
@@ -873,6 +874,7 @@ async fn run(
             (width, height),
             cpu_available,
             request.codec,
+            source_identity,
         )),
         None => tokio::spawn(frame_loop(
             producer,
@@ -882,6 +884,7 @@ async fn run(
             counters.clone(),
             request.quality.fps,
             (width, height),
+            source_identity,
         )),
     };
     // The last quality really applied to the live senders. The backend's

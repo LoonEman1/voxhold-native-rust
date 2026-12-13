@@ -9,7 +9,7 @@ use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair, UnparsedPublicKey, ED25519};
 
 use crate::error::{Result, UpdateError};
-use crate::manifest::{Manifest, VerifiedManifest};
+use crate::manifest::{Manifest, ManifestV2, VerifiedManifest, SCHEMA_V2_VERSION, SCHEMA_VERSION};
 
 /// Base64 text compiled into the client.
 ///
@@ -64,7 +64,12 @@ pub fn verify_bytes(key: &UpdatePublicKey, message: &[u8], signature_base64: &st
         .map_err(|_| UpdateError::BadSignature)
 }
 
-/// Verify the signature first, then parse and validate the manifest.
+#[derive(serde::Deserialize)]
+struct SchemaPeek {
+    schema: u32,
+}
+
+/// Verify the signature first, then parse and validate the manifest (`schema: 1` or `schema: 2`).
 ///
 /// The returned value is the only way to obtain a [`VerifiedManifest`], which
 /// staging requires.
@@ -74,12 +79,27 @@ pub fn verify_and_parse(
     signature_base64: &str,
 ) -> Result<VerifiedManifest> {
     verify_bytes(key, manifest_bytes, signature_base64)?;
-    let manifest = Manifest::parse(manifest_bytes)?;
-    Ok(VerifiedManifest::with_proof(
-        manifest,
-        manifest_bytes.to_vec(),
-        signature_base64.trim().to_string(),
-    ))
+    let peek: SchemaPeek = serde_json::from_slice(manifest_bytes)
+        .map_err(|error| UpdateError::InvalidManifest(error.to_string()))?;
+    match peek.schema {
+        SCHEMA_VERSION => {
+            let manifest = Manifest::parse(manifest_bytes)?;
+            Ok(VerifiedManifest::with_proof(
+                manifest,
+                manifest_bytes.to_vec(),
+                signature_base64.trim().to_string(),
+            ))
+        }
+        SCHEMA_V2_VERSION => {
+            let manifest = ManifestV2::parse(manifest_bytes)?;
+            Ok(VerifiedManifest::with_proof_v2(
+                manifest,
+                manifest_bytes.to_vec(),
+                signature_base64.trim().to_string(),
+            ))
+        }
+        other => Err(UpdateError::UnsupportedSchema(other)),
+    }
 }
 
 /// Generate a new Ed25519 key pair.

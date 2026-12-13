@@ -40,6 +40,9 @@ impl Voxhold {
         let (server, channel_id) = (self.server, self.channel);
         let runtime = self.runtime.clone();
         let drafts = self.drafts.clone();
+        let self_user_id = self.self_user_id;
+        let palette = self.palette;
+        let can_mark = self.can_mark_thread_read();
         let panel = cx.new(|cx| {
             thread_panel::ThreadPanel::new(
                 client, runtime, server, channel_id, root, writable, access, drafts, window, cx,
@@ -49,6 +52,9 @@ impl Voxhold {
         let owner = cx.entity().downgrade();
         panel.update(cx, |panel, _| {
             panel.set_context(news, owner, session);
+            panel.set_read_allowed(can_mark);
+            panel.set_self_user_id(self_user_id);
+            panel.set_palette(palette);
             panel.set_close_handler(Box::new(move |cx| {
                 if let Some(view) = weak.upgrade() {
                     view.update(cx, |view, cx| {
@@ -189,9 +195,11 @@ impl Voxhold {
             );
             clear = panel_open && finished == draft::Finish::Cleared;
         }
+        let can_mark = self.can_mark_thread_read();
         if panel_open {
             if let Some(panel) = &self.thread {
                 panel.update(cx, |panel, cx| {
+                    panel.set_read_allowed(can_mark);
                     panel.apply_send_result(
                         attempt,
                         plan.key,
@@ -211,5 +219,28 @@ impl Voxhold {
     /// its own snapshot and revision rule.
     pub(super) fn sync_thread_root(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.sync_open_views(cx);
+    }
+
+    pub(crate) fn can_mark_thread_read(&self) -> bool {
+        self.window_active && !self.hidden_to_tray
+    }
+
+    pub(super) fn sync_thread_read_allowed(&mut self, cx: &mut Context<Self>) {
+        let allowed = self.can_mark_thread_read();
+        if let Some(thread) = self.thread.clone() {
+            thread.update(cx, |thread, _| thread.set_read_allowed(allowed));
+        }
+    }
+
+    pub(super) fn retry_thread_read(&mut self, cx: &mut Context<Self>) {
+        let allowed = self.can_mark_thread_read();
+        if let Some(thread) = self.thread.clone() {
+            thread.update(cx, |thread, cx| {
+                thread.set_read_allowed(allowed);
+                if allowed && self.show_thread {
+                    thread.retry_pending_read(cx);
+                }
+            });
+        }
     }
 }

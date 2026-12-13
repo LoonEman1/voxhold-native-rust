@@ -266,17 +266,36 @@ impl VoiceController {
                 mid: Some(mid),
                 ..
             } => {
+                let stale_tracks: Vec<String> = self
+                    .track_mids
+                    .iter()
+                    .filter(|(existing_id, existing_mid)| {
+                        existing_mid.as_str() == mid && existing_id.as_str() != track_id
+                    })
+                    .map(|(existing_id, _)| existing_id.clone())
+                    .collect();
+                let mut actions = Vec::new();
+                for stale in stale_tracks {
+                    self.track_mids.remove(&stale);
+                    if self.tracks.remove(&stale).is_some() {
+                        actions.push(Action::Media(Command::Volume {
+                            track_id: stale,
+                            gain: 0.0,
+                            muted: true,
+                        }));
+                    }
+                }
                 self.track_mids.insert(track_id.clone(), mid.clone());
                 if let Some(owner) = self.owners.get(&mid) {
                     self.tracks.insert(track_id.clone(), owner.clone());
                     let (gain, muted) = self.source_for(owner);
-                    return vec![Action::Media(Command::Volume {
+                    actions.push(Action::Media(Command::Volume {
                         track_id,
                         gain,
                         muted,
-                    })];
+                    }));
                 }
-                vec![]
+                actions
             }
             Event::Level {
                 track_id: Some(id),
@@ -424,15 +443,28 @@ impl VoiceController {
                         .iter()
                         .map(|(track, mid)| (track.clone(), mid.clone()))
                         .collect();
+                    let mut removed_tracks = Vec::new();
                     for (track, mid) in known {
                         if let Some(owner) = owners.get(&mid) {
                             self.tracks.insert(track, owner.clone());
                         } else {
-                            self.tracks.remove(&track);
+                            self.track_mids.remove(&track);
+                            if self.tracks.remove(&track).is_some() {
+                                removed_tracks.push(track);
+                            }
                         }
                     }
                     self.owners = owners;
                     let mut actions = vec![Action::Media(Command::Offer { sdp: sdp.into() })];
+                    // Silence removed/deactivated receivers right away so a
+                    // draining NativeAudioStream cannot play at default gain.
+                    for track in removed_tracks {
+                        actions.push(Action::Media(Command::Volume {
+                            track_id: track,
+                            gain: 0.0,
+                            muted: true,
+                        }));
+                    }
                     // Apply the configured gain again to receivers that
                     // survived the renegotiation without another on_track.
                     for (track, owner) in &self.tracks {
@@ -473,6 +505,21 @@ impl VoiceController {
                         if kind == "voice.participant_left" {
                             self.local_mutes.remove(&p.connection_id);
                             self.speaking.remove(&p.connection_id);
+                            let left_tracks: Vec<String> = self
+                                .tracks
+                                .iter()
+                                .filter(|(_, owner)| owner.as_str() == p.connection_id)
+                                .map(|(track, _)| track.clone())
+                                .collect();
+                            for track in left_tracks {
+                                self.tracks.remove(&track);
+                                self.track_mids.remove(&track);
+                                out.push(Action::Media(Command::Volume {
+                                    track_id: track,
+                                    gain: 0.0,
+                                    muted: true,
+                                }));
+                            }
                         } else {
                             self.participants.push(p);
                         }

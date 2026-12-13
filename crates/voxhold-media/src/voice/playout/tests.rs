@@ -805,3 +805,91 @@ fn switching_the_sink_restarts_the_stability_window() {
     playout.test_rewind_start(STABLE_AFTER + Duration::from_millis(10));
     assert!(playout.stable(Instant::now()));
 }
+
+#[tokio::test]
+async fn rotating_over_65_tracks_prunes_dead_sources_and_keeps_66th_audible() {
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let (open, _) = failing_then_open(0, writes);
+    let mut session = session_with_mixer(open);
+
+    // Rotate 66 tracks one by one: each track is offered, receives a Volume
+    // command, and then its attachment is pruned/detached (simulating speakers
+    // leaving). Without pruning `Session::sources`, the 65th/66th track would
+    // hit the 64-source cap and be ignored/muted!
+    for index in 0..66 {
+        let track_id = format!("speaker-{index}");
+        let track = synthetic_track(&track_id);
+        session.test_offer_track(&track_id, track);
+        session.pump_track_arrivals();
+        session
+            .apply(
+                Command::Volume {
+                    track_id: track_id.clone(),
+                    gain: 1.25,
+                    muted: false,
+                },
+                &session.events.clone(),
+            )
+            .await
+            .expect("volume command applies");
+        assert!(
+            session.sources.contains_key(&track_id),
+            "speaker {index} must not be dropped at the 64-track boundary"
+        );
+        // Simulate speaker leaving: their track ends and is removed from TrackSet.
+        if let Ok(mut tracks) = session.playout_tracks.lock() {
+            tracks.test_remove(&track_id);
+        }
+        session.prune_dead_sources();
+        assert!(
+            session.sources.is_empty(),
+            "dead speaker {index} must be pruned from Session::sources"
+        );
+    }
+    // Verify 66th speaker stays audible even without pruning previous ones until cap.
+    let mut live_ids = Vec::new();
+    for index in 0..64 {
+        let track_id = format!("batch-1-{index}");
+        session.test_offer_track(&track_id, synthetic_track(&track_id));
+        session.pump_track_arrivals();
+        session
+            .apply(
+                Command::Volume {
+                    track_id: track_id.clone(),
+                    gain: 1.0,
+                    muted: false,
+                },
+                &session.events.clone(),
+            )
+            .await
+            .unwrap();
+        live_ids.push(track_id);
+    }
+    assert_eq!(session.sources.len(), 64);
+    // Drop one dead track from TrackSet (simulating speaker 0 leaving), then
+    // speaker 65 arrives: Command::Volume must auto-prune the dead track and
+    // accept the 65th speaker!
+    let dropped = live_ids.remove(0);
+    if let Ok(mut tracks) = session.playout_tracks.lock() {
+        tracks.test_remove(&dropped);
+    }
+    let next_id = "speaker-65".to_owned();
+    session.test_offer_track(&next_id, synthetic_track(&next_id));
+    session.pump_track_arrivals();
+    session
+        .apply(
+            Command::Volume {
+                track_id: next_id.clone(),
+                gain: 1.5,
+                muted: false,
+            },
+            &session.events.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        session.sources.contains_key(&next_id),
+        "65th speaker must not be muted after earlier speaker departed"
+    );
+    assert!(!session.sources.contains_key(&dropped));
+}

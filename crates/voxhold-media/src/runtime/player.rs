@@ -14,6 +14,7 @@ impl Live {
     /// lost transport all call this before their viewer outcomes (including
     /// `stream.leave`) are executed.
     pub(super) fn close_stream(&mut self) {
+        self.stream_commands = None;
         close_player(&mut self.stream, &mut self.stream_selection, &self.frame);
     }
 }

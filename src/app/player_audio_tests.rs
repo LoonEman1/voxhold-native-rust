@@ -59,7 +59,7 @@ impl Render for TestPlayerHost {
                 let key = event.keystroke.key.to_lowercase();
                 if key == "escape" {
                     let handled = host.voice.update(cx, |panel, cx| {
-                        panel.player_escape(window) || panel.pip_escape(window, cx)
+                        panel.player_escape(window, cx) || panel.pip_escape(window, cx)
                     });
                     if handled {
                         cx.stop_propagation();
@@ -389,7 +389,7 @@ async fn escape_closes_popover_before_exiting_fullscreen(cx: &mut TestAppContext
     visual.update(|window, app| {
         voice.update(app, |panel, cx| {
             panel.watch(publication(true, "bob-screen", 2), window, cx);
-            panel.player_toggle_fullscreen(window);
+            panel.player_toggle_fullscreen(window, cx);
         });
     });
     draw(&mut visual);

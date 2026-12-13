@@ -112,7 +112,10 @@ impl Session {
         self.input_stable_since = None;
         self.mic = Some(mic);
         self.controls.input = input.clone();
-        self.input_opened = input;
+        self.input_opened = input.clone();
+        if input.is_none() {
+            self.active_default_input_guid = (self.default_endpoint)(true, true);
+        }
         self.input_index = None;
         self.report_audio(events);
         Ok(())
@@ -179,7 +182,10 @@ impl Session {
         self.input_connected = false;
         self.input_stable_since = None;
         self.controls.input = input.clone();
-        self.input_opened = input;
+        self.input_opened = input.clone();
+        if input.is_none() {
+            self.active_default_input_guid = (self.default_endpoint)(true, true);
+        }
         self.input_index = Some(index);
         self.report_audio(events);
         Ok(())

@@ -10,7 +10,7 @@ use crate::test_support::TestServer;
 use gpui::{TestAppContext, VisualTestContext};
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 fn event(kind: &str) -> voxhold_api::RealtimeEvent {
     voxhold_api::RealtimeEvent {
@@ -28,16 +28,10 @@ fn tick(
     events: Vec<voxhold_api::RealtimeEvent>,
     overflow: bool,
 ) {
-    let (tx, rx) = std::sync::mpsc::sync_channel(16);
-    for event in events {
-        tx.send(event).expect("queue event");
-    }
-    drop(tx);
     visual.update(|window, app| {
         view.update(app, |v, cx| {
-            v.events = Some(Arc::new(Mutex::new(rx)));
             v.events_overflow.store(overflow, Ordering::Relaxed);
-            v.process_realtime_batch(window, cx);
+            v.deliver_test_events(events, window, cx);
         });
     });
 }

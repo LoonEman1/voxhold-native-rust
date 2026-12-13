@@ -26,44 +26,46 @@ pub fn open(href: &str) -> Result<(), String> {
     let Some(url) = parse_openable_url(href) else {
         return Err("Не удалось открыть ссылку.".into());
     };
-    let canonical = url.as_str();
+    let canonical = url.as_str().to_owned();
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
+        // Offload ShellExecuteW onto a detached thread so cold browser/DDE
+        // startup never freezes the GPUI UI thread for seconds.
+        std::thread::Builder::new()
+            .name("voxhold-open-url".into())
+            .spawn(move || {
+                use std::os::windows::ffi::OsStrExt;
 
-        #[link(name = "shell32")]
-        unsafe extern "system" {
-            fn ShellExecuteW(
-                window: *mut core::ffi::c_void,
-                operation: *const u16,
-                file: *const u16,
-                parameters: *const u16,
-                directory: *const u16,
-                show: i32,
-            ) -> *mut core::ffi::c_void;
-        }
+                #[link(name = "shell32")]
+                unsafe extern "system" {
+                    fn ShellExecuteW(
+                        window: *mut core::ffi::c_void,
+                        operation: *const u16,
+                        file: *const u16,
+                        parameters: *const u16,
+                        directory: *const u16,
+                        show: i32,
+                    ) -> *mut core::ffi::c_void;
+                }
 
-        let wide = |value: &std::ffi::OsStr| -> Vec<u16> {
-            value.encode_wide().chain(std::iter::once(0)).collect()
-        };
-        let operation = wide(std::ffi::OsStr::new("open"));
-        let target = wide(std::ffi::OsStr::new(canonical));
-        let result = unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                operation.as_ptr(),
-                target.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                1,
-            )
-        } as isize;
-        // ShellExecuteW returns a value greater than 32 on success.
-        if result > 32 {
-            Ok(())
-        } else {
-            Err("Не удалось открыть ссылку.".into())
-        }
+                let wide = |value: &std::ffi::OsStr| -> Vec<u16> {
+                    value.encode_wide().chain(std::iter::once(0)).collect()
+                };
+                let operation = wide(std::ffi::OsStr::new("open"));
+                let target = wide(std::ffi::OsStr::new(&canonical));
+                unsafe {
+                    let _ = ShellExecuteW(
+                        std::ptr::null_mut(),
+                        operation.as_ptr(),
+                        target.as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        1,
+                    );
+                }
+            })
+            .map_err(|_| "Не удалось открыть ссылку.".to_string())?;
+        Ok(())
     }
     #[cfg(not(windows))]
     {

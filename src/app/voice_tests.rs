@@ -371,9 +371,9 @@ async fn escape_and_f_leave_fullscreen_without_leaving_the_call(cx: &mut TestApp
     draw(&mut visual);
     focus_room(&mut visual, &voice);
     visual.update(|window, app| {
-        voice.update(app, |panel, _| {
+        voice.update(app, |panel, cx| {
             panel.test_open_player(publication(7, "alice", 1));
-            panel.player_toggle_fullscreen(window);
+            panel.player_toggle_fullscreen(window, cx);
         });
     });
     draw(&mut visual);
@@ -391,7 +391,7 @@ async fn escape_and_f_leave_fullscreen_without_leaving_the_call(cx: &mut TestApp
 
     // Fullscreen and F leave it again.
     visual.update(|window, app| {
-        voice.update(app, |panel, _| panel.player_toggle_fullscreen(window));
+        voice.update(app, |panel, cx| panel.player_toggle_fullscreen(window, cx));
     });
     draw(&mut visual);
     visual.simulate_keystrokes("f");
@@ -682,7 +682,7 @@ async fn ended_in_fullscreen_restores_the_window_and_closes_the_player(cx: &mut 
     visual.update(|window, app| {
         voice.update(app, |panel, cx| {
             panel.test_open_player(publication(7, "alice", 1));
-            panel.player_toggle_fullscreen(window);
+            panel.player_toggle_fullscreen(window, cx);
             assert!(panel.player_fullscreen());
             panel.test_apply_update(
                 voxhold_media::runtime::VoiceUpdate::Ended(Some(
@@ -1071,7 +1071,7 @@ async fn the_decoder_viewport_tracks_the_fullscreen_picture(cx: &mut TestAppCont
     let (mut visual, _view, voice) = fixture(cx);
     draw(&mut visual);
     visual.update(|window, app| {
-        voice.update(app, |panel, _| {
+        voice.update(app, |panel, cx| {
             panel.test_attach_detached_handle();
             panel.set_scale(1.0);
             panel.test_open_player(publication(7, "alice", 1));
@@ -1083,7 +1083,7 @@ async fn the_decoder_viewport_tracks_the_fullscreen_picture(cx: &mut TestAppCont
             );
             // The production fullscreen action must request the fullscreen
             // picture on its own; the test adds no manual viewport sync.
-            panel.player_toggle_fullscreen(window);
+            panel.player_toggle_fullscreen(window, cx);
             assert!(panel.player_fullscreen());
             assert_eq!(
                 panel.test_take_viewport(),
@@ -1105,8 +1105,8 @@ async fn the_decoder_viewport_tracks_the_fullscreen_picture(cx: &mut TestAppCont
     });
     // Leaving fullscreen returns to the floating picture at the same scale.
     visual.update(|window, app| {
-        voice.update(app, |panel, _| {
-            panel.exit_fullscreen(window);
+        voice.update(app, |panel, cx| {
+            panel.exit_fullscreen(window, cx);
             assert!(!panel.player_fullscreen());
             assert_eq!(panel.test_take_viewport(), Some((716, 405)));
         });

@@ -3,22 +3,19 @@
 //! Commands:
 //!
 //! ```text
-//! keygen  --out <pkcs8.b64>
-//! pack    --dir <dir> --version <v> --out <zip>
-//! unpack  --zip <zip> --out <dir>
-//! delta   --base <zip> --target <zip> --out <delta.zip>
+//! keygen   --out <pkcs8.b64>
+//! pack     --dir <dir> --version <v> --out <zip>
+//! unpack   --zip <zip> --out <dir>
+//! delta    --base <zip> --target <zip> --out <delta.zip>
+//! delta-v2 --base <zip> --target <zip> --out <patch.zip>
 //! manifest --full <zip> --setup <exe> --version <v> --notes-file <file> --out <dir>
 //!          [--channel beta] [--base-url <url>] [--min-windows 10.0.19041]
-//!          [--published-at <rfc3339>] [--delta <delta.zip>]... [--delta-base-url <url>]
-//!          [--authenticode] [--key-file <pkcs8.b64>]
-//! verify  --manifest <latest.json> --sig <latest.json.sig>
+//!          [--published-at <rfc3339>] [--delta <delta.zip>]... [--delta-v2 <patch.zip>]...
+//!          [--delta-base-url <url>] [--authenticode] [--key-file <pkcs8.b64>]
+//! verify   --manifest <latest.json|latest-v2.json> --sig <sig>
 //!          [--pubkey <base64>] [--pubkey-file <file>]
-//!          [--full <zip>] [--setup <exe>] [--delta <delta.zip>]...
+//!          [--full <zip>] [--setup <exe>] [--delta <delta.zip>]... [--delta-v2 <patch.zip>]...
 //! ```
-//!
-//! The signing key comes from `VOXHOLD_UPDATE_SIGNING_KEY` (base64 PKCS#8) or
-//! `--key-file`. A missing key is an error: the tool never publishes an
-//! unsigned manifest.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -26,8 +23,11 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use semver::Version;
-use voxhold_update::manifest::{DeltaEntry, FullPackage, Manifest, SetupPackage, BETA_CHANNEL};
-use voxhold_update::package::{self, sha256_hex};
+use voxhold_update::manifest::{
+    DeltaEntry, DeltaV2Entry, FullPackage, Manifest, ManifestV2, SetupPackage, BETA_CHANNEL,
+    SCHEMA_V2_VERSION,
+};
+use voxhold_update::package::{self, canonical_hash, sha256_hex};
 use voxhold_update::timefmt::format_rfc3339;
 use voxhold_update::urls::validate_update_url;
 use voxhold_update::verify::{self, UpdatePublicKey};
@@ -55,6 +55,7 @@ fn run(arguments: Vec<String>) -> Result<(), String> {
         "pack" => pack(&options),
         "unpack" => unpack(&options),
         "delta" => delta(&options),
+        "delta-v2" => delta_v2(&options),
         "manifest" => manifest(&options),
         "verify" => verify(&options),
         "--help" | "-h" | "help" => {
@@ -65,7 +66,7 @@ fn run(arguments: Vec<String>) -> Result<(), String> {
     }
 }
 
-const USAGE: &str = "commands: keygen, pack, unpack, delta, manifest, verify";
+const USAGE: &str = "commands: keygen, pack, unpack, delta, delta-v2, manifest, verify";
 
 fn usage() -> String {
     USAGE.to_string()
@@ -186,6 +187,30 @@ fn delta(options: &Options) -> Result<(), String> {
     Ok(())
 }
 
+fn delta_v2(options: &Options) -> Result<(), String> {
+    let base =
+        std::fs::read(options.one("base")?).map_err(|error| format!("base package: {error}"))?;
+    let target = std::fs::read(options.one("target")?)
+        .map_err(|error| format!("target package: {error}"))?;
+    let out = PathBuf::from(options.one("out")?);
+    let bytes =
+        voxhold_update::delta_v2::create_v2(&base, &target).map_err(|error| error.to_string())?;
+    let manifest =
+        voxhold_update::delta_v2::read_v2_manifest(&bytes).map_err(|error| error.to_string())?;
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("{}: {error}", parent.display()))?;
+    }
+    std::fs::write(&out, &bytes).map_err(|error| format!("{}: {error}", out.display()))?;
+    println!("sha256={}", sha256_hex(&bytes));
+    println!("size={}", bytes.len());
+    println!("from_version={}", manifest.from_version);
+    println!("to_version={}", manifest.to_version);
+    println!("from_files_sha256={}", manifest.from_files_sha256);
+    println!("to_files_sha256={}", manifest.to_files_sha256);
+    Ok(())
+}
+
 fn manifest(options: &Options) -> Result<(), String> {
     let full_path = PathBuf::from(options.one("full")?);
     let setup_path = PathBuf::from(options.one("setup")?);
@@ -223,6 +248,7 @@ fn manifest(options: &Options) -> Result<(), String> {
         ));
     }
     let full_sha = sha256_hex(&full_bytes);
+    let full_files_sha = canonical_hash(&full_index.files);
     let setup_bytes =
         std::fs::read(&setup_path).map_err(|error| format!("{}: {error}", setup_path.display()))?;
 
@@ -260,33 +286,81 @@ fn manifest(options: &Options) -> Result<(), String> {
         });
     }
 
+    let mut deltas_v2 = Vec::new();
+    for path in options.many("delta-v2") {
+        let bytes = std::fs::read(path).map_err(|error| format!("{path}: {error}"))?;
+        let delta = voxhold_update::delta_v2::read_v2_manifest(&bytes)
+            .map_err(|error| error.to_string())?;
+        if delta.to_version != version || delta.to_files_sha256 != full_files_sha {
+            return Err(format!(
+                "delta-v2 {path} does not reproduce the package file table for {version}"
+            ));
+        }
+        let (delta_base, filename) = match delta_base {
+            Some(url) => (
+                url,
+                format!("VoxHold-patch-{}-to-{version}.zip", delta.from_version),
+            ),
+            None => (
+                base.as_str(),
+                format!("VoxHold-patch-{}.zip", delta.from_version),
+            ),
+        };
+        deltas_v2.push(DeltaV2Entry {
+            url: asset_url(delta_base, &filename)?,
+            from_version: delta.from_version,
+            from_files_sha256: delta.from_files_sha256,
+            size: bytes.len() as u64,
+            sha256: sha256_hex(&bytes),
+        });
+    }
+
+    let full_pkg = FullPackage {
+        url: asset_url(&base, "VoxHold-portable.zip")?,
+        size: full_bytes.len() as u64,
+        sha256: full_sha.clone(),
+        package_sha256: full_sha,
+    };
+    let setup_pkg = SetupPackage {
+        url: asset_url(&base, "VoxHold-Setup.exe")?,
+        size: setup_bytes.len() as u64,
+        sha256: sha256_hex(&setup_bytes),
+    };
+
     let manifest = Manifest {
         schema: voxhold_update::SCHEMA_VERSION,
         channel: channel.clone(),
+        version: version.clone(),
+        min_windows: min_windows.clone(),
+        published_at: published_at.clone(),
+        notes: notes.clone(),
+        authenticode,
+        full: full_pkg.clone(),
+        setup: setup_pkg.clone(),
+        deltas,
+    };
+    manifest.validate().map_err(|error| error.to_string())?;
+
+    let manifest_v2 = ManifestV2 {
+        schema: SCHEMA_V2_VERSION,
+        channel,
         version,
         min_windows,
         published_at,
         notes,
         authenticode,
-        full: FullPackage {
-            url: asset_url(&base, "VoxHold-portable.zip")?,
-            size: full_bytes.len() as u64,
-            sha256: full_sha.clone(),
-            package_sha256: full_sha,
-        },
-        setup: SetupPackage {
-            url: asset_url(&base, "VoxHold-Setup.exe")?,
-            size: setup_bytes.len() as u64,
-            sha256: sha256_hex(&setup_bytes),
-        },
-        deltas,
+        full: full_pkg,
+        setup: setup_pkg,
+        files: full_index.files,
+        deltas: deltas_v2,
     };
-    manifest.validate().map_err(|error| error.to_string())?;
+    manifest_v2.validate().map_err(|error| error.to_string())?;
 
     let key = signing_key(options)?;
+    std::fs::create_dir_all(&out).map_err(|error| format!("{}: {error}", out.display()))?;
+
     let json = manifest.to_pretty_json();
     let signature = verify::sign_bytes(&key, &json).map_err(|error| error.to_string())?;
-    std::fs::create_dir_all(&out).map_err(|error| format!("{}: {error}", out.display()))?;
     let manifest_path = out.join("latest.json");
     let signature_path = out.join("latest.json.sig");
     std::fs::write(&manifest_path, &json)
@@ -294,14 +368,26 @@ fn manifest(options: &Options) -> Result<(), String> {
     std::fs::write(&signature_path, format!("{signature}\n"))
         .map_err(|error| format!("{}: {error}", signature_path.display()))?;
 
+    let json_v2 = manifest_v2.to_pretty_json();
+    let signature_v2 = verify::sign_bytes(&key, &json_v2).map_err(|error| error.to_string())?;
+    let manifest_v2_path = out.join("latest-v2.json");
+    let signature_v2_path = out.join("latest-v2.json.sig");
+    std::fs::write(&manifest_v2_path, &json_v2)
+        .map_err(|error| format!("{}: {error}", manifest_v2_path.display()))?;
+    std::fs::write(&signature_v2_path, format!("{signature_v2}\n"))
+        .map_err(|error| format!("{}: {error}", signature_v2_path.display()))?;
+
     println!("version={}", manifest.version);
     println!("channel={}", manifest.channel);
     println!("schema={}", manifest.schema);
     println!("full_sha256={}", manifest.full.sha256);
     println!("setup_sha256={}", manifest.setup.sha256);
     println!("deltas={}", manifest.deltas.len());
+    println!("deltas_v2={}", manifest_v2.deltas.len());
     println!("manifest={}", manifest_path.display());
     println!("signature={}", signature_path.display());
+    println!("manifest_v2={}", manifest_v2_path.display());
+    println!("signature_v2={}", signature_v2_path.display());
     Ok(())
 }
 
@@ -336,26 +422,45 @@ fn verify(options: &Options) -> Result<(), String> {
         &manifest.setup.sha256,
         "setup",
     )?;
-    for path in options.many("delta") {
-        let bytes = std::fs::read(path).map_err(|error| format!("{path}: {error}"))?;
-        let delta =
-            voxhold_update::delta::read_manifest(&bytes).map_err(|error| error.to_string())?;
-        let expected = manifest
-            .deltas
-            .iter()
-            .find(|entry| {
-                entry.from_version == delta.from_version
-                    && entry.from_package_sha256 == delta.base_package_sha256
-            })
-            .ok_or_else(|| format!("delta {path} is not listed in the manifest"))?;
-        if expected.size != bytes.len() as u64 || expected.sha256 != sha256_hex(&bytes) {
-            return Err(format!("delta {path} does not match the manifest"));
+    if let Some(v2) = manifest.v2() {
+        for path in options.many("delta-v2").iter().chain(options.many("delta")) {
+            let bytes = std::fs::read(path).map_err(|error| format!("{path}: {error}"))?;
+            let delta = voxhold_update::delta_v2::read_v2_manifest(&bytes)
+                .map_err(|error| error.to_string())?;
+            let expected = v2
+                .deltas
+                .iter()
+                .find(|entry| {
+                    entry.from_version == delta.from_version
+                        && entry.from_files_sha256 == delta.from_files_sha256
+                })
+                .ok_or_else(|| format!("delta-v2 {path} is not listed in the manifest"))?;
+            if expected.size != bytes.len() as u64 || expected.sha256 != sha256_hex(&bytes) {
+                return Err(format!("delta-v2 {path} does not match the manifest"));
+            }
+        }
+    } else {
+        for path in options.many("delta") {
+            let bytes = std::fs::read(path).map_err(|error| format!("{path}: {error}"))?;
+            let delta =
+                voxhold_update::delta::read_manifest(&bytes).map_err(|error| error.to_string())?;
+            let expected = manifest
+                .deltas
+                .iter()
+                .find(|entry| {
+                    entry.from_version == delta.from_version
+                        && entry.from_package_sha256 == delta.base_package_sha256
+                })
+                .ok_or_else(|| format!("delta {path} is not listed in the manifest"))?;
+            if expected.size != bytes.len() as u64 || expected.sha256 != sha256_hex(&bytes) {
+                return Err(format!("delta {path} does not match the manifest"));
+            }
         }
     }
     println!("signature=valid");
     println!("version={}", manifest.version);
     println!("channel={}", manifest.channel);
-    println!("schema={}", manifest.schema);
+    println!("schema={}", manifest.schema_version());
     println!("min_windows={}", manifest.min_windows);
     println!("authenticode={}", manifest.authenticode);
     Ok(())
@@ -457,13 +562,14 @@ mod tests {
     }
 
     #[test]
-    fn manifest_uses_the_base_url_and_still_signs() {
+    fn manifest_uses_the_base_url_and_still_signs_both_v1_and_v2() {
         let temp = tempfile::tempdir().unwrap();
         let payload = temp.path().join("payload");
         std::fs::create_dir_all(&payload).unwrap();
         std::fs::write(payload.join("Voxhold.exe"), b"binary").unwrap();
         let full = temp.path().join("VoxHold-portable.zip");
         let delta = temp.path().join("delta.zip");
+        let patch_v2 = temp.path().join("patch-v2.zip");
         let base_payload = temp.path().join("base");
         std::fs::create_dir_all(&base_payload).unwrap();
         std::fs::write(base_payload.join("Voxhold.exe"), b"old binary").unwrap();
@@ -483,6 +589,11 @@ mod tests {
         std::fs::write(
             &delta,
             voxhold_update::delta::create(&base, &target).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            &patch_v2,
+            voxhold_update::delta_v2::create_v2(&base, &target).unwrap(),
         )
         .unwrap();
 
@@ -513,6 +624,8 @@ mod tests {
             "http://127.0.0.1:8123/beta/".into(),
             "--delta".into(),
             delta.to_string_lossy().into_owned(),
+            "--delta-v2".into(),
+            patch_v2.to_string_lossy().into_owned(),
             "--key-file".into(),
             key_file.to_string_lossy().into_owned(),
         ])
@@ -522,6 +635,7 @@ mod tests {
         let signature = std::fs::read_to_string(out.join("latest.json.sig")).unwrap();
         let key = UpdatePublicKey::from_base64(&public).unwrap();
         let manifest = verify::verify_and_parse(&key, &bytes, &signature).unwrap();
+        assert_eq!(manifest.schema_version(), 1);
         assert_eq!(manifest.version, "0.2.0");
         assert_eq!(
             manifest.full.url,
@@ -535,6 +649,18 @@ mod tests {
         assert_eq!(
             manifest.deltas[0].url,
             "http://127.0.0.1:8123/beta/VoxHold-delta-0.1.0-to-0.2.0.zip"
+        );
+
+        let bytes_v2 = std::fs::read(out.join("latest-v2.json")).unwrap();
+        let signature_v2 = std::fs::read_to_string(out.join("latest-v2.json.sig")).unwrap();
+        let manifest_v2 = verify::verify_and_parse(&key, &bytes_v2, &signature_v2).unwrap();
+        assert_eq!(manifest_v2.schema_version(), 2);
+        let v2 = manifest_v2.v2().unwrap();
+        assert_eq!(v2.files.len(), 2);
+        assert_eq!(v2.deltas.len(), 1);
+        assert_eq!(
+            v2.deltas[0].url,
+            "http://127.0.0.1:8123/beta/VoxHold-patch-0.1.0-to-0.2.0.zip"
         );
     }
 }

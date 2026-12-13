@@ -913,9 +913,7 @@ fn valid_target(target: &AutoLoginTarget) -> bool {
 }
 
 fn canonical_origin(origin: &str) -> Option<String> {
-    voxhold_api::Client::new(origin)
-        .ok()
-        .map(|client| client.origin())
+    voxhold_api::canonicalize_origin(origin).ok()
 }
 
 /// Keep the newest `MAX_RECORDS` records. Only a file over the limit is sorted,

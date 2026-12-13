@@ -172,6 +172,7 @@ pub(super) struct ScreenShareUi {
     /// sent, so a repeated click cannot produce a second `stream.stop`.
     pub(super) stop_sent: Option<u64>,
     pub(super) preview: Option<Arc<RenderImage>>,
+    pub(super) preview_slot: video_canvas::SharedFrameSlot,
     /// Picker thumbnails keyed by the stable surface identity, so a capturer
     /// reorder keeps the picture of the same display. Bounded by
     /// [`MAX_SCREEN_PREVIEWS`] and [`MAX_SCREEN_PREVIEW_BYTES`].
@@ -286,6 +287,7 @@ impl Default for ScreenShareUi {
             applied_attempt: 0,
             stop_sent: None,
             preview: None,
+            preview_slot: Default::default(),
             previews: HashMap::new(),
             preview_failures: HashMap::new(),
             preview_pending: HashSet::new(),
@@ -1074,7 +1076,10 @@ impl VoicePanel {
     pub(super) fn reset_screen(&mut self, window: &mut Window) {
         // A new picker must wait for a capture already running in the old
         // epoch; its result will be discarded after it releases the latch.
+        let slot = self.screen.preview_slot.clone();
+        *slot.borrow_mut() = None;
         let mut old = std::mem::take(&mut self.screen);
+        self.screen.preview_slot = slot;
         self.screen.preview_epoch = old.preview_epoch.wrapping_add(1);
         self.screen.preview_in_flight = old.preview_in_flight;
         old.release_all_images(window);

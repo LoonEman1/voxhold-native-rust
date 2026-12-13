@@ -337,12 +337,26 @@ impl Client {
             .await
     }
     pub async fn delete_account(&self, password: &str) -> Result<()> {
-        self.action(
-            Method::DELETE,
-            "/api/v1/account",
-            Some(json!({"password":password})),
-        )
-        .await
+        let (mut r, token) = self.authorized(
+            self.http
+                .request(Method::DELETE, self.url("/api/v1/account")?),
+        );
+        r = r.json(&json!({"password": password}));
+        let response = r.send().await.map_err(|_| Error::Network)?;
+        if !response.status().is_success() {
+            let status = response.status().as_u16();
+            if status == 429 {
+                let retry_after = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok());
+                return Err(Error::RateLimited { retry_after });
+            }
+            return Err(self.refused(status, &token));
+        }
+        let _ = read_capped(response, 4 << 20).await?;
+        Ok(())
     }
     pub async fn message_privacy(&self) -> Result<MessagePrivacy> {
         self.request(Method::GET, "/api/v1/me/message-privacy", None)
@@ -636,17 +650,34 @@ impl Client {
         }
         let mut u = self.url(&format!("/api/v1/{kind}/{destination}/attachments/{id}"))?;
         u.query_pairs_mut().append_pair("filename", filename);
-        let stream = futures_util::stream::unfold(file, |mut file| async move {
-            use std::io::Read;
-            let mut chunk = vec![0u8; 64 << 10];
-            match file.read(&mut chunk) {
-                Ok(0) => None,
-                Ok(read) => {
-                    chunk.truncate(read);
-                    Some((Ok::<_, std::io::Error>(chunk), file))
+        // Read chunks on an OS reader thread with bounded backpressure so
+        // Tokio worker threads never block on synchronous disk I/O.
+        let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Vec<u8>>>(4);
+        std::thread::Builder::new()
+            .name("voxhold-upload-read".into())
+            .spawn(move || {
+                use std::io::Read;
+                let mut file = file;
+                loop {
+                    let mut chunk = vec![0u8; 64 << 10];
+                    match file.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(read) => {
+                            chunk.truncate(read);
+                            if tx.blocking_send(Ok(chunk)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            let _ = tx.blocking_send(Err(error));
+                            break;
+                        }
+                    }
                 }
-                Err(error) => Some((Err(error), file)),
-            }
+            })
+            .map_err(|_| Error::Local("Не удалось запустить чтение файла.".into()))?;
+        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
         });
         let mut request = self
             .http
@@ -707,6 +738,11 @@ impl Client {
         if response.status() != reqwest::StatusCode::OK {
             return Err(self.refused(response.status().as_u16(), &token));
         }
+        if let Some(len) = response.content_length() {
+            if len > 64 << 20 {
+                return Err(Error::Local("Файл превышает 64 МиБ.".into()));
+            }
+        }
         let mut written = 0u64;
         while let Some(chunk) = response.chunk().await.map_err(|_| Error::Network)? {
             written = written.saturating_add(chunk.len() as u64);
@@ -742,7 +778,15 @@ impl Client {
 /// Read a response body with a hard cap. Used by JSON answers and by streaming
 /// transfers that must never grow past their budget.
 async fn read_capped(mut response: reqwest::Response, max: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
+    if let Some(len) = response.content_length() {
+        if len > max as u64 {
+            return Err(Error::InvalidResponse("response too large"));
+        }
+    }
+    let initial = response
+        .content_length()
+        .map_or(0, |len| (len as usize).min(max).min(1024 * 1024));
+    let mut out = Vec::with_capacity(initial);
     while let Some(chunk) = response.chunk().await.map_err(|_| Error::Network)? {
         if out.len().saturating_add(chunk.len()) > max {
             return Err(Error::InvalidResponse("response too large"));

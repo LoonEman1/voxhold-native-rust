@@ -29,7 +29,7 @@ impl Voxhold {
 
     pub(super) fn select_server(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(c) = self.client.clone() else { return };
-        if self.personal_mode {
+        if self.personal_mode || self.in_conversation() {
             // The draft belongs to the still-open conversation key. Save it
             // before both ids are cleared so no later `chat_key()` derives a
             // channel key from the conversation id.
@@ -248,6 +248,8 @@ impl Voxhold {
         self.media.preview_pending.clear();
         self.preview_wakeup = None;
         self.preview_wake_at = None;
+        self.thumb_wakeup = None;
+        self.thumb_wake_at = None;
         let writable = self.channel_chat_writable(id);
         if let Some(attachments) = &self.attachments {
             attachments.update(cx, |a, cx| {
@@ -472,12 +474,74 @@ impl Voxhold {
         // Save the open DM under its conversation key before `channel` is
         // cleared; `clear_server` below only removes channel-keyed drafts.
         self.save_composer_draft(cx);
-        self.servers.retain(|server| server.id != self.server);
-        self.drafts.borrow_mut().clear_server(self.server);
-        self.forget_server_sends(self.server);
+        let removed_server = self.server;
+        self.servers.retain(|server| server.id != removed_server);
+        self.drafts.borrow_mut().clear_server(removed_server);
+        self.forget_server_sends(removed_server);
+        self.online_by_server.remove(&removed_server);
         let next = self.servers.first().map_or(0, |server| server.id);
+        if self.personal_mode || self.in_conversation() {
+            // Preserve the open DM, personal center, or active creator flow
+            // while updating the background server fallback cleanly.
+            #[cfg(feature = "voxhold-media")]
+            self.abandon_voice(window, cx);
+            self.server = next;
+            self.personal_return = (next != 0).then_some((next, 0));
+            self.pending_return_channel = None;
+            self.channels.clear();
+            self.members.clear();
+            self.reset_roster(window);
+            self.pinned_ids.clear();
+            self.pinned_request = None;
+            self.close_stale_settings(removed_server, 0, window, cx);
+            self.reset_recordings(window, cx);
+            self.access_generation = self.access_generation.wrapping_add(1);
+            self.access_pending = false;
+            self.access_reload_in_flight = false;
+            self.access_refresh_again = false;
+            self.search_permissions_request = None;
+            self.search_permissions_ready = false;
+            self.sync_search_permissions(cx);
+            if let Some(search) = &self.search {
+                search.update(cx, |panel, cx| panel.set_scope(next, 0, cx));
+            }
+            if next != 0 {
+                #[cfg(feature = "voxhold-media")]
+                self.voice_unconfirmed.insert(next);
+                self.reload_channels(window, cx);
+                self.refresh_recordings(0, window, cx);
+            }
+            cx.notify();
+            return;
+        }
         self.channel = 0;
         self.select_server(next, window, cx);
+    }
+
+    pub(super) fn refresh_servers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let session = self.session_generation;
+        let runtime = self.runtime.clone();
+        let task = cx.background_spawn(async move { runtime.block_on(client.servers()) });
+        cx.spawn_in(window, async move |this, window| {
+            let result = task.await;
+            let _ = this.update_in(window, |s, window, cx| {
+                if s.session_generation != session || s.client.is_none() {
+                    return;
+                }
+                if let Ok(servers) = result {
+                    s.servers = servers;
+                    if s.server != 0 && !s.servers.iter().any(|server| server.id == s.server) {
+                        s.remove_current_server(window, cx);
+                        return;
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn reload_channels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -513,7 +577,7 @@ impl Voxhold {
                     // personal chat is open `invalidate_access` is a no-op, so
                     // the replacement reload must start directly; otherwise
                     // `access_pending` would stay set without a request.
-                    if s.in_conversation() {
+                    if s.personal_mode {
                         s.reload_channels(window, cx);
                     } else {
                         s.invalidate_access(window, cx);
@@ -554,13 +618,16 @@ impl Voxhold {
                         if channel_missing {
                             s.close_settings(false, window, cx);
                         }
-                        if s.in_conversation() {
-                            // A DM opened after "К каналам" owns the surface;
-                            // the saved channel must not be selected later.
-                            s.pending_return_channel = None;
+                        if s.personal_mode {
+                            // Personal mode (open DM, empty center, or creator)
+                            // keeps its active surface while updating channels
+                            // in the background.
+                            if s.in_conversation() {
+                                s.pending_return_channel = None;
+                                s.refresh_recents(cx);
+                            }
                             s.access_pending = false;
                             s.error.clear();
-                            s.refresh_recents(cx);
                             cx.notify();
                             return;
                         }

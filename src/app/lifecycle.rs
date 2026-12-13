@@ -13,6 +13,7 @@ impl Drop for Voxhold {
         // The window is going away, so the debounced voice save will never get
         // its timer: write the newest snapshot now (atomic, one small file).
         self.voice_settings.flush();
+        crate::file_io::flush_pending_writes();
         // Closing the window ends the local work but is not a logout: no
         // server revocation is sent, and the session is simply dropped. The
         // sends and timers that belong to the window are cancelled with it.
@@ -30,6 +31,7 @@ impl Voxhold {
         if let Some(task) = self.event_task.take() {
             task.abort();
         }
+        self.event_consumer = None;
         self.events = None;
         self.event_subscription = None;
         self.realtime_generation = self.realtime_generation.wrapping_add(1);
@@ -37,6 +39,7 @@ impl Voxhold {
         // shared link drops the old task's handle: its later writes cannot
         // repaint the banner in a new session.
         self.realtime_link = None;
+        self.realtime_link_notify = None;
         self.realtime_wake = None;
         self.realtime_terminal = None;
         self.realtime_reconnecting = false;

@@ -115,20 +115,20 @@ impl Render for Voxhold {
             .on_drop(cx.listener(|s, paths: &gpui::ExternalPaths, _window, cx| {
                 s.drop_files(paths.paths().to_vec(), cx);
             }))
-            .capture_key_up(cx.listener(|s, event: &gpui::KeyUpEvent, window, cx| {
+            .capture_key_up(cx.listener(|_s, _event: &gpui::KeyUpEvent, _window, _cx| {
                 #[cfg(feature = "voxhold-media")]
-                if s.voice_key_up(event, window, cx) {
-                    cx.stop_propagation();
+                if _s.voice_key_up(_event, _window, _cx) {
+                    _cx.stop_propagation();
                 }
             }))
-            .on_modifiers_changed(
-                cx.listener(|s, event: &gpui::ModifiersChangedEvent, _, cx| {
+            .on_modifiers_changed(cx.listener(
+                |_s, _event: &gpui::ModifiersChangedEvent, _, _cx| {
                     #[cfg(feature = "voxhold-media")]
-                    if s.voice_modifiers_changed(event.modifiers, cx) {
-                        cx.stop_propagation();
+                    if _s.voice_modifiers_changed(_event.modifiers, _cx) {
+                        _cx.stop_propagation();
                     }
-                }),
-            )
+                },
+            ))
             .on_mouse_move(cx.listener(|s, event: &gpui::MouseMoveEvent, window, cx| {
                 #[cfg(feature = "voxhold-media")]
                 s.voice_pointer_moved(
@@ -301,10 +301,12 @@ impl Render for Voxhold {
             self.update.hover = false;
             self.hovered_message = 0;
         }
+        let personal_empty = self.personal_mode && self.conversation.is_none();
+        let voice_room = !personal_empty && self.voice_room_visible();
+        let room_chat = voice_room && self.voice_chat_open();
+        let _ = room_chat;
         #[cfg(feature = "voxhold-media")]
         if self.fullscreen_player_open(cx) {
-            let personal_empty = self.personal_mode && self.conversation.is_none();
-            let voice_room = !personal_empty && self.voice_room_visible();
             if let Some(voice) = self.voice.clone() {
                 let area = crate::voice_room::Rect::new(0., 0., vw, vh);
                 let scale = window.scale_factor();
@@ -314,6 +316,12 @@ impl Render for Voxhold {
                     panel.fullscreen_player_overlay(area, scale, window, cx)
                 }) {
                     root = root.child(overlay);
+                    if let Some(notice) = self.notice_overlay() {
+                        root = root.child(notice);
+                    }
+                    if self.tray_close_blocked {
+                        root = root.child(self.render_fullscreen_tray_banner(cx));
+                    }
                     if matches!(self.update.phase, crate::update::UpdatePhase::Installing) {
                         root = root.child(self.update_install_overlay());
                     }
@@ -321,6 +329,129 @@ impl Render for Voxhold {
                 }
             }
         }
+        #[cfg(feature = "voxhold-media")]
+        let leaf_only_repaint = self
+            .voice
+            .as_ref()
+            .is_some_and(|voice| voice.update(cx, |panel, _| panel.take_leaf_only_repaint()));
+        #[cfg(not(feature = "voxhold-media"))]
+        let leaf_only_repaint = false;
+        if !leaf_only_repaint {
+            self.shell_cache_parity = !self.shell_cache_parity;
+        }
+        #[cfg(feature = "voxhold-media")]
+        if let Some(voice) = &self.voice {
+            voice.update(cx, |panel, _| {
+                panel.set_room_painted(voice_room);
+            });
+        }
+        let cache_width = vw + if self.shell_cache_parity { 0.0 } else { 1.0 };
+        let mut cached_style = gpui::StyleRefinement::default();
+        cached_style.position = Some(gpui::Position::Absolute);
+        cached_style.inset.left = Some(px(0.).into());
+        cached_style.inset.top = Some(px(0.).into());
+        cached_style.size.width = Some(px(cache_width).into());
+        cached_style.size.height = Some(px(vh).into());
+        root = root.child(gpui::AnyView::from(self.cached_shell.clone()).cached(cached_style));
+        #[cfg(feature = "voxhold-media")]
+        if voice_room {
+            if let Some(voice) = self.voice.clone() {
+                let header_height = if mobile { 58. } else { 67. };
+                let room_height = (l.chat.h - header_height).max(120.);
+                let area = layout::Rect::new(0., 0., l.chat.w, room_height);
+                let split = layout::voice_chat_layout(area, room_chat);
+                voice.update(cx, |panel, cx| {
+                    if panel.set_room_size(split.room.w, split.room.h) {
+                        cx.notify();
+                    }
+                });
+                root = root.child(
+                    div()
+                        .id("voice-room-pane")
+                        .debug_selector(|| "voice-room-pane".into())
+                        .absolute()
+                        .left(px(l.chat.x + split.room.x))
+                        .top(px(l.chat.y + header_height + split.room.y))
+                        .w(px(split.room.w.max(1.)))
+                        .h(px(split.room.h.max(1.)))
+                        .overflow_hidden()
+                        .child(voice),
+                );
+            }
+        }
+        if mobile {
+            #[cfg(feature = "voxhold-media")]
+            if let Some(voice) = &self.voice {
+                voice.update(cx, |panel, _| panel.set_dock_visible(false));
+            }
+            root = self.render_workspace_chrome(root, &l, true, window, cx);
+        }
+        // The floating player and the compact PiP sit above the channel
+        // content but below every modal layer painted later in this function.
+        // Fullscreen already returned early above.
+        #[cfg(feature = "voxhold-media")]
+        if let Some(voice) = self.voice.clone() {
+            let area =
+                crate::voice_room::Rect::new(0., 0., vw, if mobile { l.bottom.y } else { vh });
+            let scale = window.scale_factor();
+            let overlay = voice.update(cx, |panel, cx| {
+                panel.set_player_layout(area, scale);
+                panel.player_overlay(window, cx)
+            });
+            if let Some(overlay) = overlay {
+                root = root.child(overlay);
+            }
+        }
+        root = self.render_workspace_overlays(root, &l, mobile, window, cx);
+        root.into_any_element()
+    }
+}
+
+impl Voxhold {
+    pub(super) fn render_cached_workspace(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        #[cfg(test)]
+        {
+            self.render_count = self.render_count.saturating_add(1);
+        }
+        let p = self.palette;
+        let (vw, vh) = self.viewport;
+        let mobile = vw <= layout::MOBILE_MAX_WIDTH;
+        let channels_open = !mobile || self.show_channels;
+        let members_open = self.show_members && !self.personal_mode;
+        let l = layout::compute_layout(vw, vh, self.shell, channels_open, members_open);
+        *self.recordings_live.borrow_mut() = if self.conversation.is_none() {
+            self.recordings
+                .live(self.channel, super::recordings_ops::now_secs())
+                .map(|record| record.owner_username)
+        } else {
+            None
+        };
+        let personal_empty = self.personal_mode && self.conversation.is_none();
+        let selected = self.channels.iter().find(|c| c.id == self.channel).cloned();
+        let readable = self.conversation.is_some() || self.channel_chat_readable(self.channel);
+        let writable = self.conversation.is_some() || self.channel_chat_writable(self.channel);
+        let thread_active = self.show_thread && self.thread.is_some();
+        let voice_room = !personal_empty && self.voice_room_visible();
+        let room_chat = voice_room && self.voice_chat_open();
+        let _ = room_chat;
+        // The focus ring is rebuilt from these flags on every Tab press, so
+        // they must describe this frame, not the previous one. The dock starts
+        // hidden and only `voice_dock()` raises it after it actually paints;
+        // the room flag is the same predicate that chooses `history` below.
+        #[cfg(feature = "voxhold-media")]
+        if let Some(voice) = &self.voice {
+            voice.update(cx, |panel, _| {
+                panel.set_room_painted(voice_room);
+                if !mobile {
+                    panel.set_dock_visible(false);
+                }
+            });
+        }
+        let mut root = div().relative().size_full();
         if !mobile {
             root = root.child(
                 div()
@@ -331,25 +462,6 @@ impl Render for Voxhold {
                     .h(px(l.rail.h))
                     .child(self.rail(window, cx)),
             );
-        }
-        let personal_empty = self.personal_mode && self.conversation.is_none();
-        let selected = self.channels.iter().find(|c| c.id == self.channel).cloned();
-        let readable = self.conversation.is_some() || self.channel_chat_readable(self.channel);
-        let writable = self.conversation.is_some() || self.channel_chat_writable(self.channel);
-        let thread_active = self.show_thread && self.thread.is_some();
-        let voice_room = !personal_empty && self.voice_room_visible();
-        let room_chat = voice_room && self.voice_chat_open();
-        // The focus ring is rebuilt from these flags on every Tab press, so
-        // they must describe this frame, not the previous one. The dock starts
-        // hidden and only `voice_dock()` raises it after it actually paints;
-        // the room flag is the same predicate that chooses `history` below.
-        #[cfg(feature = "voxhold-media")]
-        if let Some(voice) = &self.voice {
-            let room_painted = voice_room;
-            voice.update(cx, |panel, _| {
-                panel.set_room_painted(room_painted);
-                panel.set_dock_visible(false);
-            });
         }
         let history = if personal_empty {
             self.personal_center(window, cx)
@@ -396,280 +508,15 @@ impl Render for Voxhold {
         };
         let mut chat = div().relative().size_full().flex().flex_col().bg(ink(p.bg));
         let show_labels = l.chat.w > 860.0 && !mobile;
-        let header: AnyElement = if personal_empty {
-            div()
-                .h(px(if mobile { 58. } else { 67. }))
-                .px(px(16.))
-                .items_center()
-                .bg(ink(p.surface))
-                .border_b_1()
-                .border_color(ink(p.line))
-                .flex()
-                .justify_between()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .when(mobile, |row| {
-                            row.child(
-                                div()
-                                    .id("messages-toggle")
-                                    .cursor_pointer()
-                                    .text_color(ink(p.muted))
-                                    .on_click(cx.listener(|s, _, _, cx| {
-                                        s.show_channels = !s.show_channels;
-                                        cx.notify();
-                                    }))
-                                    .child(icon("icons/menu.svg", 18., ink(p.muted))),
-                            )
-                        })
-                        .child(
-                            div()
-                                .text_size(px(15.))
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .child(title),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("messages-return")
-                        .debug_selector(|| "messages-return".into())
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .cursor_pointer()
-                        .text_size(px(13.))
-                        .text_color(ink(p.muted))
-                        .on_click(cx.listener(|s, _, window, cx| s.return_to_channels(window, cx)))
-                        .child(icon("icons/hash.svg", 16., ink(p.muted)))
-                        .child("К каналам"),
-                )
-                .into_any_element()
-        } else {
-            div()
-                .h(px(if mobile { 58. } else { 67. }))
-                .px(px(16.))
-                .items_center()
-                .bg(ink(p.surface))
-                .border_b_1()
-                .border_color(ink(p.line))
-                .flex()
-                .justify_between()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .when(mobile, |row| {
-                            row.child(
-                                div()
-                                    .id("channels-toggle")
-                                    .cursor_pointer()
-                                    .text_color(ink(p.muted))
-                                    .on_click(cx.listener(|s, _, _, cx| {
-                                        s.show_channels = !s.show_channels;
-                                        cx.notify();
-                                    }))
-                                    .child(icon("icons/menu.svg", 18., ink(p.muted))),
-                            )
-                        })
-                        .child(
-                            div()
-                                .text_size(px(15.))
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .child(title),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .text_size(px(13.))
-                        .text_color(ink(p.muted))
-                        .child(self.update_icon(cx))
-                        .when(self.personal_mode, |row| {
-                            row.child(
-                                div()
-                                    .id("messages-return")
-                                    .debug_selector(|| "messages-return".into())
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|s, _, window, cx| {
-                                        s.return_to_channels(window, cx)
-                                    }))
-                                    .child(icon("icons/hash.svg", 16., ink(p.muted)))
-                                    .when(show_labels, |button| button.child("К каналам")),
-                            )
-                        })
-                        .when(
-                            voice_room
-                                && !self.access_pending
-                                && self.voice_chat_available(self.channel),
-                            |row| {
-                                let color = if room_chat { p.fg } else { p.muted };
-                                row.child(
-                                    div()
-                                        .id("toggle-room-chat")
-                                        .debug_selector(|| "toggle-room-chat".into())
-                                        .px(px(7.))
-                                        .py(px(4.))
-                                        .rounded(px(7.))
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .cursor_pointer()
-                                        .bg(ink(if room_chat { p.selection } else { p.surface }))
-                                        .text_color(ink(color))
-                                        .on_click(cx.listener(|s, _, window, cx| {
-                                            s.toggle_voice_chat(window, cx)
-                                        }))
-                                        .child(icon("icons/chat.svg", 16., ink(color)))
-                                        .when(show_labels, |button| button.child("Чат")),
-                                )
-                            },
-                        )
-                        .when(!self.personal_mode, |row| {
-                            row.child(
-                                div()
-                                    .id("toggle-search")
-                                    .debug_selector(|| "toggle-search".into())
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|s, _, window, cx| {
-                                        s.open_search_popup(false, window, cx)
-                                    }))
-                                    .child(icon("icons/search.svg", 16., ink(p.muted)))
-                                    .when(show_labels, |button| button.child("Поиск")),
-                            )
-                        })
-                        .when(
-                            self.server != 0 && !self.personal_mode && self.conversation.is_none(),
-                            |row| {
-                                row.child(
-                                    div()
-                                        .id("toggle-recordings")
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .cursor_pointer()
-                                        .track_focus(&self.recordings_entry_focus)
-                                        .tab_index(0)
-                                        .on_click(cx.listener(|s, _, window, cx| {
-                                            s.toggle_recordings("header", window, cx)
-                                        }))
-                                        .child(icon("icons/inbox.svg", 16., ink(p.muted)))
-                                        .when(show_labels, |button| button.child("Записи")),
-                                )
-                            },
-                        )
-                        .when(!self.personal_mode && !self.conversation.is_some(), |row| {
-                            row.child(
-                                div()
-                                    .id("toggle-pins")
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|s, _, window, cx| {
-                                        s.open_search_popup(true, window, cx)
-                                    }))
-                                    .child(icon("icons/pin.svg", 16., ink(p.muted)))
-                                    .when(show_labels, |button| button.child("Закрепы")),
-                            )
-                        })
-                        .when(!self.personal_mode, |row| {
-                            row.child(
-                                div()
-                                    .id("members-toggle")
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|s, _, _, cx| {
-                                        let open = !s.show_members;
-                                        s.set_members_open(open, cx);
-                                    }))
-                                    .child(icon("icons/people.svg", 16., ink(p.muted)))
-                                    .when(show_labels, |button| button.child("Участники")),
-                            )
-                        })
-                        .when(self.in_conversation(), |row| {
-                            let note = self
-                                .messaging
-                                .notifications
-                                .as_ref()
-                                .filter(|note| note.id == self.channel);
-                            let pending = note.is_some_and(|note| note.pending);
-                            let error = note.map(|note| note.error.clone()).unwrap_or_default();
-                            let muted = note
-                                .map(|note| note.muted)
-                                .or_else(|| self.conversation.as_ref().map(|row| row.muted))
-                                .unwrap_or(false);
-                            let label = if pending {
-                                "…"
-                            } else if muted {
-                                "Без звука"
-                            } else {
-                                "Уведомления"
-                            };
-                            row.child(
-                                div()
-                                    .id("conversation-mute")
-                                    .debug_selector(|| "conversation-mute".into())
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .cursor_pointer()
-                                    .when(pending, |button| button.opacity(0.55))
-                                    .on_click(
-                                        cx.listener(|s, _, _, cx| s.activate_conversation_mute(cx)),
-                                    )
-                                    .child(icon("icons/bell.svg", 16., ink(p.muted)))
-                                    .when(show_labels, |button| button.child(label))
-                                    .when(!error.is_empty(), |button| {
-                                        button.child(
-                                            div()
-                                                .id("conversation-mute-error")
-                                                .debug_selector(|| "conversation-mute-error".into())
-                                                .max_w(px(180.))
-                                                .truncate()
-                                                .text_size(px(10.))
-                                                .text_color(ink(p.danger))
-                                                .child(error.clone()),
-                                        )
-                                    }),
-                            )
-                            .when(
-                                // W08a scope: only a group offers "leave"; the
-                                // direct-chat action stays outside this stage.
-                                self.conversation.as_ref().is_some_and(|chat| !chat.direct),
-                                |row| {
-                                    row.child(
-                                        div()
-                                            .id("conversation-leave")
-                                            .debug_selector(|| "conversation-leave".into())
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .cursor_pointer()
-                                            .text_color(ink(p.danger))
-                                            .on_click(cx.listener(|s, _, _, cx| {
-                                                s.request_leave_conversation(cx)
-                                            }))
-                                            .child("Покинуть беседу"),
-                                    )
-                                },
-                            )
-                        }),
-                )
-                .into_any_element()
-        };
+        let header = self.render_chat_header(
+            title,
+            mobile,
+            show_labels,
+            voice_room,
+            room_chat,
+            personal_empty,
+            cx,
+        );
         chat = chat.child(header);
         if self.in_conversation()
             && (self.messaging.leave_confirm || !self.messaging.leave_error.is_empty())
@@ -766,9 +613,7 @@ impl Render for Voxhold {
         // A tray failure is a separate banner: another error may replace
         // `self.error` at any time, but the blocked close hook still needs the
         // exit path. The same text is not painted twice.
-        let tray_text = self
-            .tray_close_blocked
-            .then(|| self.tray_error_text().to_string());
+        let has_tray_error = self.tray_close_blocked;
         let show_error = !self.error.is_empty()
             && !(self.tray_close_blocked && self.error == self.tray_error_text());
         if show_error {
@@ -781,31 +626,8 @@ impl Render for Voxhold {
                     .child(self.error.clone()),
             );
         }
-        if let Some(text) = tray_text {
-            chat = chat.child(
-                div()
-                    .id("tray-error")
-                    .debug_selector(|| "tray-error".into())
-                    .px(px(16.))
-                    .pb(px(6.))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_size(px(12.))
-                    .text_color(ink(p.danger))
-                    .child(text)
-                    .child(
-                        div()
-                            .id("tray-exit")
-                            .debug_selector(|| "tray-exit".into())
-                            .flex_none()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(ink(p.lime))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|s, _, window, cx| s.quit_from_tray(window, cx)))
-                            .child("Выйти из Voxhold"),
-                    ),
-            );
+        if has_tray_error {
+            chat = chat.child(self.render_tray_error_banner(cx));
         }
         if readable && !thread_active && !voice_room {
             if let Some(attachments) = &self.attachments {
@@ -816,47 +638,27 @@ impl Render for Voxhold {
             chat = chat.child(self.render_composer(cx, false));
         }
         #[cfg(feature = "voxhold-media")]
-        if voice_room {
-            if let Some(voice) = self.voice.clone() {
-                let header_height = if mobile { 58. } else { 67. };
-                let room_height = (l.chat.h - header_height).max(120.);
-                let area = layout::Rect::new(0., 0., l.chat.w, room_height);
-                let split = layout::voice_chat_layout(area, room_chat);
-                voice.update(cx, |panel, cx| {
-                    if panel.set_room_size(split.room.w, split.room.h) {
-                        cx.notify();
-                    }
-                });
-                chat = chat.child(
-                    div()
-                        .id("voice-room-pane")
-                        .debug_selector(|| "voice-room-pane".into())
-                        .absolute()
-                        .left(px(split.room.x))
-                        .top(px(header_height + split.room.y))
-                        .w(px(split.room.w.max(1.)))
-                        .h(px(split.room.h.max(1.)))
-                        .overflow_hidden()
-                        .child(voice),
+        if voice_room && room_chat {
+            let header_height = if mobile { 58. } else { 67. };
+            let room_height = (l.chat.h - header_height).max(120.);
+            let area = layout::Rect::new(0., 0., l.chat.w, room_height);
+            let split = layout::voice_chat_layout(area, true);
+            if let Some(panel) = split.chat {
+                let absolute = layout::Rect::new(
+                    l.chat.x + panel.x,
+                    l.chat.y + header_height + panel.y,
+                    panel.w,
+                    panel.h,
                 );
-                if let Some(panel) = split.chat {
-                    let absolute = layout::Rect::new(
-                        l.chat.x + panel.x,
-                        l.chat.y + header_height + panel.y,
-                        panel.w,
-                        panel.h,
-                    );
-                    let local =
-                        layout::Rect::new(panel.x, header_height + panel.y, panel.w, panel.h);
-                    chat = chat.child(self.voice_chat_panel(
-                        absolute,
-                        local,
-                        panel.y > 0.0,
-                        mobile,
-                        window,
-                        cx,
-                    ));
-                }
+                let local = layout::Rect::new(panel.x, header_height + panel.y, panel.w, panel.h);
+                chat = chat.child(self.voice_chat_panel(
+                    absolute,
+                    local,
+                    panel.y > 0.0,
+                    mobile,
+                    window,
+                    cx,
+                ));
             }
         }
         root = root.child(
@@ -868,107 +670,22 @@ impl Render for Voxhold {
                 .h(px(l.chat.h))
                 .child(chat),
         );
+        if !mobile {
+            root = self.render_workspace_chrome(root, &l, false, window, cx);
+        }
+        root.into_any_element()
+    }
+
+    fn render_workspace_chrome(
+        &mut self,
+        mut root: gpui::Div,
+        l: &layout::Layout,
+        mobile: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         if mobile {
-            root = root.child(
-                div()
-                    .absolute()
-                    .left(px(l.bottom.x))
-                    .top(px(l.bottom.y))
-                    .w(px(l.bottom.w))
-                    .h(px(l.bottom.h))
-                    .bg(ink(p.surface))
-                    .border_t_1()
-                    .border_color(ink(p.line))
-                    .flex()
-                    .text_size(px(12.))
-                    .text_color(ink(p.muted))
-                    .when(!self.personal_mode, |row| {
-                        row.child(
-                            div()
-                                .id("bottom-channels")
-                                .flex_1()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|s, _, _, cx| {
-                                    s.show_channels = !s.show_channels;
-                                    cx.notify();
-                                }))
-                                .child("Каналы"),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id("bottom-messages")
-                            .debug_selector(|| "bottom-messages".into())
-                            .flex_1()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|s, _, window, cx| {
-                                if s.personal_mode {
-                                    s.return_to_channels(window, cx);
-                                } else {
-                                    // The rail, including its personal entry, is
-                                    // hidden at this width; this bar is the only
-                                    // way into "Сообщения".
-                                    s.enter_personal_mode(window, cx);
-                                    s.show_channels = true;
-                                    cx.notify();
-                                }
-                            }))
-                            .child(if self.personal_mode {
-                                "К каналам"
-                            } else {
-                                "Сообщения"
-                            }),
-                    )
-                    .when(!self.personal_mode, |row| {
-                        row.child(
-                            div()
-                                .id("bottom-members")
-                                .flex_1()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|s, _, _, cx| {
-                                    let open = !s.show_members;
-                                    s.set_members_open(open, cx);
-                                }))
-                                .child("Участники"),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id("bottom-settings")
-                            .flex_1()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .track_focus(&self.settings_entry_focus)
-                            .tab_index(0)
-                            .on_click(cx.listener(|s, _, window, cx| {
-                                let focus = s.settings_entry_focus.clone();
-                                s.open_settings(SettingsKind::Personal, focus, window, cx);
-                            }))
-                            .child("Настройки"),
-                    )
-                    .child(
-                        div()
-                            .id("bottom-logout")
-                            .flex_1()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|s, _, w, cx| s.logout(w, cx)))
-                            .child("Выйти"),
-                    ),
-            );
+            root = root.child(self.render_mobile_bottom_bar(l.bottom, cx));
         }
         if l.is_channels_open() {
             let panel = if self.personal_mode {
@@ -1047,125 +764,7 @@ impl Render for Voxhold {
                     ),
             );
         }
-        // The floating player and the compact PiP sit above the channel
-        // content but below every modal layer painted later in this function.
-        // The fullscreen stream player renders at the top layer below.
-        let fullscreen_player = self.fullscreen_player_open(cx);
-        #[cfg(feature = "voxhold-media")]
-        if !fullscreen_player {
-            if let Some(voice) = self.voice.clone() {
-                let area =
-                    crate::voice_room::Rect::new(0., 0., vw, if mobile { l.bottom.y } else { vh });
-                let scale = window.scale_factor();
-                let overlay = voice.update(cx, |panel, cx| {
-                    panel.set_player_layout(area, scale);
-                    panel.player_overlay(window, cx)
-                });
-                if let Some(overlay) = overlay {
-                    root = root.child(overlay);
-                }
-            }
-        }
-        self.ensure_viewer_scale(window, cx);
-        let popup_open = self.show_search
-            || self.update.panel_open
-            || (!mobile && self.show_servers)
-            || self.message_menu.is_some()
-            || self.member_menu.is_some()
-            || self.channel_menu.is_some()
-            || self.forward.is_some();
-        if popup_open {
-            root = root.child(
-                div()
-                    .id("overlay-backdrop")
-                    .debug_selector(|| "overlay-backdrop".into())
-                    .occlude()
-                    .absolute()
-                    .size_full()
-                    .on_mouse_move(cx.listener(|s, event: &gpui::MouseMoveEvent, window, cx| {
-                        s.slider_pointer_moved(event, window, cx)
-                    }))
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|s, _, _, _| s.end_slider_drag()),
-                    )
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.show_servers = false;
-                        s.dismiss_overlays(cx);
-                        #[cfg(feature = "voxhold-media")]
-                        s.sync_push_to_talk_block(cx);
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(|s, _, _, cx| {
-                            s.show_servers = false;
-                            s.end_slider_drag();
-                            s.dismiss_overlays(cx);
-                            #[cfg(feature = "voxhold-media")]
-                            s.sync_push_to_talk_block(cx);
-                        }),
-                    ),
-            );
-        }
-        // The popup sits above the backdrop so a click inside it is not a
-        // dismiss, and below the modal layers that follow.
-        if !mobile && self.show_servers {
-            root = root.child(self.server_picker(cx));
-        }
-        if self.update.panel_open {
-            root = root.child(self.update_panel(l.chat, mobile, cx));
-        }
-        if let Some(overlay) = self.search_overlay(cx) {
-            root = root.child(overlay);
-        }
-        if let Some(overlay) = self.forward_overlay(cx) {
-            root = root.child(overlay);
-        }
-        if let Some(overlay) = self.message_menu_overlay(window, cx) {
-            root = root.child(overlay);
-        }
-        if let Some(overlay) = self.member_menu_overlay(window, cx) {
-            root = root.child(overlay);
-        }
-        if let Some(overlay) = self.channel_menu_overlay(cx) {
-            root = root.child(overlay);
-        }
-        if let Some(notice) = self.notice_overlay() {
-            root = root.child(notice);
-        }
-        if let Some(layer) = self.settings_overlay(window, cx) {
-            root = root.child(layer);
-        }
-        if let Some(layer) = self.recordings_overlay(window, cx) {
-            root = root.child(layer);
-        }
-        #[cfg(feature = "voxhold-media")]
-        if let Some(voice) = self.voice.clone() {
-            if let Some(overlay) =
-                voice.update(cx, |panel, cx| panel.screen_share_overlay(window, cx))
-            {
-                root = root.child(overlay);
-            }
-        }
-        if let Some(layer) = self.viewer_layer(window, cx) {
-            root = root.child(layer);
-        }
-        #[cfg(feature = "voxhold-media")]
-        if fullscreen_player {
-            if let Some(voice) = self.voice.clone() {
-                let area = crate::voice_room::Rect::new(0., 0., vw, vh);
-                let scale = window.scale_factor();
-                if let Some(overlay) = voice.update(cx, |panel, cx| {
-                    panel.fullscreen_player_overlay(area, scale, window, cx)
-                }) {
-                    root = root.child(overlay);
-                }
-            }
-        }
-        if matches!(self.update.phase, crate::update::UpdatePhase::Installing) {
-            root = root.child(self.update_install_overlay());
-        }
-        root.into_any_element()
+        root
     }
 }
 

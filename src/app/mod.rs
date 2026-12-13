@@ -19,6 +19,7 @@ mod hotkeys;
 mod inbox_ops;
 mod lifecycle;
 mod media_ops;
+mod members_avatars;
 mod members_view;
 mod messages_creator;
 mod messages_ops;
@@ -30,6 +31,7 @@ mod power;
 mod preview_ops;
 mod profile_view;
 mod realtime;
+mod realtime_events;
 mod recordings_download;
 mod recordings_ops;
 #[cfg(test)]
@@ -52,6 +54,7 @@ mod settings_tests;
 mod settings_view;
 mod settings_voice_shortcuts;
 mod settings_voice_view;
+mod shell_parts;
 mod shell_view;
 mod startup_view;
 #[cfg(test)]
@@ -62,6 +65,7 @@ mod thread_ops;
 // analysis would flag the real API calls even though production uses them.
 #[cfg_attr(test, allow(dead_code))]
 mod tray;
+mod types;
 pub(crate) mod ui;
 mod update_install;
 #[cfg(test)]
@@ -123,6 +127,8 @@ mod voice_settings_tests;
 mod voice_speech_tests;
 #[cfg(test)]
 mod voice_tests;
+#[cfg(test)]
+mod w4_perf_tests;
 mod workspace;
 
 use gpui::{
@@ -141,177 +147,8 @@ use crate::{
     recordings, recordings_dialog, search, server_settings, session_store, theme, thread_panel,
     window_chrome,
 };
+use types::*;
 use ui::{icon, ink};
-
-/// (id, body revision, reactions revision, date divider, grouped, unread,
-/// attachment epoch). The last four force a re-measure when only grouping, a
-/// divider or a server-side attachment deletion changes.
-type HistoryKey = (i64, i64, i64, String, bool, bool, u64, u64);
-
-/// One in-flight send for a chat. The attempt number distinguishes two sends
-/// of the same chat; the abort handle stops the runtime task on logout. The
-/// plan snapshot lets an own `message.created`/`conversation.message` echo
-/// complete the same attempt the HTTP answer would.
-struct PendingSend {
-    attempt: u64,
-    abort: tokio::task::AbortHandle,
-    plan: draft::SendPlan,
-}
-
-/// The unsent drafts of the account whose session expired in this process.
-/// They are held only for the same canonical origin and user id; any other
-/// sign-in, or an explicit logout, releases them with their temporary files.
-struct SavedDrafts {
-    origin: String,
-    user_id: i64,
-    drafts: draft::Shared,
-}
-
-/// One runtime preview request. The generation is the dialog preview scope; an
-/// answer from a previous scope may not clear or replace the next request's
-/// pending entry.
-struct PreviewAbort {
-    key: String,
-    dialog: u64,
-    generation: u64,
-    abort: tokio::task::AbortHandle,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct ScrollbarDrag {
-    /// Window-space top of the scrollbar track.
-    top: f32,
-    /// Track height in logical pixels.
-    height: f32,
-    /// Thumb height in logical pixels.
-    thumb: f32,
-    /// Pointer offset inside the thumb.
-    grab: f32,
-}
-
-/// One open member context menu (`openMemberMenu` in Go). Every paint re-reads
-/// the member and the current server role before enabling an action.
-#[derive(Clone, Debug)]
-struct MemberMenu {
-    user_id: i64,
-    x: f32,
-    y: f32,
-    profile: Option<uuid::Uuid>,
-    profile_result: Option<Result<voxhold_api::Profile, String>>,
-    voice: bool,
-    confirm_block: bool,
-    confirm_ban: bool,
-}
-
-/// One open context menu. Only the id is authoritative: every paint re-reads
-/// the row and its permissions from the current snapshot.
-#[derive(Clone, Debug)]
-struct MessageMenu {
-    message_id: i64,
-    x: f32,
-    y: f32,
-    expanded: bool,
-    confirm_delete: bool,
-}
-
-/// A short operation in flight. The token guards pending/error state against
-/// a late answer after a chat switch.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ActionRequest {
-    chat: draft::ChatKey,
-    access: u64,
-    request: u64,
-}
-
-/// One reaction-only GET for a loaded personal message. A second event while
-/// the GET is active only sets `again`; the completion starts one repeat.
-#[derive(Clone, Debug)]
-struct ConversationReactionRequest {
-    request: u64,
-    again: bool,
-}
-
-/// One settings surface at a time, like the Go client's single `settings`
-/// dialog. Opening another surface closes the current one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SettingsKind {
-    Personal,
-    Server,
-    Channel,
-    ChannelNotifications,
-}
-
-/// A visible settings control reachable by Tab. `None` keeps text inputs in
-/// the traversal ring without giving them a mouse action.
-#[derive(Clone, Debug)]
-enum SettingsAct {
-    Close,
-    Tab(usize),
-    Personal(personal_settings::Action),
-    Server(server_settings::Action),
-    Channel(channel_settings::Action),
-    Notifications(channel_settings::NotifAction),
-}
-
-#[derive(Clone, Debug)]
-struct ForwardState {
-    message_id: i64,
-    source: draft::ChatKey,
-    source_kind: &'static str,
-    request: u64,
-    destinations: Vec<voxhold_api::ForwardDestination>,
-    loading: bool,
-    sending: bool,
-    error: String,
-    /// One `client_message_id` per `(destination kind, destination id)` while
-    /// this dialog is open. A retry of a failed recipient repeats its key,
-    /// while another recipient gets its own. The keys are dropped with the
-    /// dialog on success or close, so a new dialog is a new operation.
-    keys: std::collections::HashMap<(String, i64), String>,
-}
-/// One cue the test sink captured instead of opening an audio device.
-#[cfg(all(feature = "voxhold-media", test))]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct CueCall {
-    pub(crate) cue: crate::ui_sounds::VoiceCue,
-    pub(crate) volume: i64,
-    pub(crate) output: String,
-}
-
-const DELETED_ID_LIMIT: usize = 4096;
-
-/// Bounded FIFO set of deleted message ids so a long session never leaks
-/// unboundedly while still rejecting late/stale echoes of recent deletions.
-#[derive(Default)]
-struct BoundedDeletedIds {
-    ids: std::collections::HashSet<i64>,
-    order: std::collections::VecDeque<i64>,
-}
-
-impl BoundedDeletedIds {
-    pub(super) fn contains(&self, id: &i64) -> bool {
-        self.ids.contains(id)
-    }
-
-    pub(super) fn insert(&mut self, id: i64) -> bool {
-        if !self.ids.insert(id) {
-            return false;
-        }
-        self.order.push_back(id);
-        while self.ids.len() > DELETED_ID_LIMIT {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            self.ids.remove(&oldest);
-        }
-        true
-    }
-
-    pub(super) fn clear(&mut self) {
-        self.ids.clear();
-        self.order.clear();
-    }
-}
 
 pub(crate) struct Voxhold {
     runtime: std::sync::Arc<tokio::runtime::Runtime>,
@@ -328,9 +165,10 @@ pub(crate) struct Voxhold {
     session_epoch: u64,
     /// Single-flight and bounded retry state for `POST /auth/refresh`.
     session_gate: auth_session::RefreshGate,
-    /// One periodic expiry/refresh timer while a session exists. Dropping the
-    /// task cancels it.
+    /// One event-driven task covering expiry, the five-minute refresh margin,
+    /// and immediate 401/resume wakes. Dropping the task cancels it.
     session_clock: Option<gpui::Task<()>>,
+    session_wake: std::sync::Arc<tokio::sync::Notify>,
     /// Optional «Запомнить вход» storage. It is created once and cloned into
     /// every background operation.
     session_store: session_store::SessionStore,
@@ -611,6 +449,9 @@ pub(crate) struct Voxhold {
     /// One timer for the nearest preview retry gate.
     preview_wakeup: Option<gpui::Task<()>>,
     preview_wake_at: Option<std::time::Instant>,
+    /// One timer for the nearest thumbnail retry gate.
+    thumb_wakeup: Option<gpui::Task<()>>,
+    thumb_wake_at: Option<std::time::Instant>,
     event_task: Option<tokio::task::JoinHandle<()>>,
     realtime_generation: u64,
     /// The account socket ended and the outer loop is waiting for the next
@@ -620,13 +461,13 @@ pub(crate) struct Voxhold {
     /// a full event queue cannot lose it, and `stop_realtime` replaces it so a
     /// stale task cannot touch a newer session.
     realtime_link: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    realtime_link_notify: Option<std::sync::Arc<tokio::sync::Notify>>,
     realtime_wake: Option<std::sync::Arc<tokio::sync::Notify>>,
     realtime_terminal: Option<std::sync::Arc<std::sync::Mutex<Option<(String, u64)>>>>,
     event_subscription: Option<tokio::sync::watch::Sender<Option<ChannelSubscription>>>,
     online_by_server: std::collections::HashMap<i64, std::collections::HashSet<i64>>,
-    events: Option<
-        std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<voxhold_api::RealtimeEvent>>>,
-    >,
+    events: Option<tokio::sync::mpsc::Sender<voxhold_api::RealtimeEvent>>,
+    event_consumer: Option<gpui::Task<()>>,
     events_overflow: std::sync::Arc<std::sync::atomic::AtomicBool>,
     reads: std::collections::HashMap<i64, i64>,
     read_sent: i64,
@@ -686,6 +527,10 @@ pub(crate) struct Voxhold {
     deleted_ids: BoundedDeletedIds,
     _activation_subscription: gpui::Subscription,
     _appearance_subscription: gpui::Subscription,
+    #[cfg(test)]
+    render_count: u64,
+    shell_cache_parity: bool,
+    cached_shell: Entity<shell_parts::CachedWorkspaceShell>,
 }
 
 impl Voxhold {
@@ -813,6 +658,10 @@ impl Voxhold {
         #[cfg(feature = "voxhold-media")]
         let stream_preferences =
             crate::voice_panel::StreamPrefsStore::with_layout(shell_path.as_deref());
+        let owner_weak = cx.entity().downgrade();
+        let owner_entity = cx.entity();
+        let cached_shell =
+            cx.new(|cx| shell_parts::CachedWorkspaceShell::new(owner_weak, &owner_entity, cx));
         let mut view = Self {
             runtime: std::sync::Arc::new(tokio::runtime::Runtime::new().expect("Tokio runtime")),
             instance: cx.new(|cx| {
@@ -836,6 +685,7 @@ impl Voxhold {
             session_epoch: 0,
             session_gate: auth_session::RefreshGate::default(),
             session_clock: None,
+            session_wake: std::sync::Arc::new(tokio::sync::Notify::new()),
             session_store: session_store::SessionStore::new(session_path),
             auto_attempt: 0,
             last_stored_token: None,
@@ -1008,15 +858,19 @@ impl Voxhold {
             media: media::Media::default(),
             preview_wakeup: None,
             preview_wake_at: None,
+            thumb_wakeup: None,
+            thumb_wake_at: None,
             event_task: None,
             realtime_generation: 0,
             realtime_reconnecting: false,
             realtime_link: None,
+            realtime_link_notify: None,
             realtime_wake: None,
             realtime_terminal: None,
             event_subscription: None,
             online_by_server: Default::default(),
             events: None,
+            event_consumer: None,
             events_overflow: Default::default(),
             reads: Default::default(),
             read_sent: 0,
@@ -1057,12 +911,21 @@ impl Voxhold {
             deleted_ids: Default::default(),
             _activation_subscription: cx.observe_window_activation(window, |s, window, cx| {
                 // A hidden window still receives `WM_ACTIVATE` when the tray
-                // menu calls `SetForegroundWindow`, but it must stay silent.
+                // menu calls `SetForegroundWindow`, but it must stay silent
+                // and avoid redundant registry reads while tucked in tray.
                 s.window_activation_changed(window.is_window_active());
-                s.sync_system_theme(window, cx);
+                s.sync_thread_read_allowed(cx);
+                if !s.hidden_to_tray {
+                    s.sync_system_theme(window, cx);
+                    s.retry_thread_read(cx);
+                }
                 cx.notify();
             }),
             _appearance_subscription: cx.observe_window_appearance(window, Self::sync_system_theme),
+            #[cfg(test)]
+            render_count: 0,
+            shell_cache_parity: false,
+            cached_shell,
         };
         gpui_component::Theme::change(
             theme_ops::component_theme_mode(view.palette.light),

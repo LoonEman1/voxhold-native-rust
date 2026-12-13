@@ -2,17 +2,50 @@
 //! never enters the main channel window, the root has its own read cursor, and
 //! the panel owns its draft under `ChatKey::thread`.
 
-use gpui::{div, prelude::*, px, Context, Entity, Render, ScrollHandle, WeakEntity, Window};
+use gpui::{
+    div, list, prelude::*, px, Context, Entity, ListAlignment, ListState, Render, WeakEntity,
+    Window,
+};
 use gpui_component::input::{InputEvent, InputState, TextInput};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use voxhold_api::{Client, Message};
 
 use crate::app::Voxhold;
 use crate::draft::{ChatKey, Shared as SharedDrafts};
 use crate::history;
+use crate::theme::Palette;
 
 gpui::actions!(voxhold, [ThreadSend]);
+
+const MAX_THREAD_MESSAGES: usize = 1000;
+const MAX_THREAD_DELETED: usize = 4096;
+
+#[derive(Default)]
+struct BoundedDeleted {
+    ids: HashSet<i64>,
+    order: VecDeque<i64>,
+}
+
+impl BoundedDeleted {
+    fn contains(&self, id: &i64) -> bool {
+        self.ids.contains(id)
+    }
+
+    fn insert(&mut self, id: i64) {
+        if !self.ids.insert(id) {
+            return;
+        }
+        self.order.push_back(id);
+        while self.ids.len() > MAX_THREAD_DELETED {
+            if let Some(oldest) = self.order.pop_front() {
+                self.ids.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+}
 
 pub struct ThreadPanel {
     client: Client,
@@ -27,13 +60,18 @@ pub struct ThreadPanel {
     request: u64,
     send_attempt: u64,
     news: bool,
+    self_user_id: i64,
+    palette: Palette,
     owner: Option<WeakEntity<Voxhold>>,
     session: u64,
-    deleted: HashSet<i64>,
+    deleted: BoundedDeleted,
     /// A latest-page GET owns the rows that arrive while it is in flight.
     latest_loading: bool,
     refresh_new_ids: HashSet<i64>,
     messages: Vec<Message>,
+    list: ListState,
+    list_keys: Vec<(i64, i64, i64)>,
+    list_rows: Arc<Vec<Arc<Message>>>,
     before: Option<i64>,
     has_more: bool,
     loading: bool,
@@ -47,11 +85,12 @@ pub struct ThreadPanel {
     sending: bool,
     send_error: String,
     focus: bool,
+    read_allowed: bool,
     read: i64,
     read_wanted: i64,
     read_pending: bool,
     read_retry_at: Option<std::time::Instant>,
-    scroll: ScrollHandle,
+    read_retry_scheduled: bool,
     on_close: Option<Box<dyn Fn(&mut gpui::App) + 'static>>,
     _subscription: gpui::Subscription,
 }
@@ -101,12 +140,17 @@ impl ThreadPanel {
             request: 0,
             send_attempt: 0,
             news: false,
+            self_user_id: 0,
+            palette: crate::theme::dark_palette(),
             owner: None,
             session: 0,
-            deleted: HashSet::new(),
+            deleted: BoundedDeleted::default(),
             latest_loading: false,
             refresh_new_ids: HashSet::new(),
             messages: Vec::new(),
+            list: ListState::new(0, ListAlignment::Bottom, px(300.)),
+            list_keys: Vec::new(),
+            list_rows: Arc::new(Vec::new()),
             before: None,
             has_more: false,
             loading: false,
@@ -120,11 +164,12 @@ impl ThreadPanel {
             sending: false,
             send_error: String::new(),
             focus: true,
+            read_allowed: true,
             read: 0,
             read_wanted: 0,
             read_pending: false,
             read_retry_at: None,
-            scroll: ScrollHandle::new(),
+            read_retry_scheduled: false,
             on_close: None,
             _subscription: subscription,
         }
@@ -140,6 +185,14 @@ impl ThreadPanel {
         self.news = news;
         self.owner = Some(owner);
         self.session = session;
+    }
+
+    pub fn set_self_user_id(&mut self, user_id: i64) {
+        self.self_user_id = user_id;
+    }
+
+    pub fn set_palette(&mut self, palette: Palette) {
+        self.palette = palette;
     }
 
     pub fn key(&self) -> ChatKey {
@@ -182,6 +235,26 @@ impl ThreadPanel {
     #[cfg(test)]
     pub fn loading(&self) -> bool {
         self.loading
+    }
+
+    #[cfg(test)]
+    pub fn test_read(&self) -> i64 {
+        self.read
+    }
+
+    #[cfg(test)]
+    pub fn test_deleted_len(&self) -> usize {
+        self.deleted.ids.len()
+    }
+
+    #[cfg(test)]
+    pub fn test_palette(&self) -> Palette {
+        self.palette
+    }
+
+    #[cfg(test)]
+    pub fn test_self_user_id(&self) -> i64 {
+        self.self_user_id
     }
 
     #[cfg(test)]
@@ -407,6 +480,19 @@ impl ThreadPanel {
         self.initial = true;
         self.before = page.pagination.next_before_id;
         self.has_more = page.pagination.has_more;
+        self.trim_messages(before == 0);
+    }
+
+    fn trim_messages(&mut self, drop_oldest: bool) {
+        if self.messages.len() <= MAX_THREAD_MESSAGES {
+            return;
+        }
+        let excess = self.messages.len() - MAX_THREAD_MESSAGES;
+        if drop_oldest {
+            self.messages.drain(..excess);
+        } else {
+            self.messages.truncate(MAX_THREAD_MESSAGES);
+        }
     }
 
     fn apply_change(&mut self, message: Message) {
@@ -428,6 +514,9 @@ impl ThreadPanel {
             .binary_search_by_key(&message.id, |row| row.id)
             .unwrap_or_else(|index| index);
         self.messages.insert(index, message);
+        if !self.anchored {
+            self.trim_messages(true);
+        }
     }
 
     pub fn remove_message(&mut self, id: i64, cx: &mut Context<Self>) {
@@ -616,16 +705,31 @@ impl ThreadPanel {
         cx.notify();
     }
 
+    pub fn set_read_allowed(&mut self, allowed: bool) {
+        self.read_allowed = allowed;
+    }
+
+    fn can_mark_read(&self) -> bool {
+        self.read_allowed
+    }
+
+    pub fn retry_pending_read(&mut self, cx: &mut Context<Self>) {
+        if self.read_wanted > self.read {
+            self.mark_visible(self.read_wanted, cx);
+        }
+    }
+
     pub fn mark_visible(&mut self, id: i64, cx: &mut Context<Self>) {
         if id <= 0 {
             return;
         }
         self.read_wanted = self.read_wanted.max(id);
-        if self.read_pending
+        if !self.can_mark_read()
+            || self.read_pending
             || self.read_wanted <= self.read
             || self
                 .read_retry_at
-                .is_some_and(|at| at > std::time::Instant::now())
+                .is_some_and(|at| at > cx.background_executor().now())
         {
             return;
         }
@@ -650,13 +754,32 @@ impl ThreadPanel {
                     match result {
                         Ok(()) => {
                             s.read = id;
+                            s.read_retry_at = None;
                             if s.read_wanted > s.read {
                                 s.mark_visible(s.read_wanted, cx);
                             }
                         }
                         Err(_) => {
-                            s.read_retry_at =
-                                Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+                            let delay = std::time::Duration::from_secs(5);
+                            s.read_retry_at = Some(cx.background_executor().now() + delay);
+                            if !s.read_retry_scheduled {
+                                s.read_retry_scheduled = true;
+                                let timer = cx.background_executor().timer(delay);
+                                cx.spawn(async move |this, cx| {
+                                    timer.await;
+                                    if let Some(this) = this.upgrade() {
+                                        this.update(cx, |s, cx| {
+                                            if access == s.access && generation == s.generation {
+                                                s.read_retry_scheduled = false;
+                                                s.read_retry_at = None;
+                                                s.retry_pending_read(cx);
+                                            }
+                                        })
+                                        .ok();
+                                    }
+                                })
+                                .detach();
+                            }
                         }
                     }
                     cx.notify();
@@ -682,249 +805,5 @@ impl ThreadPanel {
     }
 }
 
-impl Render for ThreadPanel {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = crate::theme::dark_palette();
-        let root = self.root.clone();
-        let summary = root
-            .content
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        let mut panel = div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(crate::ink(p.bg))
-            .text_color(crate::ink(p.fg))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px(px(18.))
-                    .pt(px(8.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_size(px(15.))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .child("Обсуждение"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(crate::ink(p.muted))
-                                    .truncate()
-                                    .child(format!("{} · {}", root.author.username, summary)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("thread-close")
-                            .cursor_pointer()
-                            .text_size(px(12.))
-                            .on_click(cx.listener(|s, _, _, cx| s.close(cx)))
-                            .child("Закрыть"),
-                    ),
-            );
-        if self.before.is_some() || self.anchored || !self.error.is_empty() {
-            let mut bar = div().flex().items_center().gap_2().px(px(18.)).py(px(6.));
-            if self.has_more {
-                bar = bar.child(
-                    div()
-                        .id("thread-older")
-                        .cursor_pointer()
-                        .text_size(px(12.))
-                        .text_color(crate::ink(p.muted))
-                        .on_click(cx.listener(|s, _, _, cx| {
-                            if let Some(before) = s.before {
-                                s.load(before, cx);
-                            }
-                        }))
-                        .child(if self.loading {
-                            "Загрузка…"
-                        } else {
-                            "Предыдущие ответы"
-                        }),
-                );
-            }
-            if self.anchored {
-                bar = bar.child(
-                    div()
-                        .id("thread-latest")
-                        .cursor_pointer()
-                        .text_size(px(12.))
-                        .text_color(crate::ink(p.story_accent))
-                        .on_click(cx.listener(|s, _, _, cx| s.load(0, cx)))
-                        .child("К последним"),
-                );
-            }
-            panel = panel.child(bar);
-        }
-        if !self.error.is_empty() {
-            panel = panel.child(
-                div()
-                    .px(px(18.))
-                    .text_size(px(12.))
-                    .text_color(crate::ink(p.danger))
-                    .child(self.error.clone()),
-            );
-        }
-        let mut list = div()
-            .id("thread-history")
-            .flex_1()
-            .min_h(px(0.))
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .flex()
-            .flex_col()
-            .gap_2()
-            .px(px(18.))
-            .py(px(8.));
-        if self.messages.is_empty() && !self.loading && self.error.is_empty() {
-            list = list.child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(crate::ink(p.muted))
-                    .child("Ответов пока нет"),
-            );
-        }
-        for message in &self.messages {
-            let id = message.id;
-            let own = message.author.user_id > 0;
-            let quote = history::quote_labels(message);
-            let quote_target = crate::message_tools::quote_target(message);
-            let mut row = div()
-                .id(("thread-row", id as u64))
-                .py(px(4.))
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_size(px(13.))
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .child(message.author.username.clone())
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .font_weight(gpui::FontWeight::NORMAL)
-                                .text_color(crate::ink(p.muted))
-                                .child(history::format_time(message.created_at)),
-                        ),
-                );
-            if let Some(target) = quote_target {
-                row = row.child(
-                    div()
-                        .id(("thread-quote", id as u64))
-                        .cursor_pointer()
-                        .text_size(px(12.))
-                        .text_color(crate::ink(p.muted))
-                        .on_click(cx.listener(move |s, _, _, cx| s.jump_inside(target, cx)))
-                        .child(format!("{}: {}", quote.0, quote.1)),
-                );
-            }
-            row = row.child(
-                div()
-                    .text_size(px(14.))
-                    .line_height(px(20.))
-                    .child(message.content.clone()),
-            );
-            for file in &message.attachments {
-                if file.deleted {
-                    continue;
-                }
-                row = row.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(crate::ink(p.muted))
-                        .child(format!("📎 {}", file.filename)),
-                );
-            }
-            if own {
-                row = row.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(crate::ink(p.muted))
-                        .child(format!("#{}", message.id)),
-                );
-            }
-            list = list.child(row);
-        }
-        if let Some(id) = self.scroll_to.take() {
-            if let Some(index) = self.messages.iter().position(|message| message.id == id) {
-                self.scroll.scroll_to_item(index);
-            }
-        }
-        panel = panel.child(list);
-        if self.writable {
-            let mut composer = div()
-                .px(px(18.))
-                .py(px(10.))
-                .flex()
-                .items_end()
-                .gap_2()
-                .key_context("ThreadComposer")
-                .on_action(cx.listener(|s, _: &ThreadSend, window, cx| s.send(window, cx)));
-            if !self.send_error.is_empty() {
-                composer = composer.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(crate::ink(p.danger))
-                        .child(self.send_error.clone()),
-                );
-            }
-            composer = composer
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h(px(44.))
-                        .child(TextInput::new(&self.composer)),
-                )
-                .child(
-                    div()
-                        .id("thread-send")
-                        .w(px(96.))
-                        .h(px(38.))
-                        .rounded(px(10.))
-                        .bg(crate::ink(p.lime))
-                        .hover(|s| s.bg(crate::ink(p.accent_button_hover)))
-                        .text_color(crate::ink(p.accent_button_ink))
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|s, _, window, cx| s.send(window, cx)))
-                        .child(if self.sending {
-                            "Отправка…"
-                        } else {
-                            "Ответить"
-                        }),
-                );
-            panel = panel.child(composer);
-            if self.focus {
-                self.focus = false;
-                self.composer
-                    .update(cx, |input, cx| input.focus(window, cx));
-            }
-        } else {
-            panel = panel.child(
-                div()
-                    .px(px(18.))
-                    .py(px(8.))
-                    .text_size(px(13.))
-                    .text_color(crate::ink(p.muted))
-                    .child("Обсуждение доступно для чтения"),
-            );
-        }
-        panel.into_any_element()
-    }
-}
+#[path = "thread_panel_view.rs"]
+mod view;

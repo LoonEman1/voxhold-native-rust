@@ -643,12 +643,12 @@ impl Voxhold {
     /// must not open the microphone. The screen picker lives inside the panel,
     /// so it is asked there too.
     pub(super) fn voice_keyboard_blocked(&self, cx: &gpui::App) -> bool {
+        let fullscreen = self.fullscreen_player_open(cx);
         self.active_settings.is_some()
             || self.recordings_dialog.is_some()
             || self.media.viewer.is_some()
             || self.forward.is_some()
-            || self.editing.is_some()
-            || self.confirm_delete.is_some()
+            || (!fullscreen && (self.editing.is_some() || self.confirm_delete.is_some()))
             || self.show_search
             || self.update.panel_open
             || (self.show_servers && self.viewport.0 > layout::MOBILE_MAX_WIDTH)

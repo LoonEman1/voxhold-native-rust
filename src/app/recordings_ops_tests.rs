@@ -47,7 +47,7 @@ async fn recording_overflow_unconfirms_the_snapshot_in_a_direct_chat(cx: &mut Te
             v.access_pending = true;
             v.events_overflow
                 .store(true, std::sync::atomic::Ordering::SeqCst);
-            v.process_realtime_batch(window, cx);
+            v.deliver_test_events(Vec::new(), window, cx);
         });
     });
     view.read_with(&*visual, |v, _| {
@@ -195,15 +195,15 @@ async fn recording_tombstone_survives_a_404_and_an_old_ready(cx: &mut TestAppCon
     // successful list still hides the deleted row instead of resurrecting it.
     visual.update(|window, app| {
         view.update(app, |v, cx| {
-            let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            tx.send(voxhold_api::RealtimeEvent {
-                kind: "ready".into(),
-                ..Default::default()
-            })
-            .unwrap();
-            v.events = Some(std::sync::Arc::new(std::sync::Mutex::new(rx)));
             v.events_overflow = Default::default();
-            v.process_realtime_batch(window, cx);
+            v.deliver_test_events(
+                vec![voxhold_api::RealtimeEvent {
+                    kind: "ready".into(),
+                    ..Default::default()
+                }],
+                window,
+                cx,
+            );
         });
     });
     wait_for(&mut visual, &view, |v| {

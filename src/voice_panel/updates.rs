@@ -266,13 +266,30 @@ impl VoicePanel {
         } else {
             self.local_level
         };
-        let repaint = changed || (self.room_painted && (prev_effective - effective).abs() > 0.04);
         self.local_speaking = speaking;
         self.local_level = level;
         if changed {
+            self.leaf_only_repaint = false;
             self.notify_speaking_changed(cx);
+            return true;
         }
-        repaint
+        if self.room_painted && !self.player_fullscreen && (prev_effective - effective).abs() > 0.04
+        {
+            let c = self.colors();
+            let muted = self.controls.muted;
+            let notified = self.mic_meter.update(cx, |meter, cx| {
+                if meter.sync(effective as f32, muted, c.avatar_bg, c.muted, c.accent) {
+                    cx.notify();
+                    true
+                } else {
+                    false
+                }
+            });
+            if notified {
+                self.leaf_only_repaint = true;
+            }
+        }
+        false
     }
 
     #[cfg(test)]

@@ -16,9 +16,19 @@ impl Voxhold {
             instance: Some(origin.clone()),
         };
         let path = self.instance_path.clone().unwrap_or_default();
-        if prefs.save(&path).is_err() {
-            self.auth.status = crate::instance_prefs::SAVE_ERROR.to_string();
-        }
+        let origin_check = origin.clone();
+        let task = cx.background_spawn(async move { prefs.save(&path) });
+        cx.spawn(async move |this, cx| {
+            if task.await.is_err() {
+                let _ = this.update(cx, |s, cx| {
+                    if s.auth.origin == origin_check {
+                        s.auth.status = crate::instance_prefs::SAVE_ERROR.to_string();
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
         // Show the canonical origin that the login step and the session
         // will use (no trailing slash, no default port).
         self.instance.update(cx, |input, cx| {
@@ -163,7 +173,10 @@ impl Voxhold {
         let attachment_client = c.clone();
         let drafts = self.drafts.clone();
         let attachments = cx.new(|cx| {
-            attachments::Attachments::new(attachment_client, runtime, drafts, window, cx)
+            let mut panel =
+                attachments::Attachments::new(attachment_client, runtime, drafts, window, cx);
+            panel.set_palette(self.palette);
+            panel
         });
         // The composer's send button and file row depend on the draft owned by
         // this child entity; a notify keeps both in step.
@@ -214,6 +227,7 @@ impl Voxhold {
             .session
             .as_mut()
             .and_then(|session| session.take_revocation());
+        let pooled_client = self.client.clone();
         self.end_session(window, cx, String::new());
         // An explicit logout never keeps drafts for a later sign-in.
         self.saved_drafts = None;
@@ -232,10 +246,12 @@ impl Voxhold {
         if let Some(revocation) = revocation {
             let runtime = self.runtime.clone();
             runtime.spawn(async move {
-                if let Ok(mut client) = Client::new(&revocation.origin) {
-                    client.set_token(revocation.token);
+                let client = pooled_client
+                    .filter(|c| c.origin() == revocation.origin)
+                    .or_else(|| Client::new(&revocation.origin).ok());
+                if let Some(client) = client {
                     // Best effort: no token, response or error goes to a log.
-                    let _ = client.logout().await;
+                    let _ = client.logout_token(&revocation.token).await;
                 }
             });
         }
@@ -513,27 +529,41 @@ impl Voxhold {
     }
 
     pub(super) fn stop_session_clock(&mut self) {
+        self.session_wake.notify_one();
         self.session_clock = None;
     }
 
-    /// One timer covers expiry, the five-minute refresh margin and wake: the
-    /// callback compares `expires_at` with the current clock instead of relying
-    /// on a long sleep that a suspend would stretch.
+    /// Event-driven session clock: waits directly until the next refresh or
+    /// expiry deadline, waking immediately on `401` (`AuthShared::note_unauthorized`),
+    /// power resume, or refresh completion. Zero wakeups when idle.
     fn start_session_clock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.stop_session_clock();
         let epoch = self.session_epoch;
+        let wake = self.session_wake.clone();
+        let unauth = self
+            .client
+            .as_ref()
+            .map(Client::subscribe_unauthorized)
+            .unwrap_or_else(|| std::sync::Arc::new(tokio::sync::Notify::new()));
         let executor = cx.background_executor().clone();
         self.session_clock = Some(cx.spawn_in(window, async move |this, cx| loop {
-            executor.timer(std::time::Duration::from_secs(1)).await;
-            let keep = this.update_in(cx, |s, window, cx| {
+            let next_delay = this.update_in(cx, |s, window, cx| {
                 if s.session_epoch != epoch || s.session.is_none() {
-                    return false;
+                    return None;
                 }
-                s.check_unauthorized(window, cx) && s.session_tick(window, cx)
+                if !s.check_unauthorized(window, cx) || !s.session_tick(window, cx) {
+                    return None;
+                }
+                let now = crate::auth_session::now_unix();
+                s.session
+                    .as_ref()
+                    .and_then(|session| s.session_gate.next_wake_secs(session, now))
+                    .map(|secs| std::time::Duration::from_secs(secs.max(1)))
             });
-            if !matches!(keep, Ok(true)) {
+            let Ok(Some(delay)) = next_delay else {
                 break;
-            }
+            };
+            race_session_wake(executor.timer(delay), unauth.notified(), wake.notified()).await;
         }));
     }
 
@@ -652,11 +682,17 @@ impl Voxhold {
         }
         let epoch = self.session_epoch;
         let runtime = self.runtime.clone();
+        let pooled_client = self
+            .client
+            .clone()
+            .filter(|client| client.origin() == origin);
         let task = cx.background_spawn(async move {
             runtime.block_on(async move {
-                let mut client = Client::new(&origin)?;
-                client.set_token(token);
-                client.refresh().await
+                let client = match pooled_client {
+                    Some(client) => client,
+                    None => Client::new(&origin)?,
+                };
+                client.refresh_token(&token).await
             })
         });
         cx.spawn_in(window, async move |this, window| {
@@ -775,6 +811,7 @@ impl Voxhold {
                 }
             }
         }
+        self.session_wake.notify_one();
         cx.notify();
     }
 
@@ -814,4 +851,26 @@ impl Voxhold {
         }
         cx.notify();
     }
+}
+
+async fn race_session_wake<A, B, C>(a: A, b: B, c: C)
+where
+    A: std::future::Future,
+    B: std::future::Future,
+    C: std::future::Future,
+{
+    let mut a = std::pin::pin!(a);
+    let mut b = std::pin::pin!(b);
+    let mut c = std::pin::pin!(c);
+    std::future::poll_fn(|cx| {
+        if a.as_mut().poll(cx).is_ready()
+            || b.as_mut().poll(cx).is_ready()
+            || c.as_mut().poll(cx).is_ready()
+        {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await
 }

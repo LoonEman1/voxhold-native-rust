@@ -196,10 +196,10 @@ async fn a_minimized_idle_room_stream_does_not_tick_until_the_window_is_activate
         );
     });
 
-    visual.update(|_window, app| {
+    visual.update(|window, app| {
         voice.update(app, |panel, _| {
             panel.test_set_minimized(Some(false));
-            panel.test_window_activated();
+            panel.test_window_activated(window);
         });
     });
     visual.run_until_parked();
@@ -370,8 +370,8 @@ async fn a_minimized_player_takes_no_polls_until_the_window_is_activated(cx: &mu
         "a minimized player draws nothing and must not poll"
     );
 
-    visual.update(|_window, app| {
-        voice.update(app, |panel, _| panel.test_window_activated());
+    visual.update(|window, app| {
+        voice.update(app, |panel, _| panel.test_window_activated(window));
     });
     visual.run_until_parked();
     assert!(

@@ -268,13 +268,8 @@ impl VoicePanel {
                     .rounded(px(8.))
                     .overflow_hidden()
                     .bg(rgb(0x080808))
-                    .when_some(self.screen.preview.clone(), |picture, image| {
-                        picture.child(
-                            img(image)
-                                .w_full()
-                                .h_full()
-                                .object_fit(gpui::ObjectFit::Contain),
-                        )
+                    .when(self.screen.preview.is_some(), |picture| {
+                        picture.child(self.preview_canvas.clone())
                     }),
             )
             .child(

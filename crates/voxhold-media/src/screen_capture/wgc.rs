@@ -22,9 +22,9 @@ use windows::{
         SizeInt32,
     },
     Win32::{
-        Foundation::{HWND, LPARAM, RECT},
+        Foundation::{HWND, LPARAM, RECT, RPC_E_CHANGED_MODE},
         Graphics::{
-            Direct3D11::{ID3D11Device, ID3D11Texture2D},
+            Direct3D11::{D3D11_TEXTURE2D_DESC, ID3D11Device, ID3D11Texture2D},
             Dxgi::IDXGIDevice,
             Gdi::{
                 EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
@@ -33,6 +33,7 @@ use windows::{
         System::WinRT::{
             Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
             Graphics::Capture::IGraphicsCaptureItemInterop,
+            RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize,
         },
         UI::WindowsAndMessaging::IsWindow,
     },
@@ -47,6 +48,10 @@ use super::{
 /// on drop.
 pub(crate) struct WgcFrame {
     pub(crate) texture: ID3D11Texture2D,
+    /// Valid content extent inside `texture` (clamped to `1..=tex_desc.Width/Height`).
+    /// When a captured window shrinks before `frame_pool.Recreate` settles, this
+    /// is smaller than `texture` so the converter crops out uninitialized padding.
+    pub(crate) content_size: (u32, u32),
     frame: Direct3D11CaptureFrame,
 }
 
@@ -219,6 +224,9 @@ impl WgcCapture {
         if self.closed.load(Ordering::Acquire) {
             return Err(CaptureFailure::Permanent);
         }
+        // Clear `frame_ready` BEFORE draining `TryGetNextFrame` so a concurrent
+        // `FrameArrived` event is never overwritten by a trailing `store(false)`.
+        self.frame_ready.store(false, Ordering::SeqCst);
         let mut newest: Option<Direct3D11CaptureFrame> = None;
         for _ in 0..8 {
             match self.frame_pool.TryGetNextFrame() {
@@ -230,11 +238,11 @@ impl WgcCapture {
                 Err(_) => break,
             }
         }
-        self.frame_ready.store(false, Ordering::Release);
         let Some(frame) = newest else {
             return Ok(None);
         };
-        if let Ok(content_size) = frame.ContentSize()
+        let raw_content_size = frame.ContentSize().ok();
+        if let Some(content_size) = raw_content_size
             && content_size.Width > 0
             && content_size.Height > 0
             && content_size != self.pool_size
@@ -259,8 +267,100 @@ impl WgcCapture {
             let _ = frame.Close();
             return Err(CaptureFailure::Temporary);
         };
-        Ok(Some(WgcFrame { texture, frame }))
+        let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { texture.GetDesc(&mut tex_desc) };
+        if tex_desc.Width == 0 || tex_desc.Height == 0 {
+            let _ = frame.Close();
+            return Err(CaptureFailure::Temporary);
+        }
+        let content_size = match raw_content_size {
+            Some(cs) if cs.Width > 0 && cs.Height > 0 => (
+                (cs.Width as u32).clamp(1, tex_desc.Width),
+                (cs.Height as u32).clamp(1, tex_desc.Height),
+            ),
+            _ => (tex_desc.Width, tex_desc.Height),
+        };
+        Ok(Some(WgcFrame {
+            texture,
+            content_size,
+            frame,
+        }))
     }
+}
+
+struct RoInitGuard {
+    uninit: bool,
+}
+
+impl RoInitGuard {
+    fn enter() -> Self {
+        match unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
+            Ok(()) => Self { uninit: true },
+            Err(err) if err.code() == RPC_E_CHANGED_MODE => Self { uninit: false },
+            Err(_) => Self { uninit: false },
+        }
+    }
+}
+
+impl Drop for RoInitGuard {
+    fn drop(&mut self) {
+        if self.uninit {
+            unsafe {
+                RoUninitialize();
+            }
+        }
+    }
+}
+
+/// Lightweight WGC / Win32 inspection for GPU quality-change preflight.
+///
+/// Validates the target monitor or window and reads its size without spawning
+/// `libwebrtc::DesktopCapturer` or converting a desktop frame on the CPU.
+/// Returns `Ok(None)` when WGC is unavailable on this host so callers can
+/// fall back to `ScreenCapture::start`.
+pub(crate) fn preflight_source(source: &ScreenSource) -> Result<Option<(u32, u32)>, String> {
+    let _ro = RoInitGuard::enter();
+    let Ok(interop) = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+    else {
+        return Ok(None);
+    };
+    let item: GraphicsCaptureItem = match source.kind {
+        SourceKind::Monitor => {
+            let identity = source
+                .monitor
+                .as_ref()
+                .ok_or_else(|| "Идентификатор монитора для WGC не подтверждён.".to_string())?;
+            let hmonitor = resolve_hmonitor(identity).map_err(str::to_string)?;
+            unsafe { interop.CreateForMonitor(hmonitor) }.map_err(|err| {
+                format!(
+                    "WGC CreateForMonitor не удался: 0x{:08x}",
+                    err.code().0 as u32
+                )
+            })?
+        }
+        SourceKind::Window => {
+            let hwnd = HWND(source.id as *mut c_void);
+            if hwnd.0.is_null() || !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+                return Err("Выбранное окно больше не существует.".into());
+            }
+            unsafe { interop.CreateForWindow(hwnd) }.map_err(|err| {
+                format!(
+                    "WGC CreateForWindow не удался: 0x{:08x}",
+                    err.code().0 as u32
+                )
+            })?
+        }
+    };
+    let size = item.Size().map_err(|err| {
+        format!(
+            "WGC GraphicsCaptureItem::Size: 0x{:08x}",
+            err.code().0 as u32
+        )
+    })?;
+    if size.Width <= 0 || size.Height <= 0 {
+        return Err("Выбранный источник имеет нулевой размер.".into());
+    }
+    Ok(Some((size.Width as u32, size.Height as u32)))
 }
 
 impl Drop for WgcCapture {

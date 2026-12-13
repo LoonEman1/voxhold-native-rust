@@ -20,8 +20,28 @@ use libwebrtc::{
 
 use super::{EngineEvent, EventQueue, FRAME_TIMEOUT, FrameCounters, FrameProducer};
 use crate::publisher::Codec;
-use crate::screen_capture::{CaptureFailure, PreviewStore};
+use crate::screen_capture::{CaptureFailure, PreviewStore, SourceIdentity};
 use crate::video_encoder::{EncodeSubmit, GpuEncoder};
+
+#[cfg(windows)]
+fn is_minimized_window(source: Option<&SourceIdentity>) -> bool {
+    let Some(SourceIdentity::Window(hwnd_raw)) = source else {
+        return false;
+    };
+    if *hwnd_raw == 0 {
+        return false;
+    }
+    let hwnd = windows::Win32::Foundation::HWND(*hwnd_raw as *mut std::ffi::c_void);
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool()
+            && windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool()
+    }
+}
+
+#[cfg(not(windows))]
+fn is_minimized_window(_source: Option<&SourceIdentity>) -> bool {
+    false
+}
 
 /// What the hardware frame pump reads from the pass-through source.
 ///
@@ -52,6 +72,7 @@ impl EncodedSource for NativeVideoSource {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn frame_loop(
     mut producer: Box<dyn FrameProducer>,
     source: NativeVideoSource,
@@ -60,6 +81,7 @@ pub(super) async fn frame_loop(
     counters: Arc<FrameCounters>,
     fps: u32,
     mut size: (u32, u32),
+    source_identity: Option<SourceIdentity>,
 ) {
     let interval = Duration::from_secs(1) / fps.clamp(1, crate::publisher::MAX_SCREEN_FPS);
     let mut tick = tokio::time::interval(interval);
@@ -104,7 +126,9 @@ pub(super) async fn frame_loop(
                 }
             }
         }
-        if last_frame.elapsed() >= FRAME_TIMEOUT {
+        if is_minimized_window(source_identity.as_ref()) {
+            last_frame = Instant::now();
+        } else if last_frame.elapsed() >= FRAME_TIMEOUT {
             events.push(EngineEvent::Error(
                 "Источник захвата перестал присылать кадры.".into(),
             ));
@@ -147,6 +171,7 @@ pub(super) async fn gpu_frame_loop<S>(
     mut size: (u32, u32),
     cpu_available: bool,
     codec: Codec,
+    source_identity: Option<SourceIdentity>,
 ) where
     S: EncodedSource + Send + 'static,
 {
@@ -257,6 +282,7 @@ pub(super) async fn gpu_frame_loop<S>(
                 // The adapter dropped the access unit after it was encoded.
                 encoder.request_keyframe();
             }
+            encoder.recycle_packet(packet);
         }
         if let Some(failure) = encoder.failure() {
             events.push(EngineEvent::EncoderFailed {
@@ -274,18 +300,24 @@ pub(super) async fn gpu_frame_loop<S>(
                 }
             }
         }
-        if last_capture.elapsed() >= FRAME_TIMEOUT {
-            events.push(EngineEvent::Error(
-                "Источник захвата перестал присылать кадры.".into(),
-            ));
-            return;
-        }
-        if delivered > 0 && last_delivered.elapsed() >= FRAME_TIMEOUT {
-            events.push(EngineEvent::EncoderFailed {
-                message: "Аппаратный кодировщик перестал отдавать закодированные кадры.".into(),
-                cpu_available,
-            });
-            return;
+        if is_minimized_window(source_identity.as_ref()) {
+            let now = Instant::now();
+            last_capture = now;
+            last_delivered = now;
+        } else {
+            if last_capture.elapsed() >= FRAME_TIMEOUT {
+                events.push(EngineEvent::Error(
+                    "Источник захвата перестал присылать кадры.".into(),
+                ));
+                return;
+            }
+            if delivered > 0 && last_delivered.elapsed() >= FRAME_TIMEOUT {
+                events.push(EngineEvent::EncoderFailed {
+                    message: "Аппаратный кодировщик перестал отдавать закодированные кадры.".into(),
+                    cpu_available,
+                });
+                return;
+            }
         }
         let elapsed = window.elapsed();
         if elapsed >= Duration::from_secs(1) {
@@ -434,6 +466,7 @@ mod tests {
                 (64, 36),
                 false,
                 Codec::H264,
+                None,
             ));
             tokio::time::sleep(Duration::from_millis(300)).await;
             task.abort();
@@ -574,6 +607,7 @@ mod tests {
                 (128, 72),
                 true,
                 Codec::H264,
+                None,
             )
             .await;
         });

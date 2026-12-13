@@ -12,7 +12,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc, Mutex,
-        atomic::Ordering,
+        atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender, TryRecvError},
     },
     thread::{self, JoinHandle},
@@ -22,42 +22,39 @@ use std::{
 use tokio::sync::Notify;
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HANDLE},
         Graphics::Direct3D11::ID3D11Texture2D,
         Media::MediaFoundation::{
-            ICodecAPI, IMF2DBuffer, IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFTransform,
-            METransformHaveOutput, METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE,
-            MF_E_NOTACCEPTING, MF_EVENT_FLAG_NO_WAIT, MF_EVENT_MFT_INPUT_STREAM_ID, MF_MT_SUBTYPE,
-            MF_SA_D3D11_AWARE, MF_VERSION, MFCreateDXGISurfaceBuffer, MFCreateSample,
-            MFSTARTUP_FULL, MFSampleExtension_CleanPoint, MFShutdown, MFStartup,
-            MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+            IMF2DBuffer, IMFMediaType, IMFSample, IMFTransform, METransformHaveOutput,
+            METransformNeedInput, MF_E_NO_EVENTS_AVAILABLE, MF_E_NOTACCEPTING,
+            MF_EVENT_FLAG_NO_WAIT, MF_EVENT_MFT_INPUT_STREAM_ID, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE,
+            MFCreateDXGISurfaceBuffer, MFCreateSample, MFSampleExtension_CleanPoint,
             MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
         },
-        System::{
-            Threading::{
-                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, SetWaitableTimer,
-                TIMER_ALL_ACCESS, WaitForSingleObject,
-            },
-            WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
-        },
     },
-    core::{Error, GUID, Interface, PCWSTR, Result as WinResult},
+    core::{Error, GUID, Interface, Result as WinResult},
+};
+
+mod pipeline;
+use pipeline::{
+    GpuPipeline, HighResTimer, RESIZE_DEBOUNCE, TDR_RECOVERY_WAIT, WinRtMfPlatform, fit_dimensions,
+    is_window_minimized,
 };
 
 use super::windows::{
-    Emit, INPUT_QUEUE, OPEN_TIMEOUT, OUTPUT_QUEUE, Shared, apply_bitrate, configure_low_latency,
-    emit, fail, force_keyframe, join_bounded, mft_adapter_evidence, shared_bitrate, stop_stream,
+    Emit, INPUT_QUEUE, OPEN_TIMEOUT, OUTPUT_QUEUE, Shared, apply_bitrate, emit, fail,
+    force_keyframe, join_bounded, mft_adapter_evidence, shared_bitrate,
 };
 use super::{
     AdapterEvidence, EncodeSubmit, EncodedAccessUnit, EncoderCounters, GpuEncoder,
     GpuEncoderFailure,
 };
+use crate::publisher::Resolution;
 use crate::screen_capture::{
-    CaptureFailure, PreviewDemand, PreviewStore, PreviewThrottle, ScreenSource, wgc::WgcCapture,
+    CaptureFailure, PreviewDemand, PreviewStore, PreviewThrottle, ScreenSource, SourceKind,
 };
 use crate::video_encoder::{
     AdapterInfo, Codec, EncodeQuery, EncoderReason,
-    d3d11::{D3d11Context, D3d11VideoConverter, is_device_lost_error},
+    d3d11::{D3d11Context, is_device_lost_error},
     windows::{
         ReceiveOutcome, Stage, StageError, classify, codec_format, configure_types_for,
         enumerate_mfts, receive_output, sequence_header, unlock_async,
@@ -67,88 +64,12 @@ use crate::video_encoder::{
 const STATIC_KEEPALIVE: Duration = Duration::from_millis(200);
 const CAPTURE_WATCHDOG_POLL: Duration = Duration::from_millis(1);
 
-/// High-resolution waitable timer so 60–120 FPS capture loops do not sleep
-/// for Windows' default 15.6 ms system clock tick.
-struct HighResTimer {
-    handle: Option<HANDLE>,
+pub(super) fn pack_size(width: u32, height: u32) -> u64 {
+    (u64::from(width) << 32) | u64::from(height)
 }
 
-impl HighResTimer {
-    fn new() -> Self {
-        let handle = unsafe {
-            CreateWaitableTimerExW(
-                None,
-                PCWSTR::null(),
-                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                TIMER_ALL_ACCESS.0,
-            )
-        }
-        .ok();
-        Self { handle }
-    }
-
-    fn wait(&self, duration: Duration) {
-        let Some(handle) = self.handle else {
-            thread::sleep(duration);
-            return;
-        };
-        let due_100ns = -((duration.as_nanos() / 100).max(1) as i64);
-        let ok = unsafe { SetWaitableTimer(handle, &due_100ns, 0, None, None, false) }.is_ok();
-        if ok {
-            let timeout_ms = (duration.as_millis() as u32).saturating_add(5).max(1);
-            unsafe {
-                let _ = WaitForSingleObject(handle, timeout_ms);
-            }
-        } else {
-            thread::sleep(duration);
-        }
-    }
-}
-
-impl Drop for HighResTimer {
-    fn drop(&mut self) {
-        if let Some(handle) = self.handle.take() {
-            unsafe {
-                let _ = CloseHandle(handle);
-            }
-        }
-    }
-}
-
-struct WinRtMfPlatform {
-    ro: bool,
-    mf: bool,
-}
-
-impl WinRtMfPlatform {
-    fn new() -> Self {
-        let ro = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
-        let mf = if ro {
-            unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }.is_ok()
-        } else {
-            false
-        };
-        Self { ro, mf }
-    }
-
-    fn is_ready(&self) -> bool {
-        self.ro && self.mf
-    }
-}
-
-impl Drop for WinRtMfPlatform {
-    fn drop(&mut self) {
-        if self.mf {
-            unsafe {
-                let _ = MFShutdown();
-            }
-        }
-        if self.ro {
-            unsafe {
-                RoUninitialize();
-            }
-        }
-    }
+fn unpack_size(packed: u64) -> (u32, u32) {
+    ((packed >> 32) as u32, packed as u32)
 }
 
 /// Self-capturing zero-copy GPU hardware encoder session.
@@ -159,17 +80,19 @@ pub(crate) struct ZeroCopyGpuEncoder {
     capture_failure: Arc<Mutex<Option<CaptureFailure>>>,
     adapter: AdapterInfo,
     evidence: AdapterEvidence,
-    size: (u32, u32),
+    out_size: Arc<AtomicU64>,
     thread: Option<JoinHandle<()>>,
     released: bool,
 }
 
 impl ZeroCopyGpuEncoder {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open(
         source: &ScreenSource,
         adapter: &AdapterInfo,
         codec: Codec,
         query: EncodeQuery,
+        resolution: Resolution,
         bitrate_bps: u32,
         preview: Arc<PreviewStore>,
         demand: Arc<PreviewDemand>,
@@ -177,6 +100,7 @@ impl ZeroCopyGpuEncoder {
         let shared = Arc::new(Shared::new(bitrate_bps));
         let capture_failure = Arc::new(Mutex::new(None));
         let packet_notify = Arc::new(Notify::new());
+        let out_size = Arc::new(AtomicU64::new(pack_size(query.width, query.height)));
         let (packet_tx, packets) = mpsc::sync_channel(OUTPUT_QUEUE);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let worker_source = source.clone();
@@ -184,6 +108,7 @@ impl ZeroCopyGpuEncoder {
         let worker_shared = shared.clone();
         let worker_capture_failure = capture_failure.clone();
         let worker_notify = packet_notify.clone();
+        let worker_size = out_size.clone();
 
         let thread = thread::Builder::new()
             .name("voxhold-hw-zerocopy".into())
@@ -193,12 +118,14 @@ impl ZeroCopyGpuEncoder {
                     worker_adapter,
                     codec,
                     query,
+                    resolution,
                     worker_shared,
                     worker_capture_failure,
                     preview,
                     demand,
                     packet_tx,
                     worker_notify,
+                    worker_size,
                     ready_tx,
                 );
             })
@@ -212,7 +139,7 @@ impl ZeroCopyGpuEncoder {
                 capture_failure,
                 adapter: adapter.clone(),
                 evidence,
-                size: (query.width, query.height),
+                out_size,
                 thread: Some(thread),
                 released: false,
             }),
@@ -239,7 +166,7 @@ impl GpuEncoder for ZeroCopyGpuEncoder {
     }
 
     fn capture_size(&self) -> Option<(u32, u32)> {
-        Some(self.size)
+        Some(unpack_size(self.out_size.load(Ordering::Acquire)))
     }
 
     fn packet_notify(&self) -> Option<Arc<Notify>> {
@@ -255,6 +182,10 @@ impl GpuEncoder for ZeroCopyGpuEncoder {
             Ok(packet) => Some(packet),
             Err(TryRecvError::Empty | TryRecvError::Disconnected) => None,
         }
+    }
+
+    fn recycle_packet(&mut self, packet: EncodedAccessUnit) {
+        self.shared.release_packet_buf(packet.payload);
     }
 
     fn request_keyframe(&mut self) {
@@ -301,18 +232,26 @@ impl Drop for ZeroCopyGpuEncoder {
     }
 }
 
+enum LoopAction {
+    Continue,
+    Break,
+    RecoverTdr(String),
+}
+
 #[allow(clippy::too_many_arguments)]
 fn worker(
     source: ScreenSource,
     adapter: AdapterInfo,
     codec: Codec,
     query: EncodeQuery,
+    resolution: Resolution,
     shared: Arc<Shared>,
     capture_failure: Arc<Mutex<Option<CaptureFailure>>>,
     preview: Arc<PreviewStore>,
     demand: Arc<PreviewDemand>,
     packets: SyncSender<EncodedAccessUnit>,
     packet_notify: Arc<Notify>,
+    out_size: Arc<AtomicU64>,
     ready: SyncSender<Result<AdapterEvidence, String>>,
 ) {
     let platform = WinRtMfPlatform::new();
@@ -323,108 +262,28 @@ fn worker(
         return;
     }
 
-    let d3d = match D3d11Context::open(adapter.luid) {
-        Ok(ctx) => ctx,
-        Err(message) => {
-            let _ = ready.send(Err(message));
-            return;
-        }
-    };
-
     let subtype = codec_format(codec);
-    let (transform, asynchronous, evidence) = match unsafe {
-        activate_d3d11(
+    let mut current_bitrate = shared_bitrate(&shared);
+    let mut pipeline = Some(
+        match GpuPipeline::open(
+            &source,
             &adapter,
             codec,
             subtype,
             query,
-            shared_bitrate(&shared),
-            &d3d,
-        )
-    } {
-        Ok(tuple) => tuple,
-        Err(message) => {
-            let _ = ready.send(Err(message));
-            return;
-        }
-    };
-
-    let mut converter = match D3d11VideoConverter::new(
-        &d3d.device,
-        &d3d.context,
-        query.width,
-        query.height,
-        query.fps,
-    ) {
-        Ok(conv) => conv,
-        Err(message) => {
-            unsafe {
-                let _ = transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
+            current_bitrate,
+            &shared,
+        ) {
+            Ok(p) => p,
+            Err(message) => {
+                let _ = ready.send(Err(message));
+                return;
             }
-            let _ = ready.send(Err(message));
-            return;
-        }
-    };
+        },
+    );
 
-    let mut wgc = match WgcCapture::start(&source, &d3d.device) {
-        Ok(cap) => cap,
-        Err(message) => {
-            drop(converter);
-            unsafe {
-                let _ = transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
-            }
-            let _ = ready.send(Err(message));
-            return;
-        }
-    };
-
-    let mut info = match unsafe { transform.GetOutputStreamInfo(0) } {
-        Ok(info) => info,
-        Err(error) => {
-            drop(wgc);
-            drop(converter);
-            unsafe {
-                let _ = transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
-            }
-            let _ = ready.send(Err(format!(
-                "Кодировщик не описал выходной поток: 0x{:08x}",
-                error.code().0 as u32
-            )));
-            return;
-        }
-    };
-    let mut provides_samples = info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
-    let mut header = match unsafe { transform.GetOutputCurrentType(0) } {
-        Ok(media_type) => unsafe { sequence_header(&media_type) },
-        Err(_) => Vec::new(),
-    };
-    let generator: Option<IMFMediaEventGenerator> = if asynchronous {
-        transform.cast().ok()
-    } else {
-        None
-    };
-    let codec_api: Option<ICodecAPI> = transform.cast().ok();
-    configure_low_latency(codec_api.as_ref());
-    let initial = shared.bitrate.swap(0, Ordering::AcqRel);
-    let mut initial_retry =
-        (initial > 0 && !apply_bitrate(codec_api.as_ref(), &shared, initial)).then_some(initial);
-
-    unsafe {
-        let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
-        let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
-    }
-
-    if ready.send(Ok(evidence)).is_err() {
-        drop(wgc);
-        drop(converter);
-        drop(codec_api);
-        drop(generator);
-        unsafe {
-            stop_stream(&transform);
-            let _ = transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
-        }
-        drop(transform);
-        drop(d3d);
+    if ready.send(Ok(pipeline.as_ref().unwrap().evidence)).is_err() {
+        pipeline.take();
         return;
     }
 
@@ -432,7 +291,12 @@ fn worker(
     let frame_interval = Duration::from_secs_f64(
         1.0 / f64::from(query.fps.clamp(1, crate::publisher::MAX_SCREEN_FPS)),
     );
-    wgc.set_min_update_interval(frame_interval);
+    if let Some(wgc) = pipeline.as_ref().and_then(|p| p.wgc.as_ref()) {
+        wgc.set_min_update_interval(frame_interval);
+    }
+    let mut current_size = (query.width, query.height);
+    let mut pending_resize: Option<((u32, u32), Instant)> = None;
+    let mut tdr_recovered = false;
     let mut next_capture_at = Instant::now();
     let mut last_submit_at = Instant::now();
     let mut preview_throttle = PreviewThrottle::default();
@@ -443,7 +307,11 @@ fn worker(
     let mut key_pending = true;
     let mut key_submitted = false;
     let mut kicked = false;
-    let mut need_input: u32 = if generator.is_none() { 1 } else { 0 };
+    let mut need_input: u32 = if pipeline.as_ref().is_none_or(|p| p.generator.is_none()) {
+        1
+    } else {
+        0
+    };
     let mut have_output: u32 = 0;
     let mut input_stream = 0u32;
     let mut last_timestamp = 0i64;
@@ -453,7 +321,10 @@ fn worker(
         if shared.stop.load(Ordering::Acquire) {
             break;
         }
-        if wgc.is_closed() {
+        let Some(active) = pipeline.as_mut() else {
+            break;
+        };
+        if active.wgc.as_ref().is_some_and(|w| w.is_closed()) {
             record_capture_failure(&capture_failure, CaptureFailure::Permanent);
             break;
         }
@@ -467,16 +338,23 @@ fn worker(
         }
         let requested = shared.bitrate.swap(0, Ordering::AcqRel);
         if requested > 0 {
-            let applied = apply_bitrate(codec_api.as_ref(), &shared, requested);
+            current_bitrate = requested;
+            let applied = apply_bitrate(active.codec_api.as_ref(), &shared, requested);
             let starting = shared.counters.submitted.load(Ordering::Relaxed) == 0;
-            initial_retry = (!applied && starting).then_some(requested);
+            active.initial_retry = (!applied && starting).then_some(requested);
         }
 
         let mut worked = false;
+        let mut loop_action = LoopAction::Continue;
         let now = Instant::now();
         if now >= next_capture_at {
             next_capture_at = (next_capture_at + frame_interval).max(now);
-            match wgc.try_next_frame() {
+            let wgc_res = active
+                .wgc
+                .as_mut()
+                .map(|w| w.try_next_frame())
+                .unwrap_or(Err(CaptureFailure::Permanent));
+            match wgc_res {
                 Err(err) => {
                     record_capture_failure(&capture_failure, err);
                     if matches!(err, CaptureFailure::Permanent | CaptureFailure::Ended) {
@@ -486,34 +364,95 @@ fn worker(
                 Ok(Some(wgc_frame)) => {
                     worked = true;
                     bgra_gen = bgra_gen.wrapping_add(1);
-                    let cached = converter.update_last_bgra(&wgc_frame.texture);
-                    drop(wgc_frame);
-                    if let Err(err) = cached {
-                        let lost = is_device_lost_error(&err);
-                        shared.fail(err, lost);
-                        break;
+                    let content_size = wgc_frame.content_size;
+                    let mut maybe_frame = Some(wgc_frame);
+
+                    // Dynamic window maximize resolution: debounce 500 ms before
+                    // recreating the MFT output pipeline up to the requested quality ceiling.
+                    if source.kind == SourceKind::Window {
+                        if let Some(desired) =
+                            fit_dimensions(content_size.0, content_size.1, resolution, query.fps)
+                            && desired != current_size
+                        {
+                            let ready_to_resize = match pending_resize {
+                                Some((target, since)) if target == desired => {
+                                    now.saturating_duration_since(since) >= RESIZE_DEBOUNCE
+                                }
+                                _ => {
+                                    pending_resize = Some((desired, now));
+                                    false
+                                }
+                            };
+                            if ready_to_resize {
+                                pending_resize = None;
+                                maybe_frame.take();
+                                pending.clear();
+                                let new_query = EncodeQuery::new(desired.0, desired.1, query.fps);
+                                match active.recreate_output(
+                                    &adapter,
+                                    codec,
+                                    subtype,
+                                    new_query,
+                                    current_bitrate,
+                                    &shared,
+                                ) {
+                                    Ok(()) => {
+                                        current_size = desired;
+                                        out_size.store(
+                                            pack_size(desired.0, desired.1),
+                                            Ordering::Release,
+                                        );
+                                        key_pending = true;
+                                        key_submitted = false;
+                                        kicked = false;
+                                        need_input = if active.generator.is_none() { 1 } else { 0 };
+                                        have_output = 0;
+                                        last_preview_gen = 0;
+                                        continue;
+                                    }
+                                    Err(err) => {
+                                        if is_device_lost_error(&err) {
+                                            loop_action = LoopAction::RecoverTdr(err);
+                                        } else {
+                                            shared.fail(err, false);
+                                            loop_action = LoopAction::Break;
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            pending_resize = None;
+                        }
                     }
-                    if let Some(tex) = converter.last_bgra_texture() {
-                        let tex_owned = tex.clone();
+
+                    if matches!(loop_action, LoopAction::Continue)
+                        && let Some(wgc_frame) = maybe_frame.take()
+                    {
                         if !demand.is_enabled() {
                             let _ = preview_throttle.poll(now, &demand);
                             last_preview_gen = 0;
                             last_preview_width = 0;
                         } else if let Some(preview_w) = preview_throttle.poll(now, &demand)
-                            && let Some(frame) = demand
-                                .published_preview(converter.capture_preview(&tex_owned, preview_w))
+                            && let Some(converter) = active.converter.as_mut()
+                            && let Some(frame) =
+                                demand.published_preview(converter.capture_preview(
+                                    &wgc_frame.texture,
+                                    content_size,
+                                    preview_w,
+                                ))
                         {
                             preview.publish(frame);
                             last_preview_gen = bgra_gen;
                             last_preview_width = preview_w;
                         }
+
                         if pending.len() >= INPUT_QUEUE {
                             shared
                                 .counters
                                 .dropped_input
                                 .fetch_add(1, Ordering::Relaxed);
-                        } else {
-                            match converter.convert_bgra_to_nv12(&tex_owned) {
+                        } else if let Some(converter) = active.converter.as_mut() {
+                            match converter.convert_bgra_to_nv12(&wgc_frame.texture, content_size) {
                                 Ok(Some(nv12)) => {
                                     pending.push_back((nv12, wall_micros()));
                                 }
@@ -524,51 +463,67 @@ fn worker(
                                         .fetch_add(1, Ordering::Relaxed);
                                 }
                                 Err(err) => {
-                                    let lost = is_device_lost_error(&err);
-                                    shared.fail(err, lost);
-                                    break;
+                                    if is_device_lost_error(&err) {
+                                        loop_action = LoopAction::RecoverTdr(err);
+                                    } else {
+                                        shared.fail(err, false);
+                                        loop_action = LoopAction::Break;
+                                    }
                                 }
                             }
                         }
+                        drop(wgc_frame);
                     }
                 }
                 Ok(None) => {
-                    if let Some(tex) = converter.last_bgra_texture() {
-                        let tex_owned = tex.clone();
-                        if !demand.is_enabled() {
-                            let _ = preview_throttle.poll(now, &demand);
-                            last_preview_gen = 0;
-                            last_preview_width = 0;
-                        } else if bgra_gen != 0
-                            && (bgra_gen != last_preview_gen
-                                || demand
-                                    .width()
-                                    .clamp(2, crate::screen_capture::MAX_PREVIEW_WIDTH)
-                                    != last_preview_width)
-                            && let Some(preview_w) = preview_throttle.poll(now, &demand)
-                            && let Some(frame) = demand
-                                .published_preview(converter.capture_preview(&tex_owned, preview_w))
-                        {
-                            preview.publish(frame);
-                            last_preview_gen = bgra_gen;
-                            last_preview_width = preview_w;
-                        }
-                        let timed_keepalive = last_submit_at.elapsed() >= STATIC_KEEPALIVE;
-                        if timed_keepalive && key_pending {
-                            key_submitted = false;
-                        }
-                        let want_keepalive = (key_pending && !key_submitted) || timed_keepalive;
-                        if want_keepalive && pending.is_empty() {
-                            match converter.convert_bgra_to_nv12(&tex_owned) {
-                                Ok(Some(nv12)) => {
-                                    pending.push_back((nv12, wall_micros()));
-                                    worked = true;
-                                }
-                                Ok(None) => {}
-                                Err(err) => {
-                                    let lost = is_device_lost_error(&err);
-                                    shared.fail(err, lost);
-                                    break;
+                    if !demand.is_enabled() {
+                        let _ = preview_throttle.poll(now, &demand);
+                        last_preview_gen = 0;
+                        last_preview_width = 0;
+                    } else if bgra_gen != 0
+                        && (bgra_gen != last_preview_gen
+                            || demand
+                                .width()
+                                .clamp(2, crate::screen_capture::MAX_PREVIEW_WIDTH)
+                                != last_preview_width)
+                        && let Some(preview_w) = preview_throttle.poll(now, &demand)
+                        && let Some(converter) = active.converter.as_mut()
+                        && let Some(frame) = demand
+                            .published_preview(converter.capture_preview_from_last_nv12(preview_w))
+                    {
+                        preview.publish(frame);
+                        last_preview_gen = bgra_gen;
+                        last_preview_width = preview_w;
+                    }
+
+                    let timed_keepalive = last_submit_at.elapsed() >= STATIC_KEEPALIVE;
+                    if timed_keepalive && key_pending {
+                        key_submitted = false;
+                    }
+                    let want_keepalive = (key_pending && !key_submitted) || timed_keepalive;
+                    if want_keepalive
+                        && pending.is_empty()
+                        && let Some(converter) = active.converter.as_mut()
+                    {
+                        let res = if converter.has_last_frame() {
+                            converter.keepalive_nv12()
+                        } else if is_window_minimized(&source) {
+                            converter.dark_keepalive_nv12()
+                        } else {
+                            Ok(None)
+                        };
+                        match res {
+                            Ok(Some(nv12)) => {
+                                pending.push_back((nv12, wall_micros()));
+                                worked = true;
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                if is_device_lost_error(&err) {
+                                    loop_action = LoopAction::RecoverTdr(err);
+                                } else {
+                                    shared.fail(err, false);
+                                    loop_action = LoopAction::Break;
                                 }
                             }
                         }
@@ -577,17 +532,23 @@ fn worker(
             }
         }
 
-        if let Some(generator) = generator.as_ref() {
+        if matches!(loop_action, LoopAction::Continue)
+            && let Some(generator) = active.generator.as_ref()
+        {
             loop {
                 match unsafe { generator.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
                     Ok(event) => {
                         if let Ok(status) = unsafe { event.GetStatus() }
                             && status.0 < 0
                         {
-                            fail(
-                                &shared,
-                                classify(Error::from_hresult(status), Stage::Output, &adapter),
-                            );
+                            let reason =
+                                classify(Error::from_hresult(status), Stage::Output, &adapter);
+                            if matches!(reason, EncoderReason::DeviceDisabled(_)) {
+                                loop_action = LoopAction::RecoverTdr(format!("{reason}"));
+                            } else {
+                                fail(&shared, reason);
+                                loop_action = LoopAction::Break;
+                            }
                             break;
                         }
                         if let Ok(kind) = unsafe { event.GetType() } {
@@ -603,143 +564,232 @@ fn worker(
                     }
                     Err(error) if error.code() == MF_E_NO_EVENTS_AVAILABLE => break,
                     Err(error) => {
-                        fail(&shared, classify(error, Stage::Output, &adapter));
+                        let reason = classify(error, Stage::Output, &adapter);
+                        if matches!(reason, EncoderReason::DeviceDisabled(_)) {
+                            loop_action = LoopAction::RecoverTdr(format!("{reason}"));
+                        } else {
+                            fail(&shared, reason);
+                            loop_action = LoopAction::Break;
+                        }
                         break;
                     }
                 }
             }
         }
-        if shared.failure.lock().unwrap().is_some() {
-            break;
-        }
 
-        if (generator.is_none() || need_input > 0)
+        if matches!(loop_action, LoopAction::Continue)
+            && (active.generator.is_none() || need_input > 0)
             && let Some((nv12_tex, capture_ts)) = pending.front()
+            && let Some(transform) = active.transform.as_ref()
         {
             let timestamp = (*capture_ts).max(last_timestamp + 1);
             if key_pending {
-                force_keyframe(codec_api.as_ref());
+                force_keyframe(active.codec_api.as_ref());
             }
-            let sample =
-                match unsafe { dxgi_input_sample(nv12_tex, timestamp * 10, duration, key_pending) }
-                {
-                    Ok(sample) => sample,
-                    Err(error) => {
-                        fail(&shared, classify(error, Stage::Input, &adapter));
-                        break;
+            match unsafe { dxgi_input_sample(nv12_tex, timestamp * 10, duration, key_pending) } {
+                Ok(sample) => {
+                    let mut consumed = false;
+                    match unsafe { transform.ProcessInput(input_stream, &sample, 0) } {
+                        Ok(()) => {
+                            last_timestamp = timestamp;
+                            last_submit_at = Instant::now();
+                            if key_pending {
+                                key_submitted = true;
+                            }
+                            shared.counters.submitted.fetch_add(1, Ordering::Relaxed);
+                            if active.generator.is_some() {
+                                need_input = need_input.saturating_sub(1);
+                            } else {
+                                kicked = true;
+                            }
+                            worked = true;
+                            consumed = true;
+                        }
+                        Err(error) if error.code() == MF_E_NOTACCEPTING => {
+                            if active.generator.is_some() {
+                                need_input = 0;
+                            }
+                        }
+                        Err(error) => {
+                            let reason = classify(error, Stage::Input, &adapter);
+                            if matches!(reason, EncoderReason::DeviceDisabled(_)) {
+                                loop_action = LoopAction::RecoverTdr(format!("{reason}"));
+                            } else {
+                                fail(&shared, reason);
+                                loop_action = LoopAction::Break;
+                            }
+                        }
                     }
-                };
-            let mut consumed = false;
-            match unsafe { transform.ProcessInput(input_stream, &sample, 0) } {
-                Ok(()) => {
-                    last_timestamp = timestamp;
-                    last_submit_at = Instant::now();
-                    if key_pending {
-                        key_submitted = true;
-                    }
-                    shared.counters.submitted.fetch_add(1, Ordering::Relaxed);
-                    if generator.is_some() {
-                        need_input = need_input.saturating_sub(1);
-                    } else {
-                        kicked = true;
-                    }
-                    worked = true;
-                    consumed = true;
-                }
-                Err(error) if error.code() == MF_E_NOTACCEPTING => {
-                    if generator.is_some() {
-                        need_input = 0;
+                    if consumed {
+                        pending.pop_front();
                     }
                 }
                 Err(error) => {
-                    fail(&shared, classify(error, Stage::Input, &adapter));
-                    break;
+                    let reason = classify(error, Stage::Input, &adapter);
+                    if matches!(reason, EncoderReason::DeviceDisabled(_)) {
+                        loop_action = LoopAction::RecoverTdr(format!("{reason}"));
+                    } else {
+                        fail(&shared, reason);
+                        loop_action = LoopAction::Break;
+                    }
                 }
             }
-            if consumed {
-                pending.pop_front();
+        }
+
+        if matches!(loop_action, LoopAction::Continue) {
+            if active.generator.is_none() && kicked {
+                have_output = have_output.max(1);
             }
-        }
+            if let Some(target) = active.initial_retry
+                && shared.counters.submitted.load(Ordering::Relaxed) > 0
+            {
+                active.initial_retry = None;
+                let _ = apply_bitrate(active.codec_api.as_ref(), &shared, target);
+            }
 
-        if generator.is_none() && kicked {
-            have_output = have_output.max(1);
-        }
-        if let Some(target) = initial_retry
-            && shared.counters.submitted.load(Ordering::Relaxed) > 0
-        {
-            initial_retry = None;
-            let _ = apply_bitrate(codec_api.as_ref(), &shared, target);
-        }
-
-        let mut outputs_drained = 0u32;
-        while have_output > 0 && outputs_drained < 8 {
-            outputs_drained += 1;
-            match unsafe { receive_output(&transform, info.cbSize, provides_samples, &adapter) } {
-                Ok(ReceiveOutcome::Sample(sample)) => {
-                    have_output = have_output.saturating_sub(1);
-                    worked = true;
-                    match emit(
-                        codec,
-                        &header,
-                        query.width,
-                        query.height,
-                        &sample,
-                        &packets,
-                        &shared,
-                    ) {
-                        Emit::Stop => {
-                            shared.stop.store(true, Ordering::Release);
-                            break;
-                        }
-                        Emit::Encoded { keyframe } => {
-                            packet_notify.notify_one();
-                            if keyframe {
-                                key_pending = false;
-                                key_submitted = false;
+            let mut outputs_drained = 0u32;
+            while have_output > 0 && outputs_drained < 8 {
+                outputs_drained += 1;
+                let Some(transform) = active.transform.as_ref() else {
+                    break;
+                };
+                match unsafe {
+                    receive_output(
+                        transform,
+                        active.info.cbSize,
+                        active.provides_samples,
+                        &adapter,
+                    )
+                } {
+                    Ok(ReceiveOutcome::Sample(sample)) => {
+                        have_output = have_output.saturating_sub(1);
+                        worked = true;
+                        match emit(
+                            codec,
+                            &active.header,
+                            current_size.0,
+                            current_size.1,
+                            &sample,
+                            &packets,
+                            &shared,
+                        ) {
+                            Emit::Stop => {
+                                shared.stop.store(true, Ordering::Release);
+                                loop_action = LoopAction::Break;
+                                break;
                             }
+                            Emit::Encoded { keyframe } => {
+                                packet_notify.notify_one();
+                                if keyframe {
+                                    key_pending = false;
+                                    key_submitted = false;
+                                }
+                            }
+                            Emit::Empty => {}
                         }
-                        Emit::Empty => {}
                     }
-                }
-                Ok(ReceiveOutcome::StreamChanged) => {
-                    worked = true;
-                    if let Ok(updated) = unsafe { transform.GetOutputStreamInfo(0) } {
-                        info = updated;
-                        provides_samples =
-                            info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
+                    Ok(ReceiveOutcome::StreamChanged) => {
+                        worked = true;
+                        if let Ok(updated) = unsafe { transform.GetOutputStreamInfo(0) } {
+                            active.info = updated;
+                            active.provides_samples =
+                                updated.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32 != 0;
+                        }
+                        if let Ok(media_type) = unsafe { transform.GetOutputCurrentType(0) } {
+                            active.header = unsafe { sequence_header(&media_type) };
+                        }
                     }
-                    if let Ok(media_type) = unsafe { transform.GetOutputCurrentType(0) } {
-                        header = unsafe { sequence_header(&media_type) };
+                    Ok(ReceiveOutcome::Empty) => {
+                        have_output = 0;
+                        break;
                     }
-                }
-                Ok(ReceiveOutcome::Empty) => {
-                    have_output = 0;
-                    break;
-                }
-                Err(StageError::Reason(EncoderReason::ProbeFailed(detail)))
-                    if detail.contains("0x8000ffff") =>
-                {
-                    have_output = 0;
-                    break;
-                }
-                Err(StageError::Reason(reason)) => {
-                    fail(&shared, reason);
-                    have_output = 0;
-                    break;
-                }
-                Err(StageError::Cancelled) => {
-                    have_output = 0;
-                    break;
+                    Err(StageError::Reason(EncoderReason::ProbeFailed(detail)))
+                        if detail.contains("0x8000ffff") =>
+                    {
+                        have_output = 0;
+                        break;
+                    }
+                    Err(StageError::Reason(reason)) => {
+                        have_output = 0;
+                        if matches!(reason, EncoderReason::DeviceDisabled(_)) {
+                            loop_action = LoopAction::RecoverTdr(format!("{reason}"));
+                        } else {
+                            fail(&shared, reason);
+                            loop_action = LoopAction::Break;
+                        }
+                        break;
+                    }
+                    Err(StageError::Cancelled) => {
+                        have_output = 0;
+                        break;
+                    }
                 }
             }
         }
+
+        match loop_action {
+            LoopAction::Break => break,
+            LoopAction::RecoverTdr(err) => {
+                if tdr_recovered || shared.stop.load(Ordering::Acquire) {
+                    shared.fail(err, true);
+                    break;
+                }
+                tdr_recovered = true;
+                pending.clear();
+                pipeline.take();
+
+                // Wait ~500 ms for the GPU driver reset to settle, checking stop.
+                let wait_until = Instant::now() + TDR_RECOVERY_WAIT;
+                while Instant::now() < wait_until && !shared.stop.load(Ordering::Acquire) {
+                    timer.wait(Duration::from_millis(50));
+                }
+                if shared.stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let reopen_query = EncodeQuery::new(current_size.0, current_size.1, query.fps);
+                match GpuPipeline::open(
+                    &source,
+                    &adapter,
+                    codec,
+                    subtype,
+                    reopen_query,
+                    current_bitrate,
+                    &shared,
+                ) {
+                    Ok(reopened) => {
+                        if let Some(wgc) = reopened.wgc.as_ref() {
+                            wgc.set_min_update_interval(frame_interval);
+                        }
+                        need_input = if reopened.generator.is_none() { 1 } else { 0 };
+                        pipeline = Some(reopened);
+                        key_pending = true;
+                        key_submitted = false;
+                        kicked = false;
+                        have_output = 0;
+                        bgra_gen = 0;
+                        last_preview_gen = 0;
+                        next_capture_at = Instant::now();
+                        continue;
+                    }
+                    Err(reopen_err) => {
+                        shared.fail(reopen_err, true);
+                        break;
+                    }
+                }
+            }
+            LoopAction::Continue => {}
+        }
+
         if shared.stop.load(Ordering::Acquire) || shared.failure.lock().unwrap().is_some() {
             break;
         }
 
         if !worked {
             let mft_busy = !pending.is_empty()
-                || converter.has_in_flight_slots()
+                || pipeline
+                    .as_ref()
+                    .and_then(|p| p.converter.as_ref())
+                    .is_some_and(|c| c.has_in_flight_slots())
                 || (shared.counters.submitted.load(Ordering::Relaxed)
                     > shared.counters.encoded.load(Ordering::Relaxed)
                     && last_submit_at.elapsed() < Duration::from_millis(25));
@@ -754,17 +804,8 @@ fn worker(
         }
     }
 
-    drop(pending);
-    drop(wgc);
-    drop(converter);
-    drop(codec_api);
-    drop(generator);
-    unsafe {
-        stop_stream(&transform);
-        let _ = transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
-    }
-    drop(transform);
-    drop(d3d);
+    pending.clear();
+    pipeline.take();
 }
 
 fn record_capture_failure(slot: &Arc<Mutex<Option<CaptureFailure>>>, failure: CaptureFailure) {

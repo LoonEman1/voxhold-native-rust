@@ -632,4 +632,18 @@ impl Voxhold {
         self.error = format!("Не удалось подтвердить запуск обновления: {message}");
         self.auth.status = self.error.clone();
     }
+
+    /// Synchronize the live update download speed cap with active voice/screen
+    /// transmission (`CALL_THROTTLE_BPS` during call/share, unlimited when idle).
+    #[cfg_attr(not(feature = "voxhold-media"), allow(dead_code))]
+    pub(in crate::app) fn sync_update_download_throttle(&self, cx: &Context<Self>) {
+        if let Some(throttle) = &self.update.throttle_bps {
+            let bps = if self.transmission_active_for_install(cx) {
+                CALL_THROTTLE_BPS
+            } else {
+                0
+            };
+            throttle.store(bps, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }

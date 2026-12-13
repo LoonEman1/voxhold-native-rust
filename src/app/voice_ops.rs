@@ -279,7 +279,11 @@ impl Voxhold {
                 },
             )
             .detach();
-            cx.observe(&panel, |_, _, cx| cx.notify()).detach();
+            cx.observe(&panel, |view, _, cx| {
+                view.sync_update_download_throttle(cx);
+                cx.notify();
+            })
+            .detach();
             self.voice = Some(panel);
             self.install_voice_call_handler(cx);
         }
@@ -307,6 +311,7 @@ impl Voxhold {
                         view.update(cx, |view, cx| {
                             view.drain_voice_cues(cx);
                             view.update_power_poll(cx);
+                            view.sync_update_download_throttle(cx);
                         });
                     }
                 });
@@ -460,6 +465,7 @@ impl Voxhold {
         }
         self.voice_channel = 0;
         self.voice_room = 0;
+        self.sync_update_download_throttle(cx);
     }
 
     /// Sidebar dock for the whole call. It sits under the channel list even

@@ -196,6 +196,7 @@ impl Voxhold {
         self.client = Some(c.clone());
         self.adopt_session(login_session, window, cx);
         self.start_realtime(c, window, cx);
+        self.notify_network_online(cx);
         self.servers = servers;
         self.auth.status = "Choose a server".into();
         // Go selects the first server after login; an empty list leaves

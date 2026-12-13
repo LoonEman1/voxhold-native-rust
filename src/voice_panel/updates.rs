@@ -303,6 +303,48 @@ impl VoicePanel {
     }
 }
 
+#[cfg(test)]
+impl VoicePanel {
+    pub fn attempt(&self) -> u64 {
+        self.attempt
+    }
+
+    pub fn test_palette(&self) -> Palette {
+        self.palette
+    }
+
+    pub fn status(&self) -> &str {
+        &self.status
+    }
+
+    pub fn error(&self) -> &str {
+        &self.error
+    }
+
+    pub fn test_controls_muted(&self) -> bool {
+        self.controls.muted
+    }
+
+    pub fn test_push_to_talk(&self) -> bool {
+        self.push_to_talk
+    }
+
+    pub fn test_ptt_held(&self) -> bool {
+        self.ptt_held
+    }
+
+    pub fn test_self_muted(&self) -> bool {
+        self.self_muted
+    }
+
+    pub fn participant_ids(&self) -> Vec<String> {
+        self.participants
+            .iter()
+            .map(|participant| participant.connection_id.clone())
+            .collect()
+    }
+}
+
 fn playout_display_changed(
     prev: &voxhold_media::mixer::PlayoutStats,
     next: &voxhold_media::mixer::PlayoutStats,

@@ -577,3 +577,44 @@ async fn thumb_and_avatar_failures_schedule_retry_wakeups(cx: &mut TestAppContex
         });
     });
 }
+
+/// Integration: output route hint resolves `eCommunications` default and flags
+/// virtual audio mixers (VoiceMeeter / FxSound), and hiding/showing VoicePanel
+/// syncs video decode pause without errors.
+#[cfg(feature = "voxhold-media")]
+#[gpui::test]
+async fn mixer_route_hint_and_tray_video_pause_integration(cx: &mut TestAppContext) {
+    let devices = vec![
+        crate::voice_settings::Device {
+            id: "{comm-headphones}".into(),
+            name: "Headphones (USB Audio)".into(),
+            input: false,
+        },
+        crate::voice_settings::Device {
+            id: "{vm-vaio}".into(),
+            name: "VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)".into(),
+            input: false,
+        },
+    ];
+    let default_hint = Voxhold::format_output_route_hint(
+        "",
+        &devices,
+        Some(("{comm-headphones}", "Headphones (USB Audio)")),
+    )
+    .expect("default comm hint");
+    assert!(default_hint.contains("По умолчанию (Связь): Headphones (USB Audio)"));
+    assert!(!default_hint.contains("виртуальный микшер"));
+
+    let mixer_hint =
+        Voxhold::format_output_route_hint("{vm-vaio}", &devices, None).expect("virtual mixer hint");
+    assert!(mixer_hint.contains("виртуальный микшер"));
+
+    let (visual, _view, voice) = super::voice_tests::fixture(cx);
+    visual.update(|window, app| {
+        voice.update(app, |panel, _| {
+            panel.test_attach_detached_handle();
+            panel.on_window_hidden(window);
+            panel.on_window_shown(true, window);
+        });
+    });
+}

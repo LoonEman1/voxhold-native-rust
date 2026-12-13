@@ -693,4 +693,51 @@ impl Voxhold {
         }
         cx.notify();
     }
+
+    #[cfg(feature = "voxhold-media")]
+    pub(super) fn format_output_route_hint(
+        selected_output_id: &str,
+        devices: &[crate::voice_settings::Device],
+        default_comm: Option<(&str, &str)>,
+    ) -> Option<String> {
+        if selected_output_id.is_empty() {
+            let (guid, fallback_name) = default_comm?;
+            let name = devices
+                .iter()
+                .find(|d| !d.input && d.id == guid)
+                .map(|d| d.name.as_str())
+                .unwrap_or(fallback_name);
+            if voxhold_media::devices::is_virtual_mixer_name(name) {
+                return Some(format!(
+                    "По умолчанию (Связь): {name} (виртуальный микшер — если слышно эхо, выберите физические наушники)."
+                ));
+            }
+            return Some(format!("По умолчанию (Связь): {name}"));
+        }
+        let selected = devices
+            .iter()
+            .find(|d| !d.input && d.id == selected_output_id)?;
+        if voxhold_media::devices::is_virtual_mixer_name(&selected.name) {
+            return Some(format!(
+                "Выбран виртуальный микшер ({}): при эхе собеседников выберите физические наушники или «Системное по умолчанию».",
+                selected.name
+            ));
+        }
+        None
+    }
+
+    #[cfg(feature = "voxhold-media")]
+    pub(super) fn output_route_hint(
+        selected_output_id: &str,
+        devices: &[crate::voice_settings::Device],
+    ) -> Option<String> {
+        #[cfg(not(test))]
+        let default_comm = voxhold_media::devices::default_endpoint_info(false, true);
+        #[cfg(test)]
+        let default_comm: Option<(String, String)> = None;
+        let comm_ref = default_comm
+            .as_ref()
+            .map(|(guid, name)| (guid.as_str(), name.as_str()));
+        Self::format_output_route_hint(selected_output_id, devices, comm_ref)
+    }
 }

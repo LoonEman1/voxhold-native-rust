@@ -126,17 +126,28 @@ impl Voxhold {
                 )
                 .child(
                     div()
-                        .id("messages-return")
-                        .debug_selector(|| "messages-return".into())
                         .flex()
                         .items_center()
-                        .gap_2()
-                        .cursor_pointer()
-                        .text_size(px(13.))
-                        .text_color(ink(p.muted))
-                        .on_click(cx.listener(|s, _, window, cx| s.return_to_channels(window, cx)))
-                        .child(icon("icons/hash.svg", 16., ink(p.muted)))
-                        .child("К каналам"),
+                        .gap_3()
+                        .child(self.update_header_badge(cx))
+                        .child(
+                            div()
+                                .id("messages-return")
+                                .debug_selector(|| "messages-return".into())
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .cursor_pointer()
+                                .text_size(px(13.))
+                                .text_color(ink(p.muted))
+                                .on_click(
+                                    cx.listener(|s, _, window, cx| {
+                                        s.return_to_channels(window, cx)
+                                    }),
+                                )
+                                .child(icon("icons/hash.svg", 16., ink(p.muted)))
+                                .child("К каналам"),
+                        ),
                 )
                 .into_any_element();
         }
@@ -181,7 +192,7 @@ impl Voxhold {
                     .gap_3()
                     .text_size(px(13.))
                     .text_color(ink(p.muted))
-                    .child(self.update_icon(cx))
+                    .child(self.update_header_badge(cx))
                     .when(self.personal_mode, |row| {
                         row.child(
                             div()

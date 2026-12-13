@@ -163,6 +163,19 @@ fn arm_frame_deadline(
 }
 
 impl VoicePanel {
+    pub(crate) fn take_leaf_only_repaint(&mut self) -> bool {
+        std::mem::replace(&mut self.leaf_only_repaint, false)
+    }
+
+    pub(super) fn sync_video_pause(&self, window: &Window) {
+        #[cfg(feature = "voxhold-media")]
+        if let Some(handle) = &self.handle {
+            let _ = handle.set_video_paused(self.window_minimized(window));
+        }
+        #[cfg(not(feature = "voxhold-media"))]
+        let _ = window;
+    }
+
     /// Window activation: an activated window resumes the player deadline at
     /// once, a deactivated or minimized one releases a held push-to-talk key
     /// and syncs screen preview demand so hidden/minimized windows stop capture.
@@ -175,18 +188,24 @@ impl VoicePanel {
         if !active || self.window_minimized(window) {
             self.sync_screen_preview_demand(window);
         }
+        self.sync_video_pause(window);
     }
 
     /// Window was hidden to tray: release PTT and clear GPU/preview demand.
     pub(crate) fn on_window_hidden(&mut self, window: &Window) {
         self.window_activation(false, window);
         self.sync_screen_preview_demand(window);
+        #[cfg(feature = "voxhold-media")]
+        if let Some(handle) = &self.handle {
+            let _ = handle.set_video_paused(true);
+        }
     }
 
     /// Window was restored from tray: resume player/preview wakes when visible.
     pub(crate) fn on_window_shown(&mut self, active: bool, window: &Window) {
         self.window_activation(active, window);
         self.sync_screen_preview_demand(window);
+        self.sync_video_pause(window);
         self.wake.notify_one();
     }
 

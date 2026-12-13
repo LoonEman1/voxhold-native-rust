@@ -216,6 +216,9 @@ impl Voxhold {
         // revocation, so the overflow itself must unconfirm the recordings
         // snapshot even when the batch is empty or the open chat is a personal
         // conversation.
+        let reconnected = events
+            .iter()
+            .any(|event| event.kind == "native.reconnected");
         let overflow = self
             .events_overflow
             .swap(false, std::sync::atomic::Ordering::Relaxed);
@@ -266,6 +269,9 @@ impl Voxhold {
         }
         if recording_access && !server_removed {
             self.invalidate_recordings(window, cx);
+        }
+        if reconnected {
+            self.notify_network_online(cx);
         }
         if recents {
             self.refresh_recents(cx);

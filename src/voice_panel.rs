@@ -563,10 +563,6 @@ impl VoicePanel {
     }
 
     /// Root focus handle: the room receives Tab, Space and the player keys.
-    pub(crate) fn take_leaf_only_repaint(&mut self) -> bool {
-        std::mem::replace(&mut self.leaf_only_repaint, false)
-    }
-
     pub fn focus_handle(&self) -> FocusHandle {
         self.focus.clone()
     }
@@ -669,56 +665,8 @@ impl VoicePanel {
         }
     }
 
-    #[cfg(test)]
-    pub fn attempt(&self) -> u64 {
-        self.attempt
-    }
-
-    #[cfg(test)]
-    pub fn test_palette(&self) -> Palette {
-        self.palette
-    }
-
     pub fn phase(&self) -> CallPhase {
         self.phase
-    }
-
-    #[cfg(test)]
-    pub fn status(&self) -> &str {
-        &self.status
-    }
-
-    #[cfg(test)]
-    pub fn error(&self) -> &str {
-        &self.error
-    }
-
-    #[cfg(test)]
-    pub fn test_controls_muted(&self) -> bool {
-        self.controls.muted
-    }
-
-    #[cfg(test)]
-    pub fn test_push_to_talk(&self) -> bool {
-        self.push_to_talk
-    }
-
-    #[cfg(test)]
-    pub fn test_ptt_held(&self) -> bool {
-        self.ptt_held
-    }
-
-    #[cfg(test)]
-    pub fn test_self_muted(&self) -> bool {
-        self.self_muted
-    }
-
-    #[cfg(test)]
-    pub fn participant_ids(&self) -> Vec<String> {
-        self.participants
-            .iter()
-            .map(|participant| participant.connection_id.clone())
-            .collect()
     }
 
     /// Join the displayed room. Joining another room leaves the current call
@@ -774,6 +722,7 @@ impl VoicePanel {
     fn install_handle(&mut self, handle: VoiceHandle, window: &mut Window, cx: &mut Context<Self>) {
         self.attempt = handle.attempt();
         self.handle = Some(handle);
+        self.sync_video_pause(window);
         self.begin_attempt();
         self.status = "Подключение…".into();
         self.error.clear();

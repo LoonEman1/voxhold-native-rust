@@ -616,12 +616,12 @@ pub(crate) fn friendly_names_map() -> std::collections::HashMap<String, String> 
 }
 
 #[cfg(windows)]
-pub(crate) fn default_endpoint_guid(input: bool, communications: bool) -> Option<String> {
+pub fn default_endpoint_guid(input: bool, communications: bool) -> Option<String> {
     windows::default_endpoint_guid(input, communications)
 }
 
 #[cfg(windows)]
-pub(crate) fn default_endpoint_info(input: bool, communications: bool) -> Option<(String, String)> {
+pub fn default_endpoint_info(input: bool, communications: bool) -> Option<(String, String)> {
     windows::default_endpoint_info(input, communications)
 }
 
@@ -675,15 +675,12 @@ pub(crate) fn friendly_names_map() -> std::collections::HashMap<String, String> 
 }
 
 #[cfg(not(windows))]
-pub(crate) fn default_endpoint_guid(_input: bool, _communications: bool) -> Option<String> {
+pub fn default_endpoint_guid(_input: bool, _communications: bool) -> Option<String> {
     None
 }
 
 #[cfg(not(windows))]
-pub(crate) fn default_endpoint_info(
-    _input: bool,
-    _communications: bool,
-) -> Option<(String, String)> {
+pub fn default_endpoint_info(_input: bool, _communications: bool) -> Option<(String, String)> {
     None
 }
 

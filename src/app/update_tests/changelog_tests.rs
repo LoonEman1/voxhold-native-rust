@@ -341,3 +341,77 @@ fn preflight_writability_rejects_drive_root_and_missing_dirs() {
 
     let _ = std::fs::remove_dir_all(&temp);
 }
+
+#[gpui::test]
+async fn integration_wires_updates_tab_badge_and_call_throttle(cx: &mut TestAppContext) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use voxhold_update::download::CALL_THROTTLE_BPS;
+
+    cx.update(|cx| gpui_component::init(cx));
+    let (window, view, dir) = make_app(cx);
+    let mut visual = VisualTestContext::from_window(window.into(), cx).into_mut();
+    let staged = staged_update(&dir);
+    let throttle = Arc::new(AtomicU64::new(0));
+
+    visual.update(|window, app| {
+        view.update(app, |v, cx| {
+            v.update.throttle_bps = Some(throttle.clone());
+            v.update.phase = UpdatePhase::Ready {
+                version: "9.9.9".into(),
+                staged: staged.clone(),
+            };
+            // On auth screen, the update banner renders.
+            assert!(v.render_auth_update_banner(cx).is_some());
+
+            // Enter workspace and open Settings -> tab 3 ("Обновления").
+            v.client = Some(voxhold_api::Client::new("http://127.0.0.1:1").unwrap());
+            v.personal = Some(crate::personal_settings::PersonalSettings::new(window, cx));
+            let focus = v.settings_entry_focus.clone();
+            v.open_settings(crate::app::SettingsKind::Personal, focus, window, cx);
+            v.activate_settings_tab(3, window, cx);
+            v.sync_update_download_throttle(cx);
+        });
+    });
+    draw(&mut visual);
+
+    assert!(
+        visual.debug_bounds("settings-updates-tab").is_some(),
+        "4th Settings tab must mount settings-updates-tab"
+    );
+    assert!(
+        visual.debug_bounds("update-header-badge").is_some(),
+        "header must render update-header-badge when Ready"
+    );
+    assert_eq!(throttle.load(Ordering::Relaxed), 0);
+
+    #[cfg(feature = "voxhold-media")]
+    {
+        visual.update(|window, app| {
+            view.update(app, |v, cx| {
+                v.close_settings(false, window, cx);
+                v.channels.push(voxhold_api::Channel {
+                    id: 7,
+                    name: "voice".into(),
+                    kind: "voice".into(),
+                    permissions: 1,
+                    ..Default::default()
+                });
+                v.server = 1;
+                v.open_voice_room(7, window, cx);
+                let voice = v.voice.clone().unwrap();
+                voice.update(cx, |panel, cx| {
+                    panel.test_attach_detached_handle();
+                    panel.test_set_call(7, crate::voice_room::CallPhase::Connected, vec![], vec![]);
+                    cx.notify();
+                });
+                v.sync_update_download_throttle(cx);
+            });
+        });
+        assert_eq!(
+            throttle.load(Ordering::Relaxed),
+            CALL_THROTTLE_BPS,
+            "active voice call must throttle update downloads to CALL_THROTTLE_BPS"
+        );
+    }
+}

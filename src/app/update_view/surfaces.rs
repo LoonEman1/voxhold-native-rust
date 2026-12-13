@@ -10,7 +10,6 @@ impl Voxhold {
     /// Sleek header badge showing `"Обновление <ver>"` when `Ready` or
     /// `"<pct>%"` while downloading in the background, falling back to the
     /// standard update icon.
-    #[allow(dead_code)]
     pub(in crate::app) fn update_header_badge(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette;
         let current = update::current_version();
@@ -104,7 +103,6 @@ impl Voxhold {
 
     /// Full-width Updates tab for the Settings modal: version status, background
     /// switches, action buttons, and full scrollable changelog.
-    #[allow(dead_code)]
     pub(in crate::app) fn render_settings_updates_tab(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette;
         let current = update::current_version();
@@ -504,7 +502,6 @@ impl Voxhold {
 
     /// Compact update banner for the login screen when an update is downloading,
     /// preparing, or ready to install.
-    #[allow(dead_code)]
     pub(in crate::app) fn render_auth_update_banner(
         &self,
         cx: &mut Context<Self>,
@@ -575,6 +572,31 @@ impl Voxhold {
                 .items_center()
                 .gap_2()
                 .child(content)
+                .into_any_element(),
+        )
+    }
+
+    pub(in crate::app) fn render_auth_update_banner_slot(
+        &self,
+        card_x: f32,
+        card_bottom: f32,
+        card_w: f32,
+        vh: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let banner = self.render_auth_update_banner(cx)?;
+        let y = if card_bottom + 58.0 <= vh {
+            card_bottom + 10.0
+        } else {
+            (vh - 52.0).max(8.0)
+        };
+        Some(
+            div()
+                .absolute()
+                .left(px(card_x))
+                .top(px(y))
+                .w(px(card_w))
+                .child(banner)
                 .into_any_element(),
         )
     }

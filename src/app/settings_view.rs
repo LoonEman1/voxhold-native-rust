@@ -725,6 +725,7 @@ impl Voxhold {
         match tab {
             1 => self.voice_body(window, cx),
             2 => self.privacy_body(window, cx),
+            3 => self.render_settings_updates_tab(cx),
             _ => self.profile_body(window, cx),
         }
     }

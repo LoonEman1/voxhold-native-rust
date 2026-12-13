@@ -246,9 +246,11 @@ impl Render for Voxhold {
                 // The one startup check owns the first frames; neither the
                 // address nor the login form is painted until it settles or
                 // the user cancels it.
-                return root
-                    .child(self.render_startup(window, cx))
-                    .into_any_element();
+                root = root.child(self.render_startup(window, cx));
+                if matches!(self.update.phase, crate::update::UpdatePhase::Installing) {
+                    root = root.child(self.update_install_overlay());
+                }
+                return root.into_any_element();
             }
             if !self.initial_focus_done {
                 self.initial_focus_done = true;
@@ -268,7 +270,11 @@ impl Render for Voxhold {
                     }
                 });
             }
-            return root.child(self.render_auth(window, cx)).into_any_element();
+            root = root.child(self.render_auth(window, cx));
+            if matches!(self.update.phase, crate::update::UpdatePhase::Installing) {
+                root = root.child(self.update_install_overlay());
+            }
+            return root.into_any_element();
         }
         if !self.shell_initialized {
             self.shell_initialized = true;

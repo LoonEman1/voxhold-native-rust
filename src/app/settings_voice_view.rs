@@ -287,6 +287,10 @@ impl Voxhold {
         if !device_notice.is_empty() {
             devices_body = devices_body.child(self.form_text(&device_notice, false));
         }
+        #[cfg(feature = "voxhold-media")]
+        if let Some(route_hint) = Self::output_route_hint(&prefs.output, &devices) {
+            devices_body = devices_body.child(self.form_text(&route_hint, false));
+        }
         let refresh = self.settings_button(
             ElementId::Name("audio-refresh".into()),
             if loading {

@@ -19,7 +19,7 @@ pub(super) fn adm_track_enabled(controls: &Controls, source: Source) -> bool {
 }
 
 impl Session {
-    fn adm_calls_allowed(&self) -> bool {
+    pub(in crate::voice) fn adm_calls_allowed(&self) -> bool {
         #[cfg(test)]
         {
             !self.test_no_adm
@@ -48,18 +48,22 @@ impl Session {
     /// selected start fails and no working default exists, `selected` becomes
     /// `None`, so Resume will not retry that request by itself. The panel keeps
     /// the requested string and a later explicit State can retry it.
-    fn apply_adm_output(
+    pub(in crate::voice) fn apply_adm_output(
         &mut self,
         selected: Option<&str>,
     ) -> crate::voice::output::AdmFallbackOutcome {
         let outcome = if self.adm_calls_allowed() {
-            crate::voice::output::apply_adm_fallback(self.adm_playout(), selected)
+            crate::voice::output::apply_adm_fallback(self.adm_playout(), selected, true)
         } else {
             Default::default()
         };
         self.output.request(outcome.applied.clone());
         if outcome.started {
             self.output.confirmed(outcome.applied.clone());
+            if outcome.applied.is_none() {
+                let communications = self.viewer.is_none();
+                self.active_default_output_guid = (self.default_endpoint)(false, communications);
+            }
         } else {
             // A failed start is not a working applied endpoint, even when the
             // request itself will be retried later.
@@ -85,9 +89,6 @@ impl Session {
             self.playout_mode = PlayoutMode::Software;
             if self.adm_calls_allowed() {
                 self.adm_playout().adm_set_playout(false);
-                if self.adm_playout().adm_running() {
-                    let _ = self.adm_playout().adm_stop();
-                }
             }
             self.playout_attempts.opened();
             self.last_playout_report = std::time::Instant::now() - Duration::from_secs(1);
@@ -218,6 +219,10 @@ impl Session {
                 // the device that was just opened.
                 self.playout_attempts.opened();
                 self.last_playout_report = std::time::Instant::now();
+                if applied.is_none() {
+                    self.active_default_output_guid =
+                        (self.default_endpoint)(false, self.viewer.is_none());
+                }
                 if let Some(playout) = &self.playout {
                     let mut stats = playout.stats();
                     stats.phase = PlayoutPhase::Unstable;
@@ -443,7 +448,7 @@ impl Session {
             .clone()
             .or_else(|| self.output.applied.clone())
             .or_else(|| self.controls.output.clone());
-        match open_sink(
+        match open_sink_endpoint(
             &self.playout_open,
             device.as_deref(),
             &mut self.playout_attempts,
@@ -456,9 +461,6 @@ impl Session {
                 self.playout_mode = PlayoutMode::Software;
                 if self.adm_calls_allowed() {
                     self.adm_playout().adm_set_playout(false);
-                    if self.adm_playout().adm_running() {
-                        let _ = self.adm_playout().adm_stop();
-                    }
                 }
                 self.playout_reconnects = self.playout_reconnects.saturating_add(1);
                 if let Some(message) = selection_error {
@@ -477,6 +479,10 @@ impl Session {
                 } else {
                     self.output.confirmed(applied.clone());
                     self.controls.output = applied.clone();
+                    if applied.is_none() {
+                        self.active_default_output_guid =
+                            (self.default_endpoint)(false, self.viewer.is_none());
+                    }
                     events.push(Event::Output {
                         applied,
                         audible: true,
@@ -584,10 +590,38 @@ impl Session {
     }
 
     /// A finished track task is not kept forever; the next arrival or mixer
-    /// swap would otherwise reattach a track that already ended.
+    /// swap would otherwise reattach a track that already ended. Also prune
+    /// dead track IDs from `Session::sources` and `Session::speaking` so
+    /// `SourcePool` returns to idle pacing and long calls with >64 track
+    /// rotations never mute the 65th speaker.
     fn prune_playout_tracks(&mut self) {
+        self.prune_dead_sources();
+    }
+
+    pub(crate) fn prune_dead_sources(&mut self) {
+        let mut live_ids: std::collections::HashSet<String> = self
+            .peer
+            .receivers()
+            .into_iter()
+            .filter_map(|receiver| match receiver.track() {
+                Some(MediaStreamTrack::Audio(track)) if track.state() == RtcTrackState::Live => {
+                    Some(track.id())
+                }
+                _ => None,
+            })
+            .collect();
         if let Ok(mut tracks) = self.playout_tracks.lock() {
-            tracks.prune();
+            let ended = tracks.prune();
+            live_ids.extend(tracks.active_ids());
+            for id in ended {
+                live_ids.remove(&id);
+            }
+        }
+        let before = self.sources.len();
+        self.sources.retain(|id, _| live_ids.contains(id));
+        self.speaking.retain(|id, _| live_ids.contains(id));
+        if self.sources.len() != before {
+            self.push_playout_state();
         }
     }
 

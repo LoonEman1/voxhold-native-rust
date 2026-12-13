@@ -259,6 +259,7 @@ fn run_worker(
     exited: Option<mpsc::Sender<()>>,
 ) {
     let mut last_notice: Option<String> = None;
+    let mut last_snapshot: Option<CaptureSnapshot> = None;
     loop {
         match wake.recv_timeout(interval) {
             #[cfg(test)]
@@ -266,7 +267,9 @@ fn run_worker(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Ok(Wake::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
+        let mut had_rejected = false;
         if let Ok(mut stale) = rejected.lock() {
+            had_rejected = !stale.is_empty();
             for root in stale.drain(..) {
                 known.remove(&root);
             }
@@ -279,6 +282,8 @@ fn run_worker(
             commands,
             &mut known,
             &mut last_notice,
+            &mut last_snapshot,
+            had_rejected,
         ) {
             break;
         }
@@ -302,11 +307,17 @@ fn refresh_once(
     commands: &SyncSender<RefreshCommand>,
     known: &mut BTreeMap<u32, Option<u64>>,
     last_notice: &mut Option<String>,
+    last_snapshot: &mut Option<CaptureSnapshot>,
+    had_rejected: bool,
 ) -> bool {
     // A transient enumeration failure must never stop the running mix.
     let Ok(snapshot) = source.snapshot() else {
         return true;
     };
+    if !had_rejected && last_snapshot.as_ref() == Some(&snapshot) {
+        return true;
+    }
+    *last_snapshot = Some(snapshot.clone());
     let plan = plan_monitor_capture(&snapshot.sessions, &snapshot.tree, local_pid, local_image);
 
     // `NoPlannedAudio`, `ExcludedReoutput`, `SharedProcess`, and an excluded

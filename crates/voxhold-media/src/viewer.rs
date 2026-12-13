@@ -28,6 +28,9 @@ const KEYFRAME_REQUEST_CAPACITY: usize = 8;
 mod stats;
 use stats::StatsWatch;
 
+/// ICE offer/candidate validation and retired ufrag filtering.
+mod ice;
+
 /// Decoding capability checks before `stream.watch` and after the offer.
 mod codec;
 
@@ -141,6 +144,8 @@ pub struct Viewer {
     /// process-wide probe; a test injects a matrix so a missing decoder is
     /// deterministic on any host.
     snapshot: Option<CodecSnapshot>,
+    /// True while the window is minimized/hidden so stats stall checks stay paused.
+    video_paused: bool,
 }
 
 impl Viewer {
@@ -162,6 +167,7 @@ impl Viewer {
             stale_close_available: false,
             retired_ufrags: VecDeque::new(),
             snapshot: None,
+            video_paused: false,
         }
     }
 
@@ -546,242 +552,6 @@ impl Viewer {
         }
     }
 
-    fn on_watching(&mut self, request_id: &str, data: &Value, now: Instant) -> Vec<Outcome> {
-        let Some(active) = &self.active else {
-            return Vec::new();
-        };
-        if explicit_watch_tag(request_id, data) != Some(active.watch_request.as_str())
-            || !watch_tags_match(request_id, data, &active.watch_request)
-        {
-            return Vec::new();
-        }
-        let Ok(publication) = serde_json::from_value::<Publication>(data["stream"].clone()) else {
-            return self.fail("Некорректный ответ сервера", now);
-        };
-        if !same_identity(&publication, &active.publication) {
-            return self.fail("Сервер выбрал другую трансляцию", now);
-        }
-        if let Some(active) = &mut self.active {
-            active.publication = publication.clone();
-            // The ACK does not attribute later untagged pushes. Leave
-            // `received_signal` false until an offer/ICE/frame belongs to this
-            // attempt, so the first ambiguous close after a switch stays
-            // ignored.
-        }
-        if let Some(intent) = &mut self.intent {
-            intent.publication = publication.clone();
-        }
-        let changed = self.catalog.upsert(publication);
-        if changed {
-            vec![Outcome::Catalog]
-        } else {
-            Vec::new()
-        }
-    }
-
-    fn on_offer(
-        &mut self,
-        kind: &str,
-        request_id: &str,
-        data: &Value,
-        now: Instant,
-    ) -> Vec<Outcome> {
-        let Some(active) = &self.active else {
-            return Vec::new();
-        };
-        if explicit_watch_tag(request_id, data).is_some()
-            && !watch_tags_match(request_id, data, &active.watch_request)
-        {
-            return Vec::new();
-        }
-        let p2p = kind == "stream.p2p_offer";
-        let sender = data["from_connection_id"].as_str().unwrap_or_default();
-        let mode = active.publication.mode.as_str();
-        let accepted = if p2p {
-            mode == "p2p" && sender == active.publication.publisher_connection_id
-        } else {
-            mode == "server"
-        };
-        let Some(sdp) = data["sdp"].as_str().filter(|sdp| !sdp.is_empty()) else {
-            return Vec::new();
-        };
-        if !accepted {
-            return Vec::new();
-        }
-        // Stale signaling is ignored before the codec is judged: an offer of
-        // the publication this attempt replaced still names the old codec, so
-        // reading it against the new catalogue would end a healthy view with a
-        // false "server did not offer <new codec>" refusal.
-        let ufrags = sdp_ufrags(sdp);
-        if !ufrags.is_empty() && ufrags.iter().all(|ufrag| self.retired(now, ufrag)) {
-            return Vec::new();
-        }
-        // The offer names the rendition profile. A stream this build cannot
-        // decode is released with the ordinary `stream.leave` instead of
-        // hanging on a black picture until the start deadline. The codec the
-        // catalogue promised decides which payload really carries the stream;
-        // audio m-lines belong to the separate voice path.
-        if let Some(message) = self.offer_refusal(sdp, &active.publication) {
-            return self.fail(&message, now);
-        }
-        let previous = self
-            .active
-            .as_mut()
-            .map(|active| std::mem::take(&mut active.remote_ufrags))
-            .unwrap_or_default();
-        for ufrag in previous {
-            if !ufrags.contains(&ufrag) {
-                self.retire_ufrag(ufrag, now);
-            }
-        }
-        if let Some(active) = &mut self.active {
-            active.remote_ufrags = ufrags;
-            active.received_signal = true;
-            self.stale_close_until = None;
-            self.stale_close_available = false;
-        }
-        vec![Outcome::Offer(sdp.to_owned())]
-    }
-
-    fn on_ice_event(
-        &mut self,
-        kind: &str,
-        request_id: &str,
-        data: &Value,
-        now: Instant,
-    ) -> Vec<Outcome> {
-        let Some(active) = &self.active else {
-            return Vec::new();
-        };
-        if explicit_watch_tag(request_id, data).is_some()
-            && !watch_tags_match(request_id, data, &active.watch_request)
-        {
-            return Vec::new();
-        }
-        let p2p = kind == "stream.p2p_ice_candidate";
-        let sender = data["from_connection_id"].as_str().unwrap_or_default();
-        let mode = active.publication.mode.as_str();
-        let accepted = if p2p {
-            mode == "p2p" && sender == active.publication.publisher_connection_id
-        } else {
-            mode == "server"
-        };
-        if !accepted {
-            return Vec::new();
-        }
-        let candidate = Candidate {
-            candidate: data["candidate"].as_str().unwrap_or_default().into(),
-            sdp_mid: data["sdp_mid"].as_str().map(str::to_owned),
-            sdp_mline_index: data["sdp_mline_index"]
-                .as_u64()
-                .and_then(|value| u16::try_from(value).ok()),
-            username_fragment: data["username_fragment"].as_str().map(str::to_owned),
-        };
-        let ufrag = candidate
-            .username_fragment
-            .as_deref()
-            .or_else(|| candidate_ufrag(&candidate.candidate));
-        if let Some(ufrag) = ufrag {
-            if self.retired(now, ufrag) {
-                return Vec::new();
-            }
-            // An unknown next generation is not stale: Pion may emit the first
-            // ICE candidate after SetLocalDescription but before the restarted
-            // offer reaches this client. The engine keeps it in its bounded
-            // pending buffer until an offer with that ufrag is accepted.
-        }
-        let Some(active) = &mut self.active else {
-            return Vec::new();
-        };
-        active.received_signal = true;
-        self.stale_close_until = None;
-        self.stale_close_available = false;
-        vec![Outcome::Ice(candidate)]
-    }
-
-    fn on_closed(&mut self, request_id: &str, data: &Value, now: Instant) -> Vec<Outcome> {
-        let Some(active) = &self.active else {
-            return Vec::new();
-        };
-        // A tag that identifies the watch is authoritative. Publisher and
-        // sender ids are not watch ids: a repeated P2P view of the same
-        // publisher has the same `from_connection_id` but a new attempt.
-        if let Some(tag) = explicit_watch_tag(request_id, data) {
-            if tag != active.watch_request
-                || !watch_tags_match(request_id, data, &active.watch_request)
-            {
-                return Vec::new();
-            }
-        } else if !active.received_signal
-            && self.stale_close_available
-            && self
-                .stale_close_until
-                .is_some_and(|deadline| now < deadline)
-        {
-            // The pinned backend does not tag pushed closes. One untagged close
-            // immediately after a switch is ambiguous; keep the new attempt and
-            // document that a strict attribution needs the backend watch id.
-            self.stale_close_available = false;
-            return Vec::new();
-        }
-        let reason = data["reason"].as_str().unwrap_or_default();
-        if final_close(reason) || self.retries >= MAX_RETRIES {
-            return self.fail("Трансляция завершена", now);
-        }
-        self.retries += 1;
-        let selection = active.selection;
-        let mut out = vec![
-            Outcome::Status {
-                selection,
-                text: "Восстанавливаем трансляцию…".into(),
-            },
-            Outcome::Connected {
-                selection,
-                connected: false,
-            },
-        ];
-        out.extend(self.restart(now));
-        out
-    }
-
-    pub fn on_answer(&mut self, sdp: String) -> Vec<Outcome> {
-        let Some(active) = &self.active else {
-            return Vec::new();
-        };
-        let p2p = active.publication.mode == "p2p";
-        let mut data = json!({"sdp":sdp});
-        if p2p {
-            data["target_connection_id"] = json!(active.publication.publisher_connection_id);
-        }
-        vec![Outcome::Send(self.signal(
-            if p2p {
-                "stream.p2p_answer"
-            } else {
-                "stream.webrtc_answer"
-            },
-            data,
-        ))]
-    }
-
-    pub fn on_ice(&mut self, candidate: Candidate) -> Vec<Outcome> {
-        let Some(active) = &self.active else {
-            return Vec::new();
-        };
-        let p2p = active.publication.mode == "p2p";
-        let mut data = json!({"candidate":candidate.candidate,"sdp_mid":candidate.sdp_mid,"sdp_mline_index":candidate.sdp_mline_index,"username_fragment":candidate.username_fragment});
-        if p2p {
-            data["target_connection_id"] = json!(active.publication.publisher_connection_id);
-        }
-        vec![Outcome::Send(self.untracked_signal(
-            if p2p {
-                "stream.p2p_ice_candidate"
-            } else {
-                "stream.ice_candidate"
-            },
-            data,
-        ))]
-    }
-
     /// First decoded frame of this attempt confirms the picture. While
     /// recovering, the first frame ends recovery and the deadline instead of
     /// leaving the old deadline armed behind a working stream.
@@ -1079,26 +849,6 @@ impl Viewer {
         out
     }
 
-    fn retire(&mut self, active: &Active, now: Instant) {
-        for ufrag in &active.remote_ufrags {
-            self.retire_ufrag(ufrag.clone(), now);
-        }
-    }
-
-    fn retire_ufrag(&mut self, ufrag: String, now: Instant) {
-        self.retired_ufrags.retain(|(value, _)| value != &ufrag);
-        self.retired_ufrags.push_back((ufrag, now));
-        while self.retired_ufrags.len() > RETIRED_UFRAG_CAPACITY {
-            self.retired_ufrags.pop_front();
-        }
-    }
-
-    fn retired(&self, now: Instant, ufrag: &str) -> bool {
-        self.retired_ufrags
-            .iter()
-            .any(|(value, at)| value == ufrag && now.duration_since(*at) < RETIRED_UFRAG_TTL)
-    }
-
     fn request_leave(&mut self, now: Instant) -> Vec<Outcome> {
         if !self.joined || self.pending_leave.is_some() {
             return Vec::new();
@@ -1170,7 +920,6 @@ impl Viewer {
 }
 
 mod helpers;
-use helpers::{candidate_ufrag, explicit_watch_tag, sdp_ufrags, watch_tags_match};
 pub use helpers::{final_close, request_number, same_identity};
 
 #[cfg(test)]

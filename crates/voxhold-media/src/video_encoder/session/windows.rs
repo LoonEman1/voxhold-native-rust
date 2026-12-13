@@ -50,7 +50,7 @@ use crate::video_encoder::{
     AdapterInfo, AdapterLuid, Codec, EncodeQuery, EncoderReason, av1, h264,
     windows::{
         EVENT_POLL, ReceiveOutcome, Stage, StageError, classify, codec_format, configure_types_for,
-        enumerate_mfts, receive_output, sample_bytes, sequence_header, unlock_async,
+        enumerate_mfts, receive_output, sample_bytes_into, sequence_header, unlock_async,
     },
 };
 use tokio::sync::mpsc as input_queue;
@@ -91,6 +91,9 @@ pub(super) struct Shared {
     /// Converted pictures owned by this session. The worker returns each one
     /// after the Media Foundation sample has copied it.
     pub(super) pool: Nv12Pool,
+    /// Recycled encoded access-unit payload buffers to avoid 60-120 Hz heap
+    /// allocations during steady-state bitstream extraction.
+    pub(super) packet_pool: Mutex<Vec<Vec<u8>>>,
 }
 
 #[derive(Default)]
@@ -116,6 +119,27 @@ impl Shared {
             failure: Mutex::new(None),
             counters,
             pool: Nv12Pool::new(NV12_POOL_LIMIT),
+            packet_pool: Mutex::new(Vec::with_capacity(OUTPUT_QUEUE + 2)),
+        }
+    }
+
+    pub(super) fn acquire_packet_buf(&self) -> Vec<u8> {
+        self.packet_pool
+            .lock()
+            .ok()
+            .and_then(|mut pool| pool.pop())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn release_packet_buf(&self, mut buf: Vec<u8>) {
+        if buf.capacity() == 0 || buf.capacity() > 2 * 1024 * 1024 {
+            return;
+        }
+        buf.clear();
+        if let Ok(mut pool) = self.packet_pool.lock()
+            && pool.len() < OUTPUT_QUEUE + 2
+        {
+            pool.push(buf);
         }
     }
 
@@ -241,6 +265,10 @@ impl GpuEncoder for HardwareEncoder {
             Ok(packet) => Some(packet),
             Err(TryRecvError::Empty | TryRecvError::Disconnected) => None,
         }
+    }
+
+    fn recycle_packet(&mut self, packet: EncodedAccessUnit) {
+        self.shared.release_packet_buf(packet.payload);
     }
 
     fn request_keyframe(&mut self) {
@@ -756,26 +784,25 @@ pub(super) fn emit(
     shared: &Shared,
 ) -> Emit {
     let timestamp = unsafe { sample.GetSampleTime() }.unwrap_or(0);
-    let bytes = match unsafe { sample_bytes(sample) } {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            shared.fail(
-                format!(
-                    "Кодировщик не отдал буфер кадра: 0x{:08x}",
-                    error.code().0 as u32
-                ),
-                false,
-            );
-            return Emit::Stop;
-        }
-    };
-    if bytes.is_empty() {
+    let mut payload = shared.acquire_packet_buf();
+    if let Err(error) = unsafe { sample_bytes_into(sample, &mut payload) } {
+        shared.release_packet_buf(payload);
+        shared.fail(
+            format!(
+                "Кодировщик не отдал буфер кадра: 0x{:08x}",
+                error.code().0 as u32
+            ),
+            false,
+        );
+        return Emit::Stop;
+    }
+    if payload.is_empty() {
+        shared.release_packet_buf(payload);
         return Emit::Empty;
     }
-    let keyframe = is_keyframe(codec, &bytes, header);
-    let mut payload = bytes;
+    let keyframe = is_keyframe(codec, &payload, header);
     if keyframe {
-        payload = with_decoder_config(codec, payload, header);
+        prepend_decoder_config(codec, &mut payload, header);
     }
     shared.counters.encoded.fetch_add(1, Ordering::Relaxed);
     if keyframe {
@@ -790,7 +817,8 @@ pub(super) fn emit(
     };
     match packets.try_send(packet) {
         Ok(()) => Emit::Encoded { keyframe },
-        Err(TrySendError::Full(_)) => {
+        Err(TrySendError::Full(dropped)) => {
+            shared.release_packet_buf(dropped.payload);
             // An encoded frame the receiver never gets breaks every following
             // delta frame; only a new keyframe repairs that chain.
             shared
@@ -800,7 +828,8 @@ pub(super) fn emit(
             shared.force_key.store(true, Ordering::Release);
             Emit::Encoded { keyframe }
         }
-        Err(TrySendError::Disconnected(_)) => {
+        Err(TrySendError::Disconnected(dropped)) => {
+            shared.release_packet_buf(dropped.payload);
             shared.stop.store(true, Ordering::Release);
             Emit::Stop
         }
@@ -822,23 +851,24 @@ fn is_keyframe(codec: Codec, bytes: &[u8], header: &[u8]) -> bool {
 
 /// H.264 needs SPS/PPS in the stream, AV1 needs its sequence header. A driver
 /// may keep both only in the output type, so the first access unit of a
-/// keyframe gets them prepended when the buffer itself lacks them.
-fn with_decoder_config(codec: Codec, mut payload: Vec<u8>, header: &[u8]) -> Vec<u8> {
+/// keyframe gets them prepended in-place when the buffer itself lacks them.
+fn prepend_decoder_config(codec: Codec, payload: &mut Vec<u8>, header: &[u8]) {
     if header.is_empty() {
-        return payload;
+        return;
     }
     let needs = match codec {
-        Codec::H264 => !h264::has_sps_pps(&payload),
-        Codec::Av1 => !av1::has_sequence_header(&payload),
+        Codec::H264 => !h264::has_sps_pps(payload),
+        Codec::Av1 => !av1::has_sequence_header(payload),
         _ => false,
     };
     if !needs {
-        return payload;
+        return;
     }
-    let mut combined = Vec::with_capacity(header.len() + payload.len());
-    combined.extend_from_slice(header);
-    combined.append(&mut payload);
-    combined
+    let old_len = payload.len();
+    let head_len = header.len();
+    payload.resize(old_len + head_len, 0);
+    payload.copy_within(..old_len, head_len);
+    payload[..head_len].copy_from_slice(header);
 }
 
 pub(super) fn apply_bitrate(api: Option<&ICodecAPI>, shared: &Shared, target_bps: u32) -> bool {

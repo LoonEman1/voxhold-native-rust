@@ -132,6 +132,7 @@ pub struct VoicePanel {
     /// The system is suspended: the sink is released and the microphone is
     /// closed until the resume handler reopens them.
     power_paused: bool,
+    last_video_paused: Option<bool>,
     push_to_talk: bool,
     ptt_held: bool,
     ptt_blocked: bool,
@@ -194,6 +195,11 @@ pub struct VoicePanel {
     /// bursts while delivering streams up to 240 FPS smoothly.
     last_frame_at: Option<Instant>,
     frame: Option<Arc<RenderImage>>,
+    player_slot: video_canvas::SharedFrameSlot,
+    player_canvas: gpui::Entity<video_canvas::VideoCanvas>,
+    preview_canvas: gpui::Entity<video_canvas::VideoCanvas>,
+    mic_meter: gpui::Entity<video_canvas::MicMeter>,
+    leaf_only_repaint: bool,
     stream_status: String,
     stream_error: String,
     /// Audio-output notice for the player. Unlike a stream failure it keeps the
@@ -321,7 +327,7 @@ impl VoicePanel {
         let blur = cx.on_blur(&focus, window, |panel, _, _| panel.release_push_to_talk());
         let activation = cx.observe_window_activation(window, |panel, window, _| {
             let active = window.is_window_active();
-            panel.window_activation(active);
+            panel.window_activation(active, window);
             if !active {
                 // A drag whose mouse-up happens outside the window must not
                 // keep following the cursor after the window returns.
@@ -332,6 +338,25 @@ impl VoicePanel {
         let event_tasks = events::EventTasks::default();
         events::spawn(wake.clone(), event_tasks.clone(), window, cx);
         events::spawn_clock(window, cx);
+        let palette = crate::theme::dark_palette();
+        let init_colors = VoiceColors::resolve(palette);
+        let player_slot: video_canvas::SharedFrameSlot = Default::default();
+        let player_canvas = {
+            let slot = player_slot.clone();
+            cx.new(|_| video_canvas::VideoCanvas::new(slot))
+        };
+        let screen = ScreenShareUi::default();
+        let preview_canvas = {
+            let slot = screen.preview_slot.clone();
+            cx.new(|_| video_canvas::VideoCanvas::new(slot))
+        };
+        let mic_meter = cx.new(|_| {
+            video_canvas::MicMeter::new(
+                init_colors.avatar_bg,
+                init_colors.muted,
+                init_colors.accent,
+            )
+        });
         let controls = Controls {
             muted: true,
             ..Controls::default()
@@ -363,6 +388,7 @@ impl VoicePanel {
             user_volumes: std::collections::BTreeMap::new(),
             playout: None,
             power_paused: false,
+            last_video_paused: None,
             push_to_talk,
             ptt_held: false,
             ptt_blocked: false,
@@ -383,7 +409,7 @@ impl VoicePanel {
             can_stream: false,
             stream_permissions: HashMap::new(),
             publish_access: None,
-            screen: ScreenShareUi::default(),
+            screen,
             stream_preferences: screen_share::StreamPrefsStore::default(),
             screen_card_rect: None,
             screen_audio_probe: 0,
@@ -393,6 +419,11 @@ impl VoicePanel {
             frame_deadline_armed: false,
             last_frame_at: None,
             frame: None,
+            player_slot,
+            player_canvas,
+            preview_canvas,
+            mic_meter,
+            leaf_only_repaint: false,
             stream_status: String::new(),
             stream_error: String::new(),
             stream_audio_error: String::new(),
@@ -433,7 +464,7 @@ impl VoicePanel {
             recordings_live: None,
             speaking_handler: None,
             call_handler: None,
-            palette: crate::theme::dark_palette(),
+            palette,
             #[cfg(test)]
             test_share_gate: None,
             #[cfg(test)]
@@ -636,56 +667,8 @@ impl VoicePanel {
         }
     }
 
-    #[cfg(test)]
-    pub fn attempt(&self) -> u64 {
-        self.attempt
-    }
-
-    #[cfg(test)]
-    pub fn test_palette(&self) -> Palette {
-        self.palette
-    }
-
     pub fn phase(&self) -> CallPhase {
         self.phase
-    }
-
-    #[cfg(test)]
-    pub fn status(&self) -> &str {
-        &self.status
-    }
-
-    #[cfg(test)]
-    pub fn error(&self) -> &str {
-        &self.error
-    }
-
-    #[cfg(test)]
-    pub fn test_controls_muted(&self) -> bool {
-        self.controls.muted
-    }
-
-    #[cfg(test)]
-    pub fn test_push_to_talk(&self) -> bool {
-        self.push_to_talk
-    }
-
-    #[cfg(test)]
-    pub fn test_ptt_held(&self) -> bool {
-        self.ptt_held
-    }
-
-    #[cfg(test)]
-    pub fn test_self_muted(&self) -> bool {
-        self.self_muted
-    }
-
-    #[cfg(test)]
-    pub fn participant_ids(&self) -> Vec<String> {
-        self.participants
-            .iter()
-            .map(|participant| participant.connection_id.clone())
-            .collect()
     }
 
     /// Join the displayed room. Joining another room leaves the current call
@@ -741,6 +724,8 @@ impl VoicePanel {
     fn install_handle(&mut self, handle: VoiceHandle, window: &mut Window, cx: &mut Context<Self>) {
         self.attempt = handle.attempt();
         self.handle = Some(handle);
+        self.last_video_paused = None;
+        self.sync_video_pause(window);
         self.begin_attempt();
         self.status = "Подключение…".into();
         self.error.clear();
@@ -757,7 +742,7 @@ impl VoicePanel {
     }
 
     pub fn leave_in_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.exit_fullscreen(window);
+        self.exit_fullscreen(window, cx);
         self.leave_call(window, cx);
     }
 
@@ -829,6 +814,7 @@ impl VoicePanel {
         // The ADM cleared the numeric gain; the next join restores the saved value.
         self.restore_output_gain();
         self.power_paused = false;
+        self.last_video_paused = None;
         // The next join starts with a closed microphone until the server
         // confirms `voice.joined`, even if the previous call was unmuted.
         self.controls.muted = true;
@@ -846,7 +832,7 @@ impl VoicePanel {
     /// The call was revoked, the user logged out or access changed: stop media
     /// and close the player without keeping a stale frame.
     pub fn abandon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.exit_fullscreen(window);
+        self.exit_fullscreen(window, cx);
         self.leave_call(window, cx);
         self.room_roster.clear();
     }
@@ -1161,6 +1147,7 @@ mod sidebar;
 #[cfg(test)]
 mod test_support;
 mod updates;
+mod video_canvas;
 mod view;
 
 pub(crate) use colors::VoiceColors;

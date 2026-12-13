@@ -882,11 +882,12 @@ impl Voxhold {
         server: i64,
         channel: i64,
     ) -> bool {
+        let scope_matches =
+            self.in_conversation() || (self.access_generation == access && self.server == server);
         self.refresh_request == Some(request)
             && self.generation == generation
-            && self.access_generation == access
+            && scope_matches
             && self.chat_key() == chat
-            && self.server == server
             && self.channel == channel
     }
 

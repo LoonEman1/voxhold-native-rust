@@ -635,3 +635,68 @@ fn empty_legacy_name_prefix_does_not_match_any_device() {
     );
     assert_eq!(platform::unique_name_match("", devices.into_iter()), None);
 }
+
+#[test]
+fn empty_username_fragment_falls_back_to_candidate_ufrag() {
+    let candidate = Candidate {
+        candidate: "candidate:1 1 udp 1 127.0.0.1 9999 typ host ufrag from-sdp".into(),
+        sdp_mid: Some("0".into()),
+        sdp_mline_index: Some(0),
+        username_fragment: Some(String::new()),
+    };
+    assert_eq!(candidate.ufrag(), Some("from-sdp"));
+
+    let whitespace = Candidate {
+        username_fragment: Some("   ".into()),
+        ..candidate
+    };
+    assert_eq!(whitespace.ufrag(), Some("from-sdp"));
+
+    let empty_offer = RemoteSdp::new("   \r\n  ");
+    assert!(empty_offer.ufrags.is_empty());
+}
+
+#[tokio::test]
+async fn opus_fec_and_dtx_are_enabled_on_room_sdp_answer() {
+    use libwebrtc::{
+        audio_source::native::NativeAudioSource,
+        peer_connection::OfferOptions,
+        session_description::{SdpType, SessionDescription},
+    };
+
+    let sample = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111 0\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10\r\na=rtpmap:0 PCMU/8000\r\n";
+    let munged = sdp::enable_opus_fec_dtx(sample);
+    assert!(munged.contains("a=fmtp:111 minptime=10;useinbandfec=1;usedtx=1\r\n"));
+
+    let factory = PeerConnectionFactory::default();
+    let offerer = factory
+        .create_peer_connection(RtcConfiguration::default())
+        .expect("offerer peer");
+    let source = NativeAudioSource::new(capture::source_options(), capture::SAMPLE_RATE, 1, 0);
+    let track = factory.create_audio_track("probe", source);
+    offerer
+        .add_track(MediaStreamTrack::Audio(track), &["voxhold-voice"])
+        .expect("add track");
+    let offer = offerer
+        .create_offer(OfferOptions::default())
+        .await
+        .expect("offer");
+
+    let mut session = Session::test_headless(Arc::new(Box::new(|_, _| Err("unused".into()))));
+    let events = session.events.clone();
+    session
+        .answer(&offer.to_string(), &events)
+        .await
+        .expect("room SDP answer succeeds with FEC/DTX");
+
+    let mut answer_sdp = None;
+    while let Some(event) = events.poll(Duration::ZERO) {
+        if let Event::Answer { sdp } = event {
+            answer_sdp = Some(sdp);
+        }
+    }
+    let answer_sdp = answer_sdp.expect("Event::Answer emitted");
+    assert!(answer_sdp.contains("useinbandfec=1"), "{answer_sdp}");
+    assert!(answer_sdp.contains("usedtx=1"), "{answer_sdp}");
+    assert!(SessionDescription::parse(&answer_sdp, SdpType::Answer).is_ok());
+}

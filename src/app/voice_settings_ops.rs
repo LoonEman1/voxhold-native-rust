@@ -317,10 +317,25 @@ impl Voxhold {
         }
     }
 
-    /// Whether tab 1 of the personal dialog is currently visible.
+    /// Whether tab 1 of the personal dialog is currently visible on screen.
     pub(super) fn voice_tab_open(&self) -> bool {
-        self.active_settings == Some(SettingsKind::Personal)
+        !self.hidden_to_tray
+            && self.active_settings == Some(SettingsKind::Personal)
             && self.personal.as_ref().is_some_and(|panel| panel.tab() == 1)
+    }
+
+    /// Re-sync WinMM microphone preview and its meter timer with the current
+    /// visibility of the Voice settings tab (no-op while hidden in tray).
+    pub(super) fn sync_voice_preview(&mut self, cx: &mut Context<Self>) {
+        if self.voice_tab_open() {
+            self.start_voice_meter(cx);
+            if !self.voice_call_active(cx) {
+                self.start_voice_preview(cx);
+            }
+        } else {
+            self.stop_voice_preview();
+            self.stop_voice_meter();
+        }
     }
 
     fn voice_call_active(&self, cx: &Context<Self>) -> bool {
@@ -489,6 +504,9 @@ impl Voxhold {
     /// Start the 100 ms meter task for the visible tab.
     pub(super) fn start_voice_meter(&mut self, cx: &mut Context<Self>) {
         self.stop_voice_meter();
+        if !self.voice_tab_open() {
+            return;
+        }
         let epoch = self.voice_settings.meter_epoch;
         let session = self.session_generation;
         let executor = cx.background_executor().clone();
@@ -674,5 +692,47 @@ impl Voxhold {
             .detach();
         }
         cx.notify();
+    }
+
+    #[cfg(feature = "voxhold-media")]
+    pub(super) fn format_output_route_hint(
+        selected_output_id: &str,
+        devices: &[crate::voice_settings::Device],
+        default_comm: Option<(&str, &str)>,
+    ) -> Option<String> {
+        if selected_output_id.is_empty() {
+            let (guid, fallback_name) = default_comm?;
+            let name = devices
+                .iter()
+                .find(|d| !d.input && d.id == guid)
+                .map(|d| d.name.as_str())
+                .unwrap_or(fallback_name);
+            if voxhold_media::devices::is_virtual_mixer_name(name) {
+                return Some(format!(
+                    "По умолчанию (Связь): {name} (виртуальный микшер — если слышно эхо, выберите физические наушники)."
+                ));
+            }
+            return Some(format!("По умолчанию (Связь): {name}"));
+        }
+        let selected = devices
+            .iter()
+            .find(|d| !d.input && d.id == selected_output_id)?;
+        if voxhold_media::devices::is_virtual_mixer_name(&selected.name) {
+            return Some(format!(
+                "Выбран виртуальный микшер ({}): при эхе собеседников выберите физические наушники или «Системное по умолчанию».",
+                selected.name
+            ));
+        }
+        None
+    }
+
+    #[cfg(feature = "voxhold-media")]
+    pub(super) fn output_route_hint(
+        selected_output_id: &str,
+        devices: &[crate::voice_settings::Device],
+        default_comm: Option<&(String, String)>,
+    ) -> Option<String> {
+        let comm_ref = default_comm.map(|(guid, name)| (guid.as_str(), name.as_str()));
+        Self::format_output_route_hint(selected_output_id, devices, comm_ref)
     }
 }

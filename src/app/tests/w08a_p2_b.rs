@@ -12,7 +12,7 @@ use super::w08a_p2::{
 use crate::test_support::{Gate, Reply, TestServer};
 use gpui::{Modifiers, TestAppContext, VisualTestContext};
 use serde_json::json;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 fn apply_event_now(
@@ -21,19 +21,18 @@ fn apply_event_now(
     kind: &str,
     data: serde_json::Value,
 ) {
-    let (tx, rx) = std::sync::mpsc::sync_channel(8);
-    tx.send(voxhold_api::RealtimeEvent {
-        kind: kind.into(),
-        data,
-        ..Default::default()
-    })
-    .unwrap();
-    drop(tx);
     visual.update(|window, app| {
         view.update(app, |v, cx| {
-            v.events = Some(Arc::new(Mutex::new(rx)));
             v.events_overflow = Default::default();
-            v.process_realtime_batch(window, cx);
+            v.deliver_test_events(
+                vec![voxhold_api::RealtimeEvent {
+                    kind: kind.into(),
+                    data,
+                    ..Default::default()
+                }],
+                window,
+                cx,
+            );
         });
     });
 }

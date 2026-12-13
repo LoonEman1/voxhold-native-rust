@@ -815,17 +815,29 @@ unsafe fn output_sample(cb_size: u32) -> WinResult<IMFSample> {
 }
 
 pub(crate) unsafe fn sample_bytes(sample: &IMFSample) -> WinResult<Vec<u8>> {
+    let mut out = Vec::new();
+    unsafe { sample_bytes_into(sample, &mut out)? };
+    Ok(out)
+}
+
+pub(crate) unsafe fn sample_bytes_into(sample: &IMFSample, out: &mut Vec<u8>) -> WinResult<()> {
+    out.clear();
     let buffer = unsafe { sample.ConvertToContiguousBuffer() }?;
     let mut data: *mut u8 = ptr::null_mut();
     let mut length = 0u32;
     unsafe { buffer.Lock(&mut data, None, Some(&mut length)) }?;
-    let result = if data.is_null() || length == 0 || length > 16 * 1024 * 1024 {
-        Vec::new()
-    } else {
-        unsafe { std::slice::from_raw_parts(data, length as usize) }.to_vec()
-    };
+    if !data.is_null() && length > 0 && length <= 16 * 1024 * 1024 {
+        let len = length as usize;
+        out.reserve(len);
+        // SAFETY: `out.reserve(len)` ensures `out.capacity() >= len`, and `Lock`
+        // returned a valid contiguous buffer of `len` bytes.
+        unsafe {
+            ptr::copy_nonoverlapping(data, out.as_mut_ptr(), len);
+            out.set_len(len);
+        }
+    }
     unsafe { buffer.Unlock() }?;
-    Ok(result)
+    Ok(())
 }
 
 /// The keyframe shape of the three non-H.264 codecs. H.264 needs the output

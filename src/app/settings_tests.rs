@@ -339,7 +339,7 @@ async fn every_settings_tab_renders_without_touching_the_network(cx: &mut TestAp
             cx.notify();
         });
     });
-    for tab in [0, 1, 2] {
+    for tab in [0, 1, 2, 3] {
         visual.update(|window, app| {
             view.update(app, |v, cx| {
                 v.personal.as_mut().unwrap().dialog.active = tab;

@@ -163,14 +163,58 @@ fn arm_frame_deadline(
 }
 
 impl VoicePanel {
+    pub(crate) fn take_leaf_only_repaint(&mut self) -> bool {
+        std::mem::replace(&mut self.leaf_only_repaint, false)
+    }
+
+    pub(super) fn sync_video_pause(&mut self, window: &Window) {
+        #[cfg(feature = "voxhold-media")]
+        if let Some(handle) = &self.handle {
+            let paused = self.window_minimized(window);
+            if self.last_video_paused == Some(paused) {
+                return;
+            }
+            let _ = handle.set_video_paused(paused);
+            self.last_video_paused = Some(paused);
+        }
+        #[cfg(not(feature = "voxhold-media"))]
+        let _ = window;
+    }
+
     /// Window activation: an activated window resumes the player deadline at
-    /// once, a deactivated one still releases a held push-to-talk key.
-    pub(super) fn window_activation(&mut self, active: bool) {
+    /// once, a deactivated or minimized one releases a held push-to-talk key
+    /// and syncs screen preview demand so hidden/minimized windows stop capture.
+    pub(super) fn window_activation(&mut self, active: bool, window: &Window) {
         if active {
             self.wake.notify_one();
         } else {
             self.release_push_to_talk();
         }
+        if !active || self.window_minimized(window) {
+            self.sync_screen_preview_demand(window);
+        }
+        self.sync_video_pause(window);
+    }
+
+    /// Window was hidden to tray: release PTT and clear GPU/preview demand.
+    pub(crate) fn on_window_hidden(&mut self, window: &Window) {
+        self.window_activation(false, window);
+        self.sync_screen_preview_demand(window);
+        #[cfg(feature = "voxhold-media")]
+        if let Some(handle) = &self.handle {
+            if self.last_video_paused != Some(true) {
+                let _ = handle.set_video_paused(true);
+                self.last_video_paused = Some(true);
+            }
+        }
+    }
+
+    /// Window was restored from tray: resume player/preview wakes when visible.
+    pub(crate) fn on_window_shown(&mut self, active: bool, window: &Window) {
+        self.window_activation(active, window);
+        self.sync_screen_preview_demand(window);
+        self.sync_video_pause(window);
+        self.wake.notify_one();
     }
 
     /// One poll, serialized by the GPUI entity update. The event task, the
@@ -182,8 +226,9 @@ impl VoicePanel {
             self.polls = self.polls.saturating_add(1);
         }
         self.sync_pip(window);
+        self.sync_video_pause(window);
         self.sync_viewport();
-        let clock_changed = self.live_clock_changed();
+        let clock_changed = self.live_clock_changed(window);
         if self.handle.is_none() {
             if clock_changed {
                 cx.notify();
@@ -202,6 +247,7 @@ impl VoicePanel {
             changed |= self.apply_update(update, window, cx);
         }
         self.watch_after_join(window, cx);
+        let mut leaf_notified = false;
         if let Some(frame) = frame {
             if self.watching_selection != Some(frame.selection) {
                 // A frame that was already in the last-value slot when the
@@ -212,8 +258,14 @@ impl VoicePanel {
                 let image = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(
                     buffer
                 )]));
+                let was_none = self.frame.is_none();
                 self.set_player_frame(window, image);
-                changed = true;
+                self.player_canvas.update(cx, |_, cx| cx.notify());
+                if was_none {
+                    changed = true;
+                } else {
+                    leaf_notified = true;
+                }
             }
         }
         // The demand follows the phase this poll just applied, not the one the
@@ -221,9 +273,20 @@ impl VoicePanel {
         // tick; syncing before the updates would ask for one more capture
         // interval of a preview nobody shows.
         self.sync_screen_preview_demand(window);
-        changed |= self.take_screen_preview(window);
+        let had_preview = self.screen.preview.is_some();
+        if self.take_screen_preview(window) {
+            self.preview_canvas.update(cx, |_, cx| cx.notify());
+            if !had_preview {
+                changed = true;
+            } else {
+                leaf_notified = true;
+            }
+        }
         if changed {
+            self.leaf_only_repaint = false;
             cx.notify();
+        } else if leaf_notified {
+            self.leaf_only_repaint = true;
         }
     }
 

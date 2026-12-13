@@ -48,6 +48,7 @@ mod loopback;
 mod stats;
 #[cfg(test)]
 mod test_support;
+mod wasapi_out;
 mod winmm_out;
 
 use crate::mixer::Source;
@@ -174,6 +175,14 @@ pub async fn run(
                                 session.switch_viewer_output(rt, output, &events, None);
                                 Ok(())
                             }
+                            (Command::Suspend, Some(rt)) => {
+                                session.suspend_viewer_playout(rt, &events);
+                                Ok(())
+                            }
+                            (Command::Resume, Some(rt)) => {
+                                session.resume_viewer_playout(rt, &events);
+                                Ok(())
+                            }
                             (command, _) => session.apply(command, &events).await,
                         },
                         None => Err("Голосовое соединение ещё не открыто."),
@@ -244,7 +253,7 @@ struct Session {
     /// Successful software-sink reopens in this session.
     playout_reconnects: u32,
     /// Sink factory; tests substitute a fake without a Windows device.
-    playout_open: Arc<winmm_out::OpenSink>,
+    playout_open: Arc<winmm_out::OpenEndpointSink>,
     /// Source tasks of the software playout, one per track id; they end with
     /// the track and are aborted when the session drops.
     playout_tracks: Arc<Mutex<TrackSet>>,
@@ -291,6 +300,11 @@ struct Session {
     input_stable_since: Option<std::time::Instant>,
     output: OutputState,
     device_check: std::time::Instant,
+    default_endpoint: Arc<dyn Fn(bool, bool) -> Option<String> + Send + Sync>,
+    default_endpoint_gen: Arc<dyn Fn() -> u64 + Send + Sync>,
+    endpoint_gen: u64,
+    active_default_input_guid: Option<String>,
+    active_default_output_guid: Option<String>,
 }
 
 impl Session {
@@ -324,6 +338,7 @@ impl Session {
         track_notify: Arc<Notify>,
         viewer: Option<(Arc<VideoStore>, Arc<Mutex<Option<RtcAudioTrack>>>)>,
     ) -> Result<Self, &'static str> {
+        crate::devices::ensure_endpoint_watcher();
         let audio = PlatformAudio::new(false)?;
         let room_session = viewer.is_none();
         // The software mixer is the only path with a numeric participant gain.
@@ -332,9 +347,10 @@ impl Session {
         // silently degrade the call to silence.
         let mut initial_playout = None;
         let mut software_playout = false;
-        let playout_open: Arc<winmm_out::OpenSink> = Arc::new(Box::new(winmm_out::default_open));
+        let playout_open: Arc<winmm_out::OpenEndpointSink> =
+            Arc::new(Box::new(wasapi_out::open_room_sink));
         if room_session {
-            match Playout::start_with(controls.output.as_deref(), playout_open.clone()) {
+            match Playout::start_production(controls.output.as_deref()) {
                 Ok(started) => {
                     // The saved id may be a legacy `index:name` migrated to the
                     // current endpoint, or a removed device that fell back to
@@ -352,6 +368,10 @@ impl Session {
                     message: "Программный микшер не открылся: громкость участников не применяется, звук идёт напрямую.",
                 }),
             }
+        } else {
+            // Viewer sessions open their own stereo software playout; keep
+            // platform ADM playout disabled until an explicit Adm100 fallback.
+            audio.set_playout(false);
         }
         let playout_tracks: Arc<Mutex<TrackSet>> = Arc::new(Mutex::new(TrackSet::default()));
         // A saved device that is gone at join time must not fail the call:
@@ -639,6 +659,13 @@ impl Session {
             input_stable_since: None,
             output,
             device_check: std::time::Instant::now(),
+            default_endpoint: Arc::new(crate::devices::default_endpoint_guid),
+            default_endpoint_gen: Arc::new(crate::devices::endpoint_generation),
+            endpoint_gen: crate::devices::endpoint_generation(),
+            active_default_input_guid: room_session
+                .then(|| crate::devices::default_endpoint_guid(true, true))
+                .flatten(),
+            active_default_output_guid: crate::devices::default_endpoint_guid(false, room_session),
         };
         // Enters the same stability machine as a reopened sink.
         if session.viewer.is_some() {
@@ -695,6 +722,9 @@ impl Session {
                 gain,
                 muted,
             } => {
+                if self.sources.len() >= 64 && !self.sources.contains_key(&track_id) {
+                    self.prune_dead_sources();
+                }
                 if self.sources.len() < 64 || self.sources.contains_key(&track_id) {
                     self.sources.insert(
                         track_id,
@@ -815,7 +845,8 @@ impl Session {
         } else {
             self.output.applied.clone()
         };
-        let Some(index) = self.audio.resolve(id, input) else {
+        let communications = input || self.viewer.is_none();
+        let Some(index) = self.audio.resolve_with_role(id, input, communications) else {
             return SwitchResult {
                 switched: false,
                 audible: self.audio.running(input),
@@ -874,9 +905,10 @@ impl Session {
         // index: after re-enumeration that index may belong to another device.
         // Empty means the fresh Windows default endpoint.
         let fallback_id = opened_id.as_deref().unwrap_or("");
+        let communications = input || self.viewer.is_none();
         let fallback = self
             .audio
-            .resolve(fallback_id, input)
+            .resolve_with_role(fallback_id, input, communications)
             .filter(|index| self.audio.apply(*index, input, running));
         let audible = fallback.is_some();
         if let Some(index) = fallback {

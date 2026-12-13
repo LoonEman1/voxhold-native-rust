@@ -122,7 +122,7 @@ impl VoicePanel {
         handle.set_viewport(viewport.0, viewport.1);
     }
 
-    pub fn player_toggle_fullscreen(&mut self, window: &mut Window) {
+    pub fn player_toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.player_open {
             return;
         }
@@ -131,7 +131,7 @@ impl VoicePanel {
             // restored surface paints: the room player's fullscreen toggle or
             // the first painted PiP control. Overwriting it with the fullscreen
             // action would focus a control the compact PiP does not draw.
-            self.exit_fullscreen(window);
+            self.exit_fullscreen(window, cx);
             return;
         }
         self.player_fullscreen = true;
@@ -145,9 +145,10 @@ impl VoicePanel {
             self.owns_fullscreen = true;
         }
         window.focus(&self.player_actions[1]);
+        cx.notify();
     }
 
-    pub fn exit_fullscreen(&mut self, window: &mut Window) {
+    pub fn exit_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.owns_fullscreen && window.is_fullscreen() {
             window.toggle_fullscreen();
         }
@@ -180,10 +181,11 @@ impl VoicePanel {
             // panel rather than a dead control.
             None => window.focus(&self.focus),
         }
+        cx.notify();
     }
 
     /// Returns whether the key belonged to the player.
-    pub fn player_escape(&mut self, window: &mut Window) -> bool {
+    pub fn player_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.player_open {
             return false;
         }
@@ -191,16 +193,17 @@ impl VoicePanel {
             self.stream_audio.popover_open = false;
             self.stream_audio.dragging = false;
             window.refresh();
+            cx.notify();
             return true;
         }
         if !self.player_fullscreen {
             return false;
         }
-        self.exit_fullscreen(window);
+        self.exit_fullscreen(window, cx);
         true
     }
 
-    pub fn player_key_f(&mut self, window: &mut Window) -> bool {
+    pub fn player_key_f(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.player_open {
             return false;
         }
@@ -209,7 +212,7 @@ impl VoicePanel {
             .get(1)
             .is_some_and(|h| h.is_focused(window));
         if self.player_fullscreen || focused {
-            self.player_toggle_fullscreen(window);
+            self.player_toggle_fullscreen(window, cx);
             return true;
         }
         false
@@ -308,8 +311,8 @@ impl VoicePanel {
         self.player_drag.is_some()
     }
 
-    pub fn player_double_click(&mut self, window: &mut Window) {
-        self.player_toggle_fullscreen(window);
+    pub fn player_double_click(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.player_toggle_fullscreen(window, cx);
     }
 
     pub(super) fn has_audio(&self) -> bool {
@@ -456,18 +459,13 @@ impl VoicePanel {
             .h(px(picture.h))
             .overflow_hidden()
             .bg(rgb(0x080808))
-            .on_click(cx.listener(|panel, event: &gpui::ClickEvent, window, _| {
+            .on_click(cx.listener(|panel, event: &gpui::ClickEvent, window, cx| {
                 if event.click_count() == 2 {
-                    panel.player_double_click(window);
+                    panel.player_double_click(window, cx);
                 }
             }));
-        if let Some(image) = self.frame.clone() {
-            picture_div = picture_div.child(
-                img(image)
-                    .w_full()
-                    .h_full()
-                    .object_fit(gpui::ObjectFit::Contain),
-            );
+        if self.frame.is_some() {
+            picture_div = picture_div.child(self.player_canvas.clone());
         }
         if !status.is_empty() {
             picture_div = picture_div.child(
@@ -552,9 +550,9 @@ impl VoicePanel {
                     .track_focus(&self.player_actions[1])
                     .rounded(px(6.))
                     .hover(|s| s.bg(rgb(c.avatar_bg)))
-                    .on_click(
-                        cx.listener(|panel, _, window, _| panel.player_toggle_fullscreen(window)),
-                    )
+                    .on_click(cx.listener(|panel, _, window, cx| {
+                        panel.player_toggle_fullscreen(window, cx)
+                    }))
                     .child(super::view::vector_icon(
                         "icons/maximize.svg",
                         14.,
@@ -657,18 +655,13 @@ impl VoicePanel {
             .top(px(0.))
             .w(px(picture.w))
             .h(px(picture.h))
-            .on_click(cx.listener(|panel, event: &gpui::ClickEvent, window, _| {
+            .on_click(cx.listener(|panel, event: &gpui::ClickEvent, window, cx| {
                 if event.click_count() == 2 {
-                    panel.exit_fullscreen(window);
+                    panel.exit_fullscreen(window, cx);
                 }
             }));
-        if let Some(image) = self.frame.clone() {
-            frame = frame.child(
-                img(image)
-                    .w_full()
-                    .h_full()
-                    .object_fit(gpui::ObjectFit::Contain),
-            );
+        if self.frame.is_some() {
+            frame = frame.child(self.player_canvas.clone());
         }
         if !status.is_empty() {
             frame = frame.child(
@@ -706,7 +699,7 @@ impl VoicePanel {
                 .cursor_pointer()
                 .text_size(px(13.))
                 .track_focus(&self.player_actions[1])
-                .on_click(cx.listener(|panel, _, window, _| panel.exit_fullscreen(window)))
+                .on_click(cx.listener(|panel, _, window, cx| panel.exit_fullscreen(window, cx)))
                 .child("Выйти из полного экрана"),
         );
         if let Some(audio) = audio {
@@ -730,7 +723,7 @@ impl VoicePanel {
         }
         // A viewer closed from its PiP while fullscreen must release the window
         // it made fullscreen: `close_player` alone would leave it owned.
-        self.close_player_in_window(window);
+        self.close_player_in_window(window, cx);
         cx.notify();
     }
 
@@ -760,9 +753,9 @@ impl VoicePanel {
         self.player_drag = None;
     }
 
-    pub(super) fn close_player_in_window(&mut self, window: &mut Window) {
+    pub(super) fn close_player_in_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.player_fullscreen || self.owns_fullscreen {
-            self.exit_fullscreen(window);
+            self.exit_fullscreen(window, cx);
         }
         self.close_player(window);
     }

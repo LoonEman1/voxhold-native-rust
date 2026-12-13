@@ -205,7 +205,7 @@ async fn m02_fullscreen_ring_and_close_follow_the_painted_layer(cx: &mut TestApp
     let _ = voice.update(&mut *visual, |panel, _| panel.test_take_stream_commands());
 
     visual.update(|window, app| {
-        voice.update(app, |panel, _| panel.player_toggle_fullscreen(window));
+        voice.update(app, |panel, cx| panel.player_toggle_fullscreen(window, cx));
     });
     draw(&mut visual);
     assert!(voice.read_with(&*visual, |panel, _| panel.player_fullscreen()));
@@ -275,7 +275,7 @@ async fn m02_fullscreen_ring_and_close_follow_the_painted_layer(cx: &mut TestApp
 
     // The same fullscreen is released when the role is closed from it.
     visual.update(|window, app| {
-        voice.update(app, |panel, _| panel.player_toggle_fullscreen(window));
+        voice.update(app, |panel, cx| panel.player_toggle_fullscreen(window, cx));
     });
     draw(&mut visual);
     visual.update(|window, app| {
@@ -638,7 +638,7 @@ async fn a09_exit_fullscreen_focuses_a_painted_publisher_action(cx: &mut TestApp
 
     // The player owns the window while the publisher role is on screen.
     visual.update(|window, app| {
-        voice.update(app, |panel, _| panel.player_toggle_fullscreen(window));
+        voice.update(app, |panel, cx| panel.player_toggle_fullscreen(window, cx));
     });
     draw(&mut visual);
     assert!(voice.read_with(&*visual, |panel, _| panel.player_fullscreen()));
@@ -668,7 +668,7 @@ async fn a09_exit_fullscreen_focuses_a_painted_publisher_action(cx: &mut TestApp
     // really paints: its publisher tab. Focusing its settings would target a
     // button that this phase does not draw.
     visual.update(|window, app| {
-        voice.update(app, |panel, _| panel.exit_fullscreen(window));
+        voice.update(app, |panel, cx| panel.exit_fullscreen(window, cx));
     });
     draw(&mut visual);
     let focused = |visual: &mut VisualTestContext| {
@@ -716,7 +716,7 @@ async fn a09_f_exit_fullscreen_focuses_a_painted_pip_action(cx: &mut TestAppCont
 
     // Viewer role on the role switcher.
     visual.update(|window, app| {
-        voice.update(app, |panel, _| panel.player_toggle_fullscreen(window));
+        voice.update(app, |panel, cx| panel.player_toggle_fullscreen(window, cx));
     });
     draw(&mut visual);
     assert!(voice.read_with(&*visual, |panel, _| panel.player_fullscreen()));
@@ -739,7 +739,7 @@ async fn a09_f_exit_fullscreen_focuses_a_painted_pip_action(cx: &mut TestAppCont
     // Publisher role on the same switcher.
     click(&mut visual, "pip-tab-publisher");
     visual.update(|window, app| {
-        voice.update(app, |panel, _| panel.player_toggle_fullscreen(window));
+        voice.update(app, |panel, cx| panel.player_toggle_fullscreen(window, cx));
     });
     draw(&mut visual);
     assert!(voice.read_with(&*visual, |panel, _| panel.player_fullscreen()));

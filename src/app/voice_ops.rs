@@ -279,7 +279,11 @@ impl Voxhold {
                 },
             )
             .detach();
-            cx.observe(&panel, |_, _, cx| cx.notify()).detach();
+            cx.observe(&panel, |view, _, cx| {
+                view.sync_voice_update_state(cx);
+                cx.notify();
+            })
+            .detach();
             self.voice = Some(panel);
             self.install_voice_call_handler(cx);
         }
@@ -307,6 +311,7 @@ impl Voxhold {
                         view.update(cx, |view, cx| {
                             view.drain_voice_cues(cx);
                             view.update_power_poll(cx);
+                            view.sync_voice_update_state(cx);
                         });
                     }
                 });
@@ -460,6 +465,7 @@ impl Voxhold {
         }
         self.voice_channel = 0;
         self.voice_room = 0;
+        self.sync_voice_update_state(cx);
     }
 
     /// Sidebar dock for the whole call. It sits under the channel list even
@@ -643,12 +649,12 @@ impl Voxhold {
     /// must not open the microphone. The screen picker lives inside the panel,
     /// so it is asked there too.
     pub(super) fn voice_keyboard_blocked(&self, cx: &gpui::App) -> bool {
+        let fullscreen = self.fullscreen_player_open(cx);
         self.active_settings.is_some()
             || self.recordings_dialog.is_some()
             || self.media.viewer.is_some()
             || self.forward.is_some()
-            || self.editing.is_some()
-            || self.confirm_delete.is_some()
+            || (!fullscreen && (self.editing.is_some() || self.confirm_delete.is_some()))
             || self.show_search
             || self.update.panel_open
             || (self.show_servers && self.viewport.0 > layout::MOBILE_MAX_WIDTH)
@@ -711,7 +717,7 @@ impl Voxhold {
         self.sync_push_to_talk_block(cx);
         let blocked = self.voice_keyboard_blocked(cx);
         if key == "escape" {
-            if panel.update(cx, |panel, _| panel.player_escape(window)) {
+            if panel.update(cx, |panel, cx| panel.player_escape(window, cx)) {
                 return true;
             }
             // The compact viewer panel is the top layer under a modal; a
@@ -791,13 +797,13 @@ impl Voxhold {
             fullscreen_focused,
         ) {
             PlayerKey::ExitFullscreen => {
-                panel.update(cx, |panel, _| {
-                    panel.player_escape(window);
+                panel.update(cx, |panel, cx| {
+                    panel.player_escape(window, cx);
                 });
                 return true;
             }
             PlayerKey::ToggleFullscreen => {
-                panel.update(cx, |panel, _| panel.player_key_f(window));
+                panel.update(cx, |panel, cx| panel.player_key_f(window, cx));
                 return true;
             }
             PlayerKey::Ignore => {}

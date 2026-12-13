@@ -761,7 +761,11 @@ impl Publisher {
             sdp_mline_index: data["sdp_mline_index"]
                 .as_u64()
                 .and_then(|value| u16::try_from(value).ok()),
-            username_fragment: data["username_fragment"].as_str().map(str::to_owned),
+            username_fragment: data["username_fragment"]
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
         };
         if candidate.candidate.is_empty() {
             return Vec::new();

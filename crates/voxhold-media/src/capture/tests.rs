@@ -595,3 +595,52 @@ fn winmm_capture_delivers_blocks() {
         "captured duplicate buffers: {samples} samples"
     );
 }
+
+#[test]
+fn overflow_splice_with_200_percent_gain_does_not_double_boost() {
+    let base = Instant::now();
+    let mut jitter = PcmJitter::new();
+    let mut processor = BlockProcessor::default();
+    let params = AudioParams {
+        mode: NoiseMode::Threshold,
+        gate_percent: 0,
+        input_gain: 2.0,
+        echo_cancellation: false,
+        auto_gain_control: false,
+        muted: false,
+    };
+    let mut block = [0_i16; BLOCK];
+
+    // Steady 10_000 raw PCM (200% gain -> ~20_000 post-DSP; well below 32_767).
+    for _ in 0..4 {
+        jitter.push(&[10_000_i16; BLOCK], 0);
+    }
+    for step in 0..3 {
+        assert_eq!(
+            jitter.tick(base + Duration::from_millis(step * 10), &mut block),
+            Tick::Send
+        );
+        processor.process(&mut block, &params);
+        note_delivered(&mut jitter, &block, SourceSend::Ok);
+    }
+
+    // Trigger queue overflow eviction with identical 10_000 raw PCM.
+    for _ in 0..10 {
+        jitter.push(&[10_000_i16; BLOCK], 0);
+    }
+    assert!(jitter.overflow_blocks() > 0);
+    assert_eq!(
+        jitter.tick(base + Duration::from_millis(120), &mut block),
+        Tick::Send
+    );
+    processor.process(&mut block, &params);
+
+    // Before the fix, `last_sample` held post-DSP ~20_000 and `processor.process`
+    // multiplied it by 2.0 again -> 32_767 clipping! With `last_raw_sample`,
+    // every sample stays near 20_000 (<= 22_000, zero clipping).
+    let peak = block.iter().map(|s| s.abs()).max().unwrap_or(0);
+    assert!(
+        peak <= 22_000,
+        "200% gain after overflow splice double-boosted to {peak}"
+    );
+}

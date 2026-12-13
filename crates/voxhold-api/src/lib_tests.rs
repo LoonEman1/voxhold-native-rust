@@ -147,3 +147,150 @@ fn path_security() {
     assert!(c.url("https://evil.test").is_err());
     assert_eq!(c.url("/api/v1/ws").unwrap().host_str(), Some("example.com"));
 }
+
+#[test]
+fn canonicalize_origin_validates_and_normalizes_without_http_client() {
+    assert_eq!(
+        canonicalize_origin("  https://example.com:443/ ").unwrap(),
+        "https://example.com"
+    );
+    assert_eq!(
+        canonicalize_origin("http://127.0.0.1:8080/").unwrap(),
+        "http://127.0.0.1:8080"
+    );
+    assert!(canonicalize_origin("http://example.com").is_err());
+    assert!(canonicalize_origin("https://example.com/path").is_err());
+}
+
+#[test]
+fn retry_after_is_not_wiped_by_concurrent_404_and_delete_account_attaches_per_error() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                for idx in 0..3 {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = match idx {
+                        0 => "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 42\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        1 => "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        _ => "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 17\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                    };
+                    stream.write_all(resp.as_bytes()).await.unwrap();
+                }
+            });
+            let client = Client::new(&base).unwrap();
+            assert!(matches!(client.servers().await, Err(Error::Http(429))));
+            // Unrelated 404 (e.g. missing avatar) must not clear the 429 Retry-After.
+            assert!(matches!(client.servers().await, Err(Error::Http(404))));
+            assert_eq!(client.take_retry_after(), Some(42));
+
+            // delete_account attaches Retry-After directly to the returned Error.
+            let err = client.delete_account("pw").await.unwrap_err();
+            assert_eq!(err.status(), Some(429));
+            assert_eq!(err.retry_after(), Some(17));
+            server.await.unwrap();
+        });
+}
+
+#[test]
+fn content_length_above_max_is_rejected_upfront() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    (5usize << 20)
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+            let client = Client::new(&base).unwrap();
+            let err = client.servers().await.unwrap_err();
+            assert!(matches!(err, Error::InvalidResponse(_)));
+            server.await.unwrap();
+        });
+}
+
+#[test]
+fn upload_attachment_file_streams_without_blocking_tokio_worker() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let dir = std::env::temp_dir().join(format!(
+                "voxhold-api-upload-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("payload.bin");
+            let payload = vec![b'x'; 128 * 1024 + 17];
+            std::fs::write(&path, &payload).unwrap();
+            let file = std::fs::File::open(&path).unwrap();
+            let size = payload.len() as u64;
+            let id = "a".repeat(32);
+            let id_resp = id.clone();
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let header_end = loop {
+                    let n = stream.read(&mut tmp).await.unwrap();
+                    assert!(n > 0);
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+                let mut body = buf[header_end..].to_vec();
+                while body.len() < size as usize {
+                    let n = stream.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    body.extend_from_slice(&tmp[..n]);
+                }
+                assert_eq!(body.len(), size as usize);
+                let json = format!(
+                    "{{\"id\":\"{id_resp}\",\"filename\":\"payload.bin\",\"mime_type\":\"application/octet-stream\",\"size\":{size}}}"
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    json.len(),
+                    json
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            });
+            let client = Client::new(&base).unwrap();
+            let uploaded = client
+                .upload_attachment_file("channels", 7, &id, "payload.bin", file, size)
+                .await
+                .unwrap();
+            assert_eq!(uploaded.id, id);
+            server.await.unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+}

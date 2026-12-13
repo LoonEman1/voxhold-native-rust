@@ -95,15 +95,15 @@ impl AuthState {
             return None;
         }
         let origin = raw.trim();
-        let client = match voxhold_api::Client::new(origin) {
-            Ok(client) => client,
+        let canonical = match voxhold_api::canonicalize_origin(origin) {
+            Ok(canonical) => canonical,
             Err(_) => {
                 self.status = "Введите корректный HTTPS-адрес инстанса".into();
                 return None;
             }
         };
         // Keep one canonical origin: no trailing slash and no default port.
-        self.origin = client.origin();
+        self.origin = canonical;
         self.status.clear();
         self.screen = AuthScreen::Login;
         Some(self.origin.clone())

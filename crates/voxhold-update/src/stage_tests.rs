@@ -349,3 +349,79 @@ fn the_helper_repeats_the_staged_proof_before_applying() {
         Err(UpdateError::InvalidPackage(_))
     ));
 }
+
+#[test]
+fn verify_staged_proof_supports_patch_v2_without_package_zip() {
+    let temp = tempfile::tempdir().unwrap();
+    let install = temp.path().join("VoxHold");
+    std::fs::create_dir_all(&install).unwrap();
+
+    let source = temp.path().join("package-source");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::write(source.join("Voxhold.exe"), b"v2 binary").unwrap();
+    let packed = crate::package::pack_with_index(&source, "9.9.9").unwrap();
+    let staging = temp.path().join("updates").join("9.9.9");
+    let app = staging.join(APP_DIR);
+    crate::package::unpack(&packed.bytes, &app).unwrap();
+    // Deliberately NO `package.zip` on disk for PatchV2!
+    assert!(!staging.join(PACKAGE_FILE).exists());
+
+    let manifest = crate::manifest::ManifestV2 {
+        schema: crate::manifest::SCHEMA_V2_VERSION,
+        channel: BETA_CHANNEL.into(),
+        version: "9.9.9".into(),
+        min_windows: "10.0.19041".into(),
+        published_at: "2026-11-19T12:00:00Z".into(),
+        notes: "v2 notes".into(),
+        authenticode: false,
+        full: FullPackage {
+            url: "https://example.invalid/full.zip".into(),
+            size: packed.size(),
+            sha256: packed.sha256.clone(),
+            package_sha256: packed.sha256.clone(),
+        },
+        setup: SetupPackage {
+            url: "https://example.invalid/Setup.exe".into(),
+            size: 10,
+            sha256: "b".repeat(64),
+        },
+        files: packed.index.files.clone(),
+        deltas: Vec::new(),
+    };
+    let bytes = manifest.to_json();
+    let (private, public) = crate::verify::generate_keypair().unwrap();
+    let signature = crate::verify::sign_bytes(&private, &bytes).unwrap();
+    std::fs::write(staging.join(MANIFEST_FILE), &bytes).unwrap();
+    std::fs::write(staging.join(SIGNATURE_FILE), signature.as_bytes()).unwrap();
+    let packed_size = packed.size();
+    let marker = ReadyMarker {
+        version: "9.9.9".into(),
+        package_sha256: packed.sha256,
+        install_dir: install.to_string_lossy().into_owned(),
+        created_at: 1,
+        method: StageMethod::PatchV2,
+        fallback_reason: None,
+        manifest_sha256: package::sha256_hex(&bytes),
+        manifest_signature: signature,
+    };
+    std::fs::write(
+        staging.join(READY_FILE),
+        serde_json::to_vec(&marker).unwrap(),
+    )
+    .unwrap();
+
+    let key = UpdatePublicKey::from_base64(&public).unwrap();
+    let verified = verify_staged_proof_with(&staging, &install, &key).unwrap();
+    assert_eq!(verified.version, Version::new(9, 9, 9));
+    assert_eq!(verified.method, StageMethod::PatchV2);
+    let meta = read_staged_metadata(&staging).unwrap();
+    assert_eq!(meta.notes, "v2 notes");
+    assert_eq!(meta.full_size, packed_size);
+
+    // Unexpected extra file in app/ must be rejected for PatchV2.
+    std::fs::write(app.join("injected.dll"), b"bad").unwrap();
+    assert!(matches!(
+        verify_staged_proof_with(&staging, &install, &key),
+        Err(UpdateError::InvalidPackage(_))
+    ));
+}

@@ -353,6 +353,7 @@ pub struct VoiceSettings {
     pub prefs: VoicePrefs,
     pub path: Option<PathBuf>,
     pub devices: Vec<Device>,
+    pub default_comm_output: Option<(String, String)>,
     pub devices_loading: bool,
     pub devices_error: String,
     pub saved_error: String,
@@ -402,6 +403,7 @@ impl Default for VoiceSettings {
             prefs: VoicePrefs::default(),
             path: None,
             devices: Vec::new(),
+            default_comm_output: None,
             devices_loading: false,
             devices_error: String::new(),
             saved_error: String::new(),
@@ -951,17 +953,14 @@ mod tests {
     fn device_choices_keep_default_first_and_report_missing() {
         let mut prefs = VoicePrefs::default();
         prefs.input = "gone".into();
+        let d = |id: &str, name: &str, input: bool| Device {
+            id: id.into(),
+            name: name.into(),
+            input,
+        };
         let devices = vec![
-            Device {
-                id: "mic-1".into(),
-                name: "Microphone".into(),
-                input: true,
-            },
-            Device {
-                id: "spk-1".into(),
-                name: "Speakers".into(),
-                input: false,
-            },
+            d("mic-1", "Microphone", true),
+            d("spk-1", "Speakers", false),
         ];
         let (names, ids, select) = device_choices(&prefs, &devices, true);
         assert_eq!(names, vec!["Системное по умолчанию", "Microphone"]);

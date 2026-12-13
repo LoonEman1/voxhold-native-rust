@@ -10,7 +10,10 @@ const WAVE_FORMAT_PCM: u16 = 1;
 const CALLBACK_EVENT: usize = 0x0005_0000;
 const WHDR_DONE: u32 = 0x0000_0001;
 const WAIT_OBJECT_0: u32 = 0x0000_0000;
+const WAIT_OBJECT_1: u32 = 0x0000_0001;
 const WAIT_TIMEOUT: u32 = 0x0000_0102;
+const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
 const WAVERR_BADFORMAT: u32 = 32;
 const MMSYSERR_BADDEVICEID: u32 = 2;
 const MMSYSERR_ALLOCATED: u32 = 4;
@@ -84,9 +87,44 @@ unsafe extern "system" {
         initial_state: i32,
         name: *const u16,
     ) -> usize;
+    fn CreateWaitableTimerExW(
+        attributes: *const std::ffi::c_void,
+        name: *const u16,
+        flags: u32,
+        desired_access: u32,
+    ) -> usize;
+    fn SetWaitableTimer(
+        timer: usize,
+        due_time: *const i64,
+        period: i32,
+        completion_routine: usize,
+        arg_to_completion_routine: usize,
+        resume: i32,
+    ) -> i32;
+    fn WaitForMultipleObjects(
+        count: u32,
+        handles: *const usize,
+        wait_all: i32,
+        milliseconds: u32,
+    ) -> u32;
     fn WaitForSingleObject(handle: usize, milliseconds: u32) -> u32;
     fn ResetEvent(handle: usize) -> i32;
     fn CloseHandle(handle: usize) -> i32;
+}
+
+fn create_wait_timer() -> usize {
+    let hi = unsafe {
+        CreateWaitableTimerExW(
+            ptr::null(),
+            ptr::null(),
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            TIMER_ALL_ACCESS,
+        )
+    };
+    if hi != 0 {
+        return hi;
+    }
+    unsafe { CreateWaitableTimerExW(ptr::null(), ptr::null(), 0, TIMER_ALL_ACCESS) }
 }
 
 /// Map a `WaitForSingleObject` result to the two expected outcomes. Any other
@@ -122,6 +160,7 @@ fn label(name: &[u16]) -> String {
 }
 
 pub(super) fn list() -> Vec<DeviceInfo> {
+    let friendly = crate::devices::friendly_names_map();
     let mut devices = Vec::new();
     unsafe {
         for index in 0..waveInGetNumDevs() {
@@ -132,10 +171,17 @@ pub(super) fn list() -> Vec<DeviceInfo> {
                 std::mem::size_of::<WaveInCaps>() as u32,
             ) == 0
             {
+                let winmm_name = label(&caps.name);
+                let endpoint = crate::devices::endpoint_id(index);
+                let name = endpoint
+                    .as_deref()
+                    .and_then(|eid| friendly.get(eid))
+                    .cloned()
+                    .unwrap_or(winmm_name);
                 devices.push(DeviceInfo {
                     index,
-                    name: label(&caps.name),
-                    endpoint: crate::devices::endpoint_id(index),
+                    name,
+                    endpoint,
                     legacy_interface: crate::devices::legacy_interface_id(index),
                 });
             }
@@ -237,10 +283,16 @@ fn actual_device(handle: usize) -> Option<DeviceInfo> {
     {
         return None;
     }
+    let winmm_name = label(&caps.name);
+    let endpoint = crate::devices::endpoint_id(index);
+    let name = endpoint
+        .as_deref()
+        .and_then(crate::devices::endpoint_name)
+        .unwrap_or(winmm_name);
     Some(DeviceInfo {
         index,
-        name: label(&caps.name),
-        endpoint: crate::devices::endpoint_id(index),
+        name,
+        endpoint,
         legacy_interface: crate::devices::legacy_interface_id(index),
     })
 }
@@ -256,6 +308,9 @@ pub struct WinIn {
     handle: usize,
     /// Auto-reset event given to the driver via `CALLBACK_EVENT`.
     event: usize,
+    /// High-resolution waitable timer so `PcmJitter` tick deadlines wake on
+    /// exact 100 ns intervals without waiting for out-of-phase WinMM completions.
+    wait_timer: usize,
     /// Whether this instance raised the process timer resolution and must
     /// balance it on close.
     timer_raised: bool,
@@ -276,7 +331,21 @@ unsafe impl Send for WinIn {}
 
 impl WinIn {
     pub fn open(input: Option<&str>) -> Result<Self, String> {
-        let chosen = choose_device(input, &list())?;
+        let devices = list();
+        if input.is_none_or(str::is_empty) {
+            if let Some(comm_guid) = crate::devices::default_endpoint_guid(true, true) {
+                if let Ok(chosen) = choose_device(Some(&comm_guid), &devices) {
+                    if let Ok(opened) = Self::open_chosen(chosen) {
+                        return Ok(opened);
+                    }
+                }
+            }
+        }
+        let chosen = choose_device(input, &devices)?;
+        Self::open_chosen(chosen)
+    }
+
+    fn open_chosen(chosen: Chosen) -> Result<Self, String> {
         let format = WaveFormatEx {
             format_tag: WAVE_FORMAT_PCM,
             channels: super::CHANNELS as u16,
@@ -348,6 +417,7 @@ impl WinIn {
         let mut device = Self {
             handle,
             event,
+            wait_timer: create_wait_timer(),
             timer_raised: false,
             buffers,
             headers,
@@ -407,8 +477,30 @@ impl WinIn {
         if self.failed || self.handle == 0 || self.event == 0 {
             return WaitOutcome::Error;
         }
-        let outcome =
-            wait_outcome(unsafe { WaitForSingleObject(self.event, wait_millis(timeout)) });
+        let outcome = if !timeout.is_zero() && self.wait_timer != 0 {
+            let due_100ns = -((timeout.as_nanos().min(i64::MAX as u128) / 100).max(1) as i64);
+            let armed = unsafe { SetWaitableTimer(self.wait_timer, &due_100ns, 0, 0, 0, 0) } != 0;
+            if armed {
+                let handles = [self.event, self.wait_timer];
+                let code = unsafe {
+                    WaitForMultipleObjects(
+                        2,
+                        handles.as_ptr(),
+                        0,
+                        wait_millis(timeout).saturating_add(5),
+                    )
+                };
+                match code {
+                    WAIT_OBJECT_0 => WaitOutcome::Signaled,
+                    WAIT_OBJECT_1 | WAIT_TIMEOUT => WaitOutcome::Timeout,
+                    _ => WaitOutcome::Error,
+                }
+            } else {
+                wait_outcome(unsafe { WaitForSingleObject(self.event, wait_millis(timeout)) })
+            }
+        } else {
+            wait_outcome(unsafe { WaitForSingleObject(self.event, wait_millis(timeout)) })
+        };
         if outcome == WaitOutcome::Error {
             self.failed = true;
         }
@@ -426,7 +518,17 @@ impl WinIn {
         true
     }
 
+    fn close_wait_timer(&mut self) {
+        if self.wait_timer != 0 {
+            unsafe {
+                let _ = CloseHandle(self.wait_timer);
+            }
+            self.wait_timer = 0;
+        }
+    }
+
     fn close_event(&mut self) {
+        self.close_wait_timer();
         if self.event == 0 {
             return;
         }
@@ -510,6 +612,9 @@ impl WinIn {
     }
 
     fn close_device(&mut self) {
+        // `winmm.dll` never owns `self.wait_timer`, so close it unconditionally
+        // even if `waveInReset` or `waveInClose` fails.
+        self.close_wait_timer();
         if self.handle == 0 {
             self.close_event();
             return;
@@ -563,6 +668,7 @@ impl WinIn {
 impl Drop for WinIn {
     fn drop(&mut self) {
         self.close();
+        self.close_wait_timer();
         if self.handle != 0 {
             // The driver still owns the headers/PCM. Leaking them is the only
             // safe option; freeing now would be a use-after-free in winmm.

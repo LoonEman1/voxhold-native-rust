@@ -108,15 +108,27 @@ impl Settings {
             .unwrap_or_default()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        let body = self.serialized_body();
+        save_preferences(path, body.as_bytes())
+    }
+
+    pub fn save_bg(&self, path: &Path) {
+        if path.as_os_str().is_empty() {
+            return;
+        }
+        crate::file_io::write_atomic_bg(path, self.serialized_body().into_bytes());
+    }
+
+    fn serialized_body(&self) -> String {
         let normalized = self.normalized();
-        let body = format!(
+        format!(
             "{{\"channel_width\":{},\"members_width\":{},\"members_open\":{}}}",
             json_number(normalized.channel_width),
             json_number(normalized.members_width),
             normalized.members_open
-        );
-        save_preferences(path, body.as_bytes())
+        )
     }
 }
 
@@ -165,6 +177,7 @@ fn parse_settings(bytes: &[u8]) -> Option<Settings> {
 
 /// Write through a unique temporary file in the target directory and rename,
 /// so a crash mid-write cannot leave a truncated preference file.
+#[cfg_attr(not(test), allow(dead_code))]
 fn save_preferences(path: &Path, data: &[u8]) -> std::io::Result<()> {
     if path.as_os_str().is_empty() {
         return Ok(());

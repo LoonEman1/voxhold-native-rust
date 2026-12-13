@@ -329,6 +329,16 @@ impl Voxhold {
             SettingsAct::Server(action) => self.server_action(action, window, cx),
             SettingsAct::Channel(action) => self.channel_action(action, window, cx),
             SettingsAct::Notifications(action) => self.notifications_action(action, window, cx),
+            SettingsAct::Update(action) => match action {
+                UpdateAction::Check => self.check_updates(cx),
+                UpdateAction::Download => self.start_download(cx),
+                UpdateAction::Cancel => self.cancel_download(cx),
+                UpdateAction::Install => self.install_ready(window, cx),
+                UpdateAction::Skip => self.skip_version(cx),
+                UpdateAction::Retry => self.retry_update(window, cx),
+                UpdateAction::ToggleAutoDownload => self.toggle_auto_download(cx),
+                UpdateAction::ToggleInstallNext => self.toggle_install_on_next_start(cx),
+            },
         }
     }
 
@@ -501,22 +511,27 @@ impl Voxhold {
         let task = cx.background_spawn(async {
             #[cfg(feature = "voxhold-media")]
             {
-                voxhold_media::devices::list_devices()
+                let devices = voxhold_media::devices::list_devices()
                     .into_iter()
                     .map(|device| crate::voice_settings::Device {
                         id: device.id,
                         name: device.name,
                         input: device.input,
                     })
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>();
+                #[cfg(not(test))]
+                let default_comm = voxhold_media::devices::default_endpoint_info(false, true);
+                #[cfg(test)]
+                let default_comm: Option<(String, String)> = None;
+                (devices, default_comm)
             }
             #[cfg(not(feature = "voxhold-media"))]
             {
-                Vec::new()
+                (Vec::new(), None::<(String, String)>)
             }
         });
         cx.spawn(async move |this, cx| {
-            let devices = task.await;
+            let (devices, default_comm) = task.await;
             if let Some(this) = this.upgrade() {
                 this.update(cx, |s, cx| {
                     s.voice_settings.devices_loading = false;
@@ -524,6 +539,7 @@ impl Voxhold {
                     if s.active_settings == Some(SettingsKind::Personal)
                         && s.personal.as_ref().map(|panel| panel.dialog.generation) == generation
                     {
+                        s.voice_settings.default_comm_output = default_comm;
                         s.apply_voice_devices(devices, cx);
                     }
                     cx.notify();
@@ -664,7 +680,7 @@ impl Voxhold {
                 let enabled = !self.notifications.enabled;
                 // Disabling notifications only stops balloons; the permanent
                 // tray icon and the close-to-tray behaviour stay available.
-                let changed = self.notifications.set_enabled(enabled);
+                let changed = self.notifications.set_enabled_bg(enabled);
                 if let Some(panel) = &mut self.personal {
                     panel.notifications_enabled = self.notifications.enabled;
                     panel.notifications_error = if changed {
@@ -1097,7 +1113,7 @@ impl Voxhold {
         let task = cx.background_spawn(async move {
             runtime
                 .block_on(client.delete_account(&password))
-                .map_err(|error| format_delete_account_error(&error, client.take_retry_after()))
+                .map_err(|error| format_delete_account_error(&error, error.retry_after()))
         });
         cx.spawn_in(window, async move |this, window| {
             let result = task.await;

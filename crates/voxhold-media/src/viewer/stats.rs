@@ -107,6 +107,39 @@ enum Recover {
 }
 
 impl Viewer {
+    /// Pause or resume video stall detection when the window is minimized/hidden
+    /// to tray. Resuming resets the stats window and requests a fresh keyframe
+    /// in SFU mode so decoding resumes cleanly without waiting for the next GOP.
+    pub fn set_video_paused(&mut self, paused: bool, now: Instant) -> Vec<Outcome> {
+        if self.video_paused == paused {
+            return Vec::new();
+        }
+        self.video_paused = paused;
+        let Some(active) = &mut self.active else {
+            return Vec::new();
+        };
+        active.stats.idle_windows = 0;
+        active.stats.missing_windows = 0;
+        active.stats.reports = 0;
+        active.stats.baseline = active.stats.latest;
+        active.stats.next = Some(now + STALL_WINDOW);
+        if paused || !active.connected || active.recovering || active.publication.mode == "p2p" {
+            return Vec::new();
+        }
+        let server = active.publication.server_id;
+        let channel = active.publication.channel_id;
+        let signal = self.signal(
+            "stream.recovery_request",
+            json!({
+                "server_id": server,
+                "channel_id": channel,
+                "action": "keyframe",
+            }),
+        );
+        self.track_keyframe(signal.request_id.as_deref());
+        vec![Outcome::Send(signal)]
+    }
+
     /// One inbound video stats report of a viewing attempt.
     ///
     /// The attempt id is stamped by the engine that produced the report. A
@@ -145,6 +178,13 @@ impl Viewer {
                 return Vec::new();
             }
             watch.next = Some(now + STALL_WINDOW);
+            if self.video_paused {
+                watch.idle_windows = 0;
+                watch.missing_windows = 0;
+                watch.reports = 0;
+                watch.baseline = watch.latest;
+                return Vec::new();
+            }
             // During a start or an existing recovery its deadline owns the
             // attempt; statistics must neither confirm nor restart it.
             let connected = active.connected && !active.recovering && self.deadline.is_none();
@@ -264,5 +304,56 @@ impl Viewer {
         ];
         out.extend(self.restart(now));
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pausing_video_suspends_stall_detection_and_resuming_requests_keyframe() {
+        let now = Instant::now();
+        let pub_sfu = Publication {
+            server_id: 1,
+            channel_id: 10,
+            publisher_user_id: 2,
+            publisher_connection_id: "pub-1".into(),
+            mode: "server".into(),
+            codec: "h264".into(),
+            has_audio: false,
+            viewer_count: 1,
+            started_at_ms: 1,
+        };
+        let mut viewer = Viewer::new(1, 10);
+        viewer.on_server_event(
+            "stream.snapshot",
+            "",
+            &json!({"streams": [pub_sfu.clone()]}),
+            now,
+        );
+        viewer.set_joined(true, now);
+        viewer.select(&pub_sfu, 1, now);
+        viewer.on_frame();
+
+        assert!(viewer.set_video_paused(true, now).is_empty());
+        // Even with advancing RTP bytes and 0 decoded frames across multiple
+        // windows while minimized, no recovery or failure is emitted.
+        for i in 1..=6u64 {
+            let t = now + Duration::from_secs(i * 2);
+            viewer.on_video_stats(0, i * 10_000, 1, t);
+            assert!(
+                viewer.tick(t).is_empty(),
+                "paused viewer must not trigger stall recovery at step {i}"
+            );
+        }
+
+        // Unpausing requests an immediate keyframe so video resumes cleanly.
+        let resume_t = now + Duration::from_secs(14);
+        let resumed = viewer.set_video_paused(false, resume_t);
+        assert!(resumed.iter().any(|o| matches!(
+            o,
+            Outcome::Send(sig) if sig.kind == "stream.recovery_request" && sig.data["action"] == "keyframe"
+        )));
     }
 }

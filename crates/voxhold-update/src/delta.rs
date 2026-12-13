@@ -16,7 +16,7 @@ use crate::package::{
     pack_from_map, read_zip_entries, sha256_hex, validate_relative_path, PackageFile, PackageIndex,
     PACKAGE_JSON,
 };
-use crate::patch::{apply_patch, create_patch};
+use crate::patch::{apply_patch, create_legacy_vxdp_patch};
 
 /// Delta schema implemented by this crate.
 pub const DELTA_SCHEMA: u32 = 1;
@@ -201,7 +201,7 @@ pub fn create(base_zip: &[u8], target_zip: &[u8]) -> Result<Vec<u8>> {
         let base_bytes = base_entries.get(path);
         let patch = base_bytes
             .filter(|base| base.len() as u64 <= MAX_PACKAGE_BYTES)
-            .and_then(|base| create_patch(base, target_bytes));
+            .and_then(|base| create_legacy_vxdp_patch(base, target_bytes));
         if let (Some(patch_bytes), Some(base_bytes)) = (patch, base_bytes) {
             let entry = DeltaFile {
                 path: path.clone(),

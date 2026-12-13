@@ -28,6 +28,9 @@ pub enum Error {
     InvalidOrigin,
     InvalidResponse(&'static str),
     Http(u16),
+    RateLimited {
+        retry_after: Option<u64>,
+    },
     /// A local file or pipe problem with a ready user-facing text.
     Local(String),
     Network,
@@ -47,6 +50,7 @@ impl fmt::Display for Error {
             ),
             Self::InvalidResponse(s) => write!(f, "{s}"),
             Self::Http(s) => write!(f, "Сервер вернул ошибку {s}."),
+            Self::RateLimited { .. } => write!(f, "Сервер вернул ошибку 429."),
             Self::Local(s) => write!(f, "{s}"),
             Self::Network => write!(f, "Не удалось связаться с сервером."),
             Self::Json(_) => write!(f, "Некорректный ответ сервера."),
@@ -61,6 +65,15 @@ impl Error {
     pub fn status(&self) -> Option<u16> {
         match self {
             Self::Http(status) => Some(*status),
+            Self::RateLimited { .. } => Some(429),
+            _ => None,
+        }
+    }
+
+    /// Per-response `Retry-After` delay in seconds when present on a `429`.
+    pub fn retry_after(&self) -> Option<u64> {
+        match self {
+            Self::RateLimited { retry_after } => *retry_after,
             _ => None,
         }
     }
@@ -98,6 +111,36 @@ fn require_id(id: i64) -> Result<i64> {
     }
 }
 
+fn parse_base_url(raw: &str) -> Result<Url> {
+    let mut base = Url::parse(raw.trim()).map_err(|_| Error::InvalidOrigin)?;
+    if !base.username().is_empty()
+        || base.password().is_some()
+        || base.query().is_some()
+        || base.fragment().is_some()
+        || base.path() != "/"
+    {
+        return Err(Error::InvalidOrigin);
+    }
+    let Some(host) = base.host_str() else {
+        return Err(Error::InvalidOrigin);
+    };
+    let local = host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if base.scheme() != "https" && !(base.scheme() == "http" && local) {
+        return Err(Error::InvalidOrigin);
+    }
+    base.set_path("/");
+    Ok(base)
+}
+
+/// Validate and normalize an origin string without initializing an HTTP/TLS pool.
+pub fn canonicalize_origin(raw: &str) -> Result<String> {
+    Ok(parse_base_url(raw)?.origin().ascii_serialization())
+}
+
 #[derive(Clone)]
 pub struct Client {
     base: Url,
@@ -106,27 +149,7 @@ pub struct Client {
 }
 impl Client {
     pub fn new(raw: &str) -> Result<Self> {
-        let mut base = Url::parse(raw.trim()).map_err(|_| Error::InvalidOrigin)?;
-        if !base.username().is_empty()
-            || base.password().is_some()
-            || base.query().is_some()
-            || base.fragment().is_some()
-            || base.path() != "/"
-        {
-            return Err(Error::InvalidOrigin);
-        }
-        let Some(host) = base.host_str() else {
-            return Err(Error::InvalidOrigin);
-        };
-        let local = host.eq_ignore_ascii_case("localhost")
-            || host
-                .trim_matches(['[', ']'])
-                .parse::<IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback());
-        if base.scheme() != "https" && !(base.scheme() == "http" && local) {
-            return Err(Error::InvalidOrigin);
-        }
-        base.set_path("/");
+        let base = parse_base_url(raw)?;
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
@@ -216,16 +239,16 @@ impl Client {
         let mut response = r.send().await.map_err(|_| Error::Network)?;
         if !response.status().is_success() {
             let status = response.status().as_u16();
-            let retry_after = (status == 429)
-                .then(|| {
-                    response
-                        .headers()
-                        .get(reqwest::header::RETRY_AFTER)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.trim().parse::<u64>().ok())
-                })
-                .flatten();
-            self.auth.set_retry_after(retry_after);
+            if status == 429 {
+                let retry_after = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<u64>().ok());
+                if let Some(delay) = retry_after {
+                    self.auth.set_retry_after(Some(delay));
+                }
+            }
             return Err(self.refused(status, &token));
         }
         let etag = response
@@ -233,7 +256,17 @@ impl Client {
             .get(reqwest::header::ETAG)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        let mut out = Vec::new();
+        if let Some(len) = response.content_length() {
+            if len > max as u64 {
+                return Err(Error::InvalidResponse(
+                    "Ответ сервера превышает допустимый размер.",
+                ));
+            }
+        }
+        let initial = response
+            .content_length()
+            .map_or(0, |len| (len as usize).min(max).min(1024 * 1024));
+        let mut out = Vec::with_capacity(initial);
         while let Some(chunk) = response.chunk().await.map_err(|_| Error::Network)? {
             if out.len().saturating_add(chunk.len()) > max {
                 return Err(Error::InvalidResponse(
@@ -243,6 +276,48 @@ impl Client {
             out.extend_from_slice(&chunk);
         }
         Ok((out, etag))
+    }
+
+    pub(crate) async fn bytes_with_token(
+        &self,
+        method: Method,
+        path: &str,
+        token: &str,
+        body: Option<Value>,
+        max: usize,
+    ) -> Result<Vec<u8>> {
+        let mut r = self.http.request(method, self.url(path)?);
+        if !token.is_empty() {
+            r = r.bearer_auth(token);
+        }
+        if let Some(b) = body {
+            r = r.json(&b);
+        }
+        let mut response = r.send().await.map_err(|_| Error::Network)?;
+        if !response.status().is_success() {
+            let status = response.status().as_u16();
+            return Err(self.refused(status, token));
+        }
+        if let Some(len) = response.content_length() {
+            if len > max as u64 {
+                return Err(Error::InvalidResponse(
+                    "Ответ сервера превышает допустимый размер.",
+                ));
+            }
+        }
+        let initial = response
+            .content_length()
+            .map_or(0, |len| (len as usize).min(max).min(1024 * 1024));
+        let mut out = Vec::with_capacity(initial);
+        while let Some(chunk) = response.chunk().await.map_err(|_| Error::Network)? {
+            if out.len().saturating_add(chunk.len()) > max {
+                return Err(Error::InvalidResponse(
+                    "Ответ сервера превышает допустимый размер.",
+                ));
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
     }
     pub async fn request<T: DeserializeOwned>(
         &self,

@@ -11,7 +11,7 @@ pub(super) fn component_theme_mode(light: bool) -> gpui_component::ThemeMode {
 impl Voxhold {
     pub(super) fn save_shell(&self) {
         if let Some(path) = &self.shell_path {
-            let _ = self.shell.save(path);
+            self.shell.save_bg(path);
         }
     }
 
@@ -19,10 +19,27 @@ impl Voxhold {
         self.theme_mode = mode;
         self.system_light = theme::system_light();
         self.palette = theme::Palette::resolve(mode, self.system_light);
-        theme::save_mode(self.theme_path.as_deref(), mode);
+        theme::save_mode_bg(self.theme_path.as_deref(), mode);
+        self.sync_theme_children(cx);
         #[cfg(feature = "voxhold-media")]
         self.sync_voice_palette(cx);
         cx.notify();
+    }
+
+    fn sync_theme_children(&mut self, cx: &mut Context<Self>) {
+        let palette = self.palette;
+        if let Some(attachments) = &self.attachments {
+            attachments.update(cx, |panel, cx| {
+                panel.set_palette(palette);
+                cx.notify();
+            });
+        }
+        if let Some(thread) = &self.thread {
+            thread.update(cx, |panel, cx| {
+                panel.set_palette(palette);
+                cx.notify();
+            });
+        }
     }
 
     /// The voice room is a separate entity; hand it the new palette so its
@@ -50,6 +67,7 @@ impl Voxhold {
                 }
                 gpui_component::Theme::change(component_theme_mode(light), Some(window), cx);
                 window_chrome::set_theme(window, light);
+                self.sync_theme_children(cx);
                 #[cfg(feature = "voxhold-media")]
                 self.sync_voice_palette(cx);
                 cx.notify();

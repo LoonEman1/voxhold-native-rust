@@ -10,7 +10,6 @@ use crate::test_support::{Gate, Reply, TestServer};
 use crate::thread_panel::ThreadPanel;
 use gpui::{Entity, TestAppContext, VisualTestContext};
 use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 fn conversation(id: i64) -> voxhold_api::Conversation {
@@ -114,21 +113,20 @@ fn queue_event(
     kind: &str,
     data: serde_json::Value,
 ) {
-    let (tx, rx) = std::sync::mpsc::sync_channel(8);
-    tx.send(voxhold_api::RealtimeEvent {
-        kind: kind.into(),
-        data,
-        ..Default::default()
-    })
-    .unwrap();
     visual.update(|window, app| {
         view.update(app, |v, cx| {
-            v.events = Some(Arc::new(Mutex::new(rx)));
             v.events_overflow = Default::default();
-            v.schedule_events(v.realtime_generation, window, cx);
+            v.deliver_test_events(
+                vec![voxhold_api::RealtimeEvent {
+                    kind: kind.into(),
+                    data,
+                    ..Default::default()
+                }],
+                window,
+                cx,
+            );
         });
     });
-    visual.executor().advance_clock(Duration::from_millis(200));
 }
 
 /// While a personal chat is open, `channels.changed` drops the confirmed

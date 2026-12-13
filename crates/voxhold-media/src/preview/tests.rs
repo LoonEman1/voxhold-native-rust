@@ -95,6 +95,35 @@ fn device_ids_resolve_exactly_then_by_name() {
 }
 
 #[test]
+fn output_endpoint_guid_resolves_for_cues_and_tones() {
+    let devices = vec![
+        (
+            0,
+            "Headphones".to_owned(),
+            Some("{0.0.0.00000000}.{11111111-1111-1111-1111-111111111111}".to_owned()),
+        ),
+        (
+            2,
+            "VoiceMeeter Input".to_owned(),
+            Some("{0.0.0.00000000}.{22222222-2222-2222-2222-222222222222}".to_owned()),
+        ),
+    ];
+    assert_eq!(
+        resolve_output_device(
+            "{0.0.0.00000000}.{11111111-1111-1111-1111-111111111111}",
+            &devices
+        ),
+        Some(0)
+    );
+    assert_eq!(
+        resolve_output_device("0:VoiceMeeter Input", &devices),
+        Some(2)
+    );
+    assert_eq!(resolve_output_device("", &devices), Some(WAVE_MAPPER));
+    assert_eq!(resolve_output_device("missing-guid", &devices), None);
+}
+
+#[test]
 fn a_pending_cue_is_replaced_and_drop_cannot_be_revived() {
     let player = CuePlayer::detached();
     let first = join_cue();
@@ -229,4 +258,72 @@ fn a_cue_sample_follows_the_frontend_oscillator_and_envelope() {
         "{} vs {expected}",
         samples[index]
     );
+}
+
+#[test]
+fn input_endpoint_guid_resolves_over_31_char_russian_and_voicemeeter_names() {
+    let devices = vec![
+        (
+            0,
+            "Микрофон (VB-Audio VoiceMeeter VAIO) длинное имя устройства".to_owned(),
+            Some("{0.0.1.00000000}.{aaaaaaaa-1111-1111-1111-111111111111}".to_owned()),
+        ),
+        (
+            1,
+            "Микрофон (VB-Audio VoiceMeeter AUX VAIO) длинное имя устройства".to_owned(),
+            Some("{0.0.1.00000000}.{bbbbbbbb-2222-2222-2222-222222222222}".to_owned()),
+        ),
+        (
+            2,
+            "Микрофон (USB Audio Device Long Name Exceeding 31 Chars)".to_owned(),
+            Some("{0.0.1.00000000}.{cccccccc-3333-3333-3333-333333333333}".to_owned()),
+        ),
+    ];
+    assert_eq!(
+        resolve_input_device_with_endpoints(
+            "{0.0.1.00000000}.{bbbbbbbb-2222-2222-2222-222222222222}",
+            &devices
+        ),
+        Some(1)
+    );
+    assert_eq!(
+        resolve_input_device_with_endpoints(
+            "{0.0.1.00000000}.{cccccccc-3333-3333-3333-333333333333}",
+            &devices
+        ),
+        Some(2)
+    );
+    assert_eq!(
+        resolve_input_device_with_endpoints("", &devices),
+        Some(WAVE_MAPPER)
+    );
+    assert_eq!(
+        resolve_input_device_with_endpoints("missing-guid", &devices),
+        None
+    );
+}
+
+#[test]
+fn resolve_device_supports_unique_31_char_prefix_and_rejects_duplicates() {
+    let long_name = "Headphones (Sony WH-1000XM5 Bluetooth Hands-Free)".to_owned();
+    let truncated_legacy = format!("9:{}", &long_name.chars().take(31).collect::<String>());
+    let devices = vec![
+        (3, long_name),
+        (4, "USB Headset".to_owned()),
+        (5, "USB Headset".to_owned()),
+    ];
+    assert_eq!(resolve_device(&truncated_legacy, &devices), Some(3));
+    assert_eq!(resolve_device("9:USB Headset", &devices), None);
+    assert_eq!(resolve_device("9:USB", &devices), None);
+
+    let out = vec![
+        (1, "Speakers".to_owned(), Some("ep-console".into())),
+        (2, "Headset".to_owned(), Some("ep-comm".into())),
+    ];
+    assert_eq!(
+        resolve_play_tone_device("", &out, Some("ep-comm")),
+        Some(2),
+        "empty tone target resolves eCommunications endpoint before WAVE_MAPPER"
+    );
+    assert_eq!(resolve_play_tone_device("", &out, None), Some(WAVE_MAPPER));
 }

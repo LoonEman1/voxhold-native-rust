@@ -208,6 +208,10 @@ pub(super) struct Requests {
     pub(super) frame_request: Arc<AtomicBool>,
     /// System resume/suspend. Last-value: only the newest transition matters.
     pub(super) power: Mutex<Option<bool>>,
+    /// Shared pause signal bound directly to the active viewer `VideoStore`.
+    pub(super) video_pause: Arc<crate::video::VideoPauseSignal>,
+    /// Last-value notification so the session loop updates `Viewer` stats/keyframe state.
+    pub(super) video_paused: Mutex<Option<bool>>,
     /// The confirmed broadcast captured before transport loss.
     pub(super) publish_recovery: Arc<PublishRecovery>,
     /// Cancellation epoch of that intent. Stop/Leave/a newer publish bumps it
@@ -235,6 +239,7 @@ pub(super) enum Pending {
     LocalMute(String, bool),
     /// `true` = resumed, `false` = suspended.
     Power(bool),
+    VideoPaused(bool),
 }
 
 impl Requests {
@@ -285,6 +290,11 @@ impl Requests {
         if let Ok(mut power) = self.power.lock() {
             if let Some(resumed) = power.take() {
                 return Some(Pending::Power(resumed));
+            }
+        }
+        if let Ok(mut paused) = self.video_paused.lock() {
+            if let Some(paused) = paused.take() {
+                return Some(Pending::VideoPaused(paused));
             }
         }
         if let Ok(mut mute) = self.stream_mute.lock() {
@@ -375,5 +385,9 @@ impl Requests {
 
     pub(super) fn cancellation_epoch(&self) -> u64 {
         self.publish_cancel_epoch.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn leave_requested(&self) -> bool {
+        self.leave.load(Ordering::SeqCst)
     }
 }

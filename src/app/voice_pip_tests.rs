@@ -201,13 +201,13 @@ async fn m02_the_viewer_survives_navigation_and_fullscreen(cx: &mut TestAppConte
     );
 
     visual.update(|window, app| {
-        voice.update(app, |panel, _| panel.player_toggle_fullscreen(window));
+        voice.update(app, |panel, cx| panel.player_toggle_fullscreen(window, cx));
     });
     draw(&mut visual);
     assert!(voice.read_with(&*visual, |panel, _| panel.player_fullscreen()));
     // Leaving fullscreen first keeps the same viewer selection.
     visual.update(|window, app| {
-        voice.update(app, |panel, _| panel.exit_fullscreen(window));
+        voice.update(app, |panel, cx| panel.exit_fullscreen(window, cx));
     });
     draw(&mut visual);
     assert!(

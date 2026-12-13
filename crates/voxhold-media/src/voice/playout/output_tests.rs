@@ -62,7 +62,7 @@ impl AdmPlayout for FakeAdm {
         }
     }
 
-    fn adm_default(&self) -> Option<u16> {
+    fn adm_default(&self, _communications: bool) -> Option<u16> {
         self.default
     }
 
@@ -191,7 +191,7 @@ fn last_output(events: &Events) -> Option<(Option<String>, bool, bool)> {
 #[test]
 fn a_selected_adm_output_is_selected_and_started() {
     let adm = FakeAdm::new();
-    let outcome = apply_adm_fallback(&*adm, Some("ep-ok"));
+    let outcome = apply_adm_fallback(&*adm, Some("ep-ok"), true);
     assert_eq!(
         outcome,
         AdmFallbackOutcome {
@@ -213,7 +213,7 @@ fn a_selected_adm_output_is_selected_and_started() {
 #[test]
 fn a_failed_selected_start_reports_the_default_not_the_selection() {
     let adm = FakeAdm::with(None, Some(1), Some(0));
-    let outcome = apply_adm_fallback(&*adm, Some("ep-ok"));
+    let outcome = apply_adm_fallback(&*adm, Some("ep-ok"), true);
     assert_eq!(
         outcome,
         AdmFallbackOutcome {
@@ -236,7 +236,7 @@ fn a_failed_selected_start_stops_a_running_adm_before_the_default() {
         state.selected = Some(1);
         state.fail_start = Some(1);
     }
-    let outcome = apply_adm_fallback(&*adm, Some("ep-ok"));
+    let outcome = apply_adm_fallback(&*adm, Some("ep-ok"), true);
     assert_eq!(
         outcome,
         AdmFallbackOutcome {
@@ -253,7 +253,7 @@ fn a_failed_selected_start_stops_a_running_adm_before_the_default() {
 #[test]
 fn a_failed_selected_apply_also_falls_back_to_the_default() {
     let adm = FakeAdm::with(Some(2), None, Some(0));
-    let outcome = apply_adm_fallback(&*adm, Some("ep-fail"));
+    let outcome = apply_adm_fallback(&*adm, Some("ep-fail"), true);
     assert_eq!(outcome.applied, None);
     assert!(outcome.started);
     assert_eq!(adm.snapshot().selects, [2, 0]);
@@ -262,7 +262,7 @@ fn a_failed_selected_apply_also_falls_back_to_the_default() {
 #[test]
 fn a_missing_selection_plays_and_reports_the_default() {
     let adm = FakeAdm::new();
-    let outcome = apply_adm_fallback(&*adm, Some("gone"));
+    let outcome = apply_adm_fallback(&*adm, Some("gone"), true);
     assert_eq!(
         outcome,
         AdmFallbackOutcome {
@@ -276,7 +276,7 @@ fn a_missing_selection_plays_and_reports_the_default() {
 #[test]
 fn a_missing_default_does_not_guess_index_zero() {
     let adm = FakeAdm::with(None, None, None);
-    let outcome = apply_adm_fallback(&*adm, Some("gone"));
+    let outcome = apply_adm_fallback(&*adm, Some("gone"), true);
     assert!(!outcome.started);
     assert!(
         adm.snapshot().selects.is_empty(),
@@ -633,4 +633,121 @@ async fn the_adm_fallback_and_a_resume_never_reopen_a_removed_selection() {
         opened,
         "the ADM fallback and its resume do not reopen the removed device"
     );
+}
+
+#[test]
+fn adm_proxy_auto_start_on_set_playout_avoids_double_start_failure() {
+    struct AutoStartAdm {
+        running: Mutex<bool>,
+        starts: Mutex<u32>,
+        selected: Mutex<Option<u16>>,
+        comm_flags: Mutex<Vec<bool>>,
+    }
+
+    impl AdmPlayout for AutoStartAdm {
+        fn adm_resolve(&self, id: &str) -> Option<u16> {
+            (id == "ep-headphones").then_some(2)
+        }
+        fn adm_default(&self, communications: bool) -> Option<u16> {
+            self.comm_flags.lock().unwrap().push(communications);
+            Some(0)
+        }
+        fn adm_device_id(&self, index: u16) -> Option<String> {
+            (index == 2).then(|| "ep-headphones".to_owned())
+        }
+        fn adm_set_playout(&self, enabled: bool) {
+            if enabled {
+                // Simulate `AdmProxy::SwitchPlayoutMode` starting `platform_adm_`
+                // immediately when `playing_ == true`.
+                *self.running.lock().unwrap() = true;
+            }
+        }
+        fn adm_select(&self, index: u16) -> bool {
+            *self.running.lock().unwrap() = false;
+            *self.selected.lock().unwrap() = Some(index);
+            true
+        }
+        fn adm_start(&self) -> bool {
+            *self.starts.lock().unwrap() += 1;
+            // Double-start on an already running AudioDeviceWindowsCore fails!
+            false
+        }
+        fn adm_stop(&self) -> bool {
+            *self.running.lock().unwrap() = false;
+            true
+        }
+        fn adm_running(&self) -> bool {
+            *self.running.lock().unwrap()
+        }
+    }
+
+    let adm = AutoStartAdm {
+        running: Mutex::new(false),
+        starts: Mutex::new(0),
+        selected: Mutex::new(None),
+        comm_flags: Mutex::new(Vec::new()),
+    };
+    let outcome = apply_adm_fallback(&adm, Some("ep-headphones"), true);
+    assert_eq!(
+        outcome,
+        AdmFallbackOutcome {
+            applied: Some("ep-headphones".into()),
+            started: true,
+        }
+    );
+    assert_eq!(
+        *adm.starts.lock().unwrap(),
+        0,
+        "must not call InitPlayout/StartPlayout twice when SwitchPlayoutMode already started"
+    );
+
+    // Also verify missing selection forwards `communications` role flag.
+    let _ = apply_adm_fallback(&adm, Some("missing"), true);
+    let _ = apply_adm_fallback(&adm, Some("missing"), false);
+    assert_eq!(*adm.comm_flags.lock().unwrap(), vec![true, false]);
+}
+
+#[tokio::test]
+async fn default_endpoint_hotplug_migrates_room_playout_on_ecommunications_change() {
+    use std::sync::atomic::AtomicU64;
+
+    let open_calls = Arc::new(AtomicU64::new(0));
+    let worker_calls = open_calls.clone();
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let open: Arc<OpenSink> = Arc::new(Box::new(move |_index, _rate| {
+        worker_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(good_sink(writes.clone()))
+    }));
+    let default_guid = Arc::new(Mutex::new("ep-speakers".to_owned()));
+    let worker_guid = default_guid.clone();
+    let gen_counter = Arc::new(AtomicU64::new(1));
+    let worker_gen = gen_counter.clone();
+
+    let playout = Playout::start_with(None, open.clone()).expect("opens");
+    let mut session = Session::test_headless(open).adopt_initial_playout(Some(playout));
+    session.default_endpoint = Arc::new(move |input, comm| {
+        assert!(comm, "room voice must query eCommunications");
+        (!input).then(|| worker_guid.lock().unwrap().clone())
+    });
+    session.default_endpoint_gen = Arc::new(move || worker_gen.load(Ordering::Acquire));
+    session.active_default_output_guid = Some("ep-speakers".to_owned());
+    session.endpoint_gen = 1;
+    let initial_opens = open_calls.load(Ordering::SeqCst);
+
+    // Plugging in USB headphones changes Windows eCommunications default.
+    *default_guid.lock().unwrap() = "ep-usb-headset".to_owned();
+    gen_counter.fetch_add(1, Ordering::Release);
+    let events = session.events.clone();
+    session.check_devices(&events);
+
+    assert_eq!(
+        open_calls.load(Ordering::SeqCst),
+        initial_opens + 1,
+        "room playout must reopen onto the new eCommunications default"
+    );
+    assert_eq!(
+        session.active_default_output_guid.as_deref(),
+        Some("ep-usb-headset")
+    );
+    assert_eq!(session.output.applied, None);
 }

@@ -96,7 +96,7 @@ async fn fullscreen_viewing_suspends_the_hidden_publisher_preview(cx: &mut TestA
 
     visual.update(|window, app| {
         voice.update(app, |panel, cx| {
-            panel.player_toggle_fullscreen(window);
+            panel.player_toggle_fullscreen(window, cx);
             cx.notify();
         });
     });
@@ -106,7 +106,7 @@ async fn fullscreen_viewing_suspends_the_hidden_publisher_preview(cx: &mut TestA
 
     visual.update(|window, app| {
         voice.update(app, |panel, cx| {
-            panel.exit_fullscreen(window);
+            panel.exit_fullscreen(window, cx);
             cx.notify();
         });
     });

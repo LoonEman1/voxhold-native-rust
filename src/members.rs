@@ -88,6 +88,14 @@ impl BoundedAvatarFailures {
         self.map.clear();
     }
 
+    pub fn next_retry(&self, now: Instant) -> Option<Duration> {
+        self.map
+            .values()
+            .map(|(_, until)| until.saturating_duration_since(now))
+            .filter(|delay| !delay.is_zero())
+            .min()
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.map.len()
@@ -104,6 +112,8 @@ pub struct Roster {
     pub scroll: ScrollHandle,
     pub avatars: HashMap<(i64, String), (Arc<RenderImage>, Instant)>,
     pub failures: BoundedAvatarFailures,
+    pub failure_wakeup: Option<Task<()>>,
+    pub failure_wake_at: Option<Instant>,
     pub loading: HashMap<i64, Task<()>>,
 }
 
@@ -119,6 +129,8 @@ impl Default for Roster {
             scroll: ScrollHandle::new(),
             avatars: HashMap::new(),
             failures: BoundedAvatarFailures::default(),
+            failure_wakeup: None,
+            failure_wake_at: None,
             loading: HashMap::new(),
         }
     }

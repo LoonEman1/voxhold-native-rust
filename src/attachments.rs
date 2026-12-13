@@ -2,11 +2,11 @@
 //! selected-file row and attachment saving. Metadata lives in `draft.rs`; the
 //! bytes stay on disk and are streamed by `send` in `app::composer`.
 
-use gpui::{div, prelude::*, px, rgb, Context, PathPromptOptions, Window};
+use gpui::{div, prelude::*, px, Context, PathPromptOptions, Window};
 use std::{collections::HashSet, path::PathBuf, sync::Arc};
 use voxhold_api::{Attachment, Client};
 
-use crate::{clipboard, draft, file_io};
+use crate::{clipboard, draft, file_io, theme};
 
 pub struct Attachments {
     client: Client,
@@ -22,6 +22,7 @@ pub struct Attachments {
     saved: Option<String>,
     error: String,
     generation: u64,
+    palette: theme::Palette,
 }
 
 impl Attachments {
@@ -44,7 +45,12 @@ impl Attachments {
             saved: None,
             error: String::new(),
             generation: 0,
+            palette: theme::dark_palette(),
         }
+    }
+
+    pub fn set_palette(&mut self, palette: theme::Palette) {
+        self.palette = palette;
     }
 
     pub fn set_scope(
@@ -369,13 +375,14 @@ fn read_metadata(paths: Vec<PathBuf>) -> (Vec<draft::DraftFile>, String) {
 
 impl Render for Attachments {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
         let mut root = div()
             .px(px(16.))
             .flex()
             .flex_col()
             .gap_2()
             .text_size(px(12.))
-            .text_color(rgb(0xf3f4eb));
+            .text_color(crate::ink(p.fg));
         let key = self.key;
         let files = key
             .map(|key| self.drafts.borrow().files(key))
@@ -397,7 +404,11 @@ impl Render for Attachments {
                                 .truncate()
                                 .child(file.name.clone()),
                         )
-                        .child(div().text_color(rgb(0x96968e)).child(format_bytes(size)))
+                        .child(
+                            div()
+                                .text_color(crate::ink(p.muted))
+                                .child(format_bytes(size)),
+                        )
                         .child(
                             div()
                                 .id(("remove-file", index))
@@ -427,15 +438,23 @@ impl Render for Attachments {
         if let Some(name) = &self.saved {
             root = root.child(
                 div()
-                    .text_color(rgb(0x96968e))
+                    .text_color(crate::ink(p.muted))
                     .child(format!("Файл сохранён: {name}")),
             );
         }
         if self.loading {
-            root = root.child(div().text_color(rgb(0x96968e)).child("Подготовка файлов…"));
+            root = root.child(
+                div()
+                    .text_color(crate::ink(p.muted))
+                    .child("Подготовка файлов…"),
+            );
         }
         if !self.error.is_empty() {
-            root = root.child(div().text_color(rgb(0xff7777)).child(self.error.clone()));
+            root = root.child(
+                div()
+                    .text_color(crate::ink(p.danger))
+                    .child(self.error.clone()),
+            );
         }
         root
     }

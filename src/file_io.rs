@@ -204,6 +204,101 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     result
 }
 
+#[derive(Default)]
+struct BgWriteQueue {
+    order: std::collections::VecDeque<PathBuf>,
+    pending: std::collections::HashMap<PathBuf, Vec<u8>>,
+    in_flight: bool,
+}
+
+struct BgWriteWorker {
+    state: std::sync::Mutex<BgWriteQueue>,
+    ready: std::sync::Condvar,
+    drained: std::sync::Condvar,
+}
+
+fn bg_writer() -> &'static BgWriteWorker {
+    static WORKER: std::sync::OnceLock<BgWriteWorker> = std::sync::OnceLock::new();
+    WORKER.get_or_init(|| {
+        let worker = BgWriteWorker {
+            state: std::sync::Mutex::new(BgWriteQueue::default()),
+            ready: std::sync::Condvar::new(),
+            drained: std::sync::Condvar::new(),
+        };
+        let _ = std::thread::Builder::new()
+            .name("voxhold-config-io".into())
+            .spawn(|| {
+                let worker = bg_writer();
+                loop {
+                    let next = {
+                        let mut guard = worker
+                            .state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        loop {
+                            if let Some(path) = guard.order.pop_front() {
+                                if let Some(data) = guard.pending.remove(&path) {
+                                    guard.in_flight = true;
+                                    break (path, data);
+                                }
+                            }
+                            guard = worker
+                                .ready
+                                .wait(guard)
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        }
+                    };
+                    let _ = write_atomic(&next.0, &next.1);
+                    let mut guard = worker
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.in_flight = false;
+                    if guard.order.is_empty() && guard.pending.is_empty() {
+                        worker.drained.notify_all();
+                    }
+                }
+            });
+        worker
+    })
+}
+
+/// Queue an atomic config write onto the background I/O worker, coalescing
+/// multiple pending writes to the same path so the UI thread never stalls on
+/// `File::sync_all` or `MoveFileExW` retries.
+pub(crate) fn write_atomic_bg(path: &Path, data: Vec<u8>) {
+    if path.as_os_str().is_empty() {
+        return;
+    }
+    let worker = bg_writer();
+    let mut guard = worker
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = path.to_path_buf();
+    if !guard.pending.contains_key(&path) {
+        guard.order.push_back(path.clone());
+    }
+    guard.pending.insert(path, data);
+    worker.ready.notify_one();
+}
+
+/// Wait until all queued background config writes finish. Called only on final
+/// process shutdown / update install quit.
+pub(crate) fn flush_pending_writes() {
+    let worker = bg_writer();
+    let mut guard = worker
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    while guard.in_flight || !guard.order.is_empty() || !guard.pending.is_empty() {
+        guard = worker
+            .drained
+            .wait(guard)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+}
+
 const MAX_FILE_NAME_CHARS: usize = 180;
 const MAX_EXTENSION_CHARS: usize = 16;
 
@@ -499,6 +594,18 @@ mod tests {
             .collect();
         assert_eq!(entries, vec!["config.json".to_string()]);
         assert!(write_atomic(&dir, b"fail").is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn write_atomic_bg_coalesces_and_flushes() {
+        let dir = temp_dir();
+        let target = dir.join("nested").join("bg.json");
+        write_atomic_bg(&target, b"first".to_vec());
+        write_atomic_bg(&target, b"second".to_vec());
+        write_atomic_bg(&target, b"latest".to_vec());
+        flush_pending_writes();
+        assert_eq!(std::fs::read(&target).unwrap(), b"latest");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

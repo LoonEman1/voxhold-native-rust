@@ -61,10 +61,11 @@ pub enum Action {
     CropY(i32),
 }
 
-pub const TABS: [Tab; 3] = [
+pub const TABS: [Tab; 4] = [
     Tab::new("Профиль", "people"),
     Tab::new("Голос и звук", "headphones"),
     Tab::new("Приватность", "lock"),
+    Tab::new("Обновления", "refresh"),
 ];
 
 /// One decoded avatar crop draft. `source` is already EXIF-oriented and

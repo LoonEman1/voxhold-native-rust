@@ -97,9 +97,12 @@ pub struct PcmJitter {
     /// True until the reserve exists, and again after every underrun.
     buffering: bool,
     next_tick: Option<Instant>,
-    /// Last sample handed to the source, used only to ramp an empty underrun
-    /// to silence instead of stepping from full scale to zero.
+    /// Last sample handed to the source (post-DSP), used only to ramp an
+    /// empty underrun to silence instead of stepping from full scale to zero.
     last_sample: i16,
+    /// Last raw pre-DSP sample emitted by `tick`, used by `splice_from_last`
+    /// before `BlockProcessor` applies gain so 200% `input_gain` never double-boosts.
+    last_raw_sample: i16,
     underruns: u64,
     overflow_blocks: u64,
     dropped_blocks: u64,
@@ -109,6 +112,10 @@ pub struct PcmJitter {
     /// by construction, every `reset` and every underrun; cleared by the first
     /// send after that, so steady-state blocks are never attenuated.
     ramp_pending: bool,
+    /// True after `push` evicted an overflow block from the head of the active
+    /// queue. The next emitted block crossfades from `last_sample` instead of
+    /// emitting a raw waveform step discontinuity mid-speech.
+    splice_pending: bool,
 }
 
 impl Default for PcmJitter {
@@ -125,12 +132,14 @@ impl PcmJitter {
             buffering: true,
             next_tick: None,
             last_sample: 0,
+            last_raw_sample: 0,
             underruns: 0,
             overflow_blocks: 0,
             dropped_blocks: 0,
             late_ticks: 0,
             late_sends: 0,
             ramp_pending: true,
+            splice_pending: false,
         }
     }
 
@@ -144,10 +153,15 @@ impl PcmJitter {
             return;
         }
         self.samples.extend(chunk.iter().copied());
+        let mut overflowed = false;
         while self.samples.len() > CEILING_SAMPLES {
             self.samples.drain(..BLOCK);
             self.overflow_blocks += 1;
             self.dropped_blocks += 1;
+            overflowed = true;
+        }
+        if overflowed && !self.buffering && !self.ramp_pending {
+            self.splice_pending = true;
         }
     }
 
@@ -162,7 +176,9 @@ impl PcmJitter {
         self.buffering = true;
         self.next_tick = None;
         self.last_sample = 0;
+        self.last_raw_sample = 0;
         self.ramp_pending = true;
+        self.splice_pending = false;
     }
 
     /// The last sample that actually reached the source. Only a successfully
@@ -224,7 +240,12 @@ impl PcmJitter {
             self.late_sends += 1;
         }
         if self.pop_into(out) {
-            self.fade_in(out);
+            if self.ramp_pending {
+                self.fade_in(out);
+            } else {
+                self.splice_from_last(out);
+            }
+            self.last_raw_sample = out[BLOCK - 1];
             Tick::Send
         } else {
             self.underrun(out);
@@ -316,9 +337,26 @@ impl PcmJitter {
             return;
         }
         self.ramp_pending = false;
+        self.splice_pending = false;
         let length = FADE_SAMPLES as i32;
         for (index, sample) in out.iter_mut().take(FADE_SAMPLES).enumerate() {
             *sample = (i32::from(*sample) * index as i32 / length) as i16;
+        }
+    }
+
+    /// Crossfade the first 5 ms (`FADE_SAMPLES` = 240 samples) after an
+    /// overflow eviction from `last_raw_sample` (pre-DSP) so CPU-starved
+    /// buffer drops never emit a raw step click or double-amplify under gain.
+    fn splice_from_last(&mut self, out: &mut [i16; BLOCK]) {
+        if !self.splice_pending {
+            return;
+        }
+        self.splice_pending = false;
+        let last = i32::from(self.last_raw_sample);
+        let length = FADE_SAMPLES as i32;
+        for (index, sample) in out.iter_mut().take(FADE_SAMPLES).enumerate() {
+            let weight = index as i32;
+            *sample = ((last * (length - weight) + i32::from(*sample) * weight) / length) as i16;
         }
     }
 
@@ -358,6 +396,8 @@ impl PcmJitter {
         self.dropped_blocks += (self.samples.len() / BLOCK) as u64;
         self.samples.clear();
         self.last_sample = 0;
+        self.last_raw_sample = 0;
+        self.splice_pending = false;
         self.buffering = true;
         self.next_tick = None;
         self.ramp_pending = true;
@@ -822,5 +862,46 @@ mod tests {
         assert_eq!(jitter.tick(base, &mut out), Tick::Send);
         assert_eq!(jitter.wait_duration(base), Duration::from_millis(10));
         assert_eq!(jitter.wait_duration(at(base, 25)), Duration::ZERO);
+    }
+
+    #[test]
+    fn overflow_drop_crossfades_from_last_sample_without_step_click() {
+        let base = Instant::now();
+        let mut jitter = PcmJitter::new();
+        let mut out = [0_i16; BLOCK];
+
+        // Prime reserve and send 3 steady +12_000 blocks so steady state is active.
+        for _ in 0..4 {
+            jitter.push(&[12_000_i16; BLOCK], 0);
+        }
+        for step in 0..3 {
+            assert_eq!(jitter.tick(at(base, step * 10), &mut out), Tick::Send);
+            jitter.note_last_sample(out[BLOCK - 1]);
+        }
+        assert_eq!(out[BLOCK - 1], 12_000);
+
+        // CPU starvation pauses ticks while driver pushes -12_000 buffers past ceiling.
+        for _ in 0..10 {
+            jitter.push(&[-12_000_i16; BLOCK], 0);
+        }
+        assert!(jitter.overflow_blocks() > 0);
+        assert_eq!(jitter.tick(at(base, 120), &mut out), Tick::Send);
+
+        // Without splice crossfade, sample-to-sample step at out[0] would be 24_000!
+        let mut prev = 12_000_i32;
+        let mut max_step = 0_i32;
+        for &sample in &out {
+            max_step = max_step.max((i32::from(sample) - prev).abs());
+            prev = i32::from(sample);
+        }
+        assert_eq!(out[0], 12_000, "first sample matches previous block tail");
+        assert_eq!(
+            out[FADE_SAMPLES], -12_000,
+            "full amplitude resumes after 5 ms splice"
+        );
+        assert!(
+            max_step <= 300,
+            "overflow splice max adjacent delta must stay smooth (measured {max_step})"
+        );
     }
 }

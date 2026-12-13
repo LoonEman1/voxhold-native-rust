@@ -35,7 +35,7 @@ impl AdmPlayout for CountingAdm {
         Some(0)
     }
 
-    fn adm_default(&self) -> Option<u16> {
+    fn adm_default(&self, _communications: bool) -> Option<u16> {
         Some(0)
     }
 
@@ -45,6 +45,9 @@ impl AdmPlayout for CountingAdm {
 
     fn adm_set_playout(&self, enabled: bool) {
         self.set_calls.lock().unwrap().push(enabled);
+        if !enabled {
+            *self.running.lock().unwrap() = false;
+        }
     }
 
     fn adm_select(&self, _index: u16) -> bool {

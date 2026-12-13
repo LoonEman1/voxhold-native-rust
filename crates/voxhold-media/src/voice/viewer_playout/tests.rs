@@ -9,6 +9,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use super::*;
+use crate::voice::winmm_out::WinOut;
 
 struct FakeSink {
     writes: Arc<Mutex<Vec<Vec<i16>>>>,
@@ -126,7 +127,7 @@ impl AdmPlayout for FakeAdm {
         if id == "dev-1" { Some(1) } else { None }
     }
 
-    fn adm_default(&self) -> Option<u16> {
+    fn adm_default(&self, _communications: bool) -> Option<u16> {
         Some(0)
     }
 
@@ -457,4 +458,124 @@ fn viewer_limiter_holds_steady_gain_on_sustained_200_percent_stereo_tone() {
             dsp.limiter_gain()
         );
     }
+}
+
+#[tokio::test]
+async fn viewer_runtime_recovers_within_five_attempts_before_adm_fallback() {
+    use crate::voice::{
+        Command, Events, Session, playout::MAX_OPEN_ATTEMPTS, winmm_out::OutputDevice,
+    };
+
+    let slot = ViewerAudioSlot::new(StreamAudioConfig::clamped(150, false));
+    let events = Arc::new(Events::default());
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let open_calls = Arc::new(AtomicUsize::new(0));
+    let worker_calls = open_calls.clone();
+    let worker_writes = writes.clone();
+    let open: Arc<OpenEndpointStereoSink> =
+        Arc::new(Box::new(move |_endpoint, _index, _rate, _channels| {
+            let n = worker_calls.fetch_add(1, Ordering::SeqCst);
+            // Attempt 0 opens; attempt 1 fails (transient Bluetooth HFP switch);
+            // attempt 2 succeeds.
+            if n == 1 {
+                Err("transient bluetooth switch".into())
+            } else {
+                Ok(Box::new(FakeSink::new(worker_writes.clone())) as Box<dyn Sink>)
+            }
+        }));
+
+    let mut session = Session::test_headless(Arc::new(Box::new(|_, _| unreachable!())));
+    let mut rt = ViewerAudioRuntime::new(slot);
+    rt.open_sink = open;
+    session.adopt_initial_viewer_playout(&mut rt);
+    assert_eq!(rt.mode, ViewerAudioMode::Software);
+    assert!(rt.playout.is_some());
+
+    // Simulate transient sink death (A2DP <-> HFP switch).
+    rt.playout.as_mut().unwrap().revoke_and_stop();
+    session.tick_viewer_playout(&mut rt, &events);
+    assert_eq!(
+        rt.mode,
+        ViewerAudioMode::Software,
+        "first death must stay in Software recovery, not jump to MutedOnFailure"
+    );
+    assert!(rt.playout.is_none());
+
+    // First retry fails -> still Software.
+    rt.recovery
+        .reset_for_resume(Instant::now() - Duration::from_secs(10));
+    session.tick_viewer_playout(&mut rt, &events);
+    assert_eq!(rt.mode, ViewerAudioMode::Software);
+    assert!(rt.playout.is_none());
+
+    // Second retry succeeds -> Software playout restored at 150%!
+    rt.recovery
+        .reset_for_resume(Instant::now() - Duration::from_secs(10));
+    session.tick_viewer_playout(&mut rt, &events);
+    assert_eq!(rt.mode, ViewerAudioMode::Software);
+    assert!(rt.playout.is_some());
+
+    // Five consecutive failures escalate to MutedOnFailure (since percent=150).
+    for _ in 0..MAX_OPEN_ATTEMPTS {
+        if rt.playout.is_some() {
+            rt.playout.as_mut().unwrap().revoke_and_stop();
+        }
+        rt.recovery
+            .reset_for_resume(Instant::now() - Duration::from_secs(10));
+        session.tick_viewer_playout(&mut rt, &events);
+    }
+    assert_eq!(rt.mode, ViewerAudioMode::MutedOnFailure);
+    let _ = (
+        Command::Stop,
+        OutputDevice {
+            index: 0,
+            name: String::new(),
+            endpoint: None,
+        },
+    );
+}
+
+#[tokio::test]
+async fn viewer_default_endpoint_hotplug_migrates_econsole_playout() {
+    use crate::voice::{Events, Session};
+
+    let slot = ViewerAudioSlot::new(StreamAudioConfig::default());
+    let events = Arc::new(Events::default());
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let open_calls = Arc::new(AtomicUsize::new(0));
+    let worker_calls = open_calls.clone();
+    let worker_writes = writes.clone();
+    let open: Arc<OpenEndpointStereoSink> =
+        Arc::new(Box::new(move |_endpoint, _index, _rate, _channels| {
+            worker_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(FakeSink::new(worker_writes.clone())) as Box<dyn Sink>)
+        }));
+
+    let default_guid = Arc::new(Mutex::new("ep-speakers".to_owned()));
+    let worker_guid = default_guid.clone();
+    let gen_counter = Arc::new(AtomicUsize::new(1));
+    let worker_gen = gen_counter.clone();
+
+    let mut session = Session::test_headless(Arc::new(Box::new(|_, _| unreachable!())));
+    session.default_endpoint = Arc::new(move |input, comm| {
+        assert!(!comm, "stream viewer must query eConsole");
+        (!input).then(|| worker_guid.lock().unwrap().clone())
+    });
+    session.default_endpoint_gen = Arc::new(move || worker_gen.load(Ordering::Acquire) as u64);
+    session.endpoint_gen = 1;
+
+    let mut rt = ViewerAudioRuntime::new(slot);
+    rt.open_sink = open;
+    session.adopt_initial_viewer_playout(&mut rt);
+    let initial_opens = open_calls.load(Ordering::SeqCst);
+
+    *default_guid.lock().unwrap() = "ep-hdmi".to_owned();
+    gen_counter.fetch_add(1, Ordering::Release);
+    session.check_viewer_devices(&mut rt, &events);
+
+    assert_eq!(open_calls.load(Ordering::SeqCst), initial_opens + 1);
+    assert_eq!(
+        session.active_default_output_guid.as_deref(),
+        Some("ep-hdmi")
+    );
 }

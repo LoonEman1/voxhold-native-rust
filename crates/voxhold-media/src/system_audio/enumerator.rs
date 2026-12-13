@@ -38,7 +38,7 @@ pub(crate) struct RawSession {
 
 /// Verified re-output executable basenames. This is a small, documented known
 /// list for FxSound, the Voicemeeter family, virtual cables/routers and Windows
-/// audio-routing hosts (`audiodg`/`svchost` used by "Listen to this device"),
+/// audio-routing hosts (`audiodg` used by "Listen to this device"),
 /// not a universal virtual-mixer detector. A readable image that is not in this
 /// list is still classified as [`SessionRole::Original`]; only an unreadable
 /// image is [`SessionRole::Unknown`] and makes the plan unconfirmed.
@@ -76,9 +76,6 @@ const KNOWN_REOUTPUT_IMAGES: &[&str] = &[
     "vac",
     "audiorouter",
     "audiodg",
-    "svchost",
-    "obs64",
-    "obs32",
     "rzthxhelper",
     "razerappengine",
     "nahimicservice",
@@ -380,12 +377,13 @@ mod tests {
             "audiorepeater_ks.exe",
             "audiorepeater_wdm.exe",
             "audiodg.exe",
-            "svchost.exe",
             "dfx.exe",
-            "obs64.exe",
         ] {
             assert!(is_known_reoutput_image(image), "{image}");
         }
+        assert!(!is_known_reoutput_image("obs64.exe"));
+        assert!(!is_known_reoutput_image("obs32.exe"));
+        assert!(!is_known_reoutput_image("svchost.exe"));
         assert!(!is_known_reoutput_image("game.exe"));
         assert!(!is_known_reoutput_image("notvoicemeeterpro.exe"));
         assert_eq!(
@@ -399,9 +397,9 @@ mod tests {
         let mut audiodg = raw(410, 10);
         audiodg.image_name = Some("C:\\Windows\\System32\\audiodg.exe".into());
         audiodg.endpoint_id = "physical-headphones".into();
-        let mut svchost = raw(411, 11);
-        svchost.image_name = Some("svchost.exe".into());
-        svchost.endpoint_id = "physical-headphones".into();
+        let mut obs = raw(411, 11);
+        obs.image_name = Some("obs64.exe".into());
+        obs.endpoint_id = "physical-headphones".into();
         let mut vm_x64 = raw(412, 12);
         vm_x64.image_name = Some("voicemeeterx64.exe".into());
         let mut vm_pro_x64 = raw(413, 13);
@@ -418,7 +416,7 @@ mod tests {
             ProcessNode {
                 pid: 411,
                 parent: 0,
-                image_name: Some("svchost.exe".into()),
+                image_name: Some("obs64.exe".into()),
                 creation_time: Some(11),
             },
             ProcessNode {
@@ -440,10 +438,10 @@ mod tests {
                 creation_time: Some(14),
             },
         ]);
-        let raws = [audiodg, svchost, vm_x64, vm_pro_x64, game];
+        let raws = [audiodg, obs, vm_x64, vm_pro_x64, game];
         let roles = RoleMap::from_raw_sessions(&raws, &tree);
         assert_eq!(roles.role(10), SessionRole::Reoutput);
-        assert_eq!(roles.role(11), SessionRole::Reoutput);
+        assert_eq!(roles.role(11), SessionRole::Original);
         assert_eq!(roles.role(12), SessionRole::Reoutput);
         assert_eq!(roles.role(13), SessionRole::Reoutput);
         assert_eq!(roles.role(14), SessionRole::Original);
@@ -455,9 +453,8 @@ mod tests {
             414_000,
             Some("voxhold-native-rust.exe"),
         );
-        assert_eq!(plan.roots, vec![414]);
+        assert_eq!(plan.roots, vec![411, 414]);
         assert!(plan.excluded_roots.contains(&410));
-        assert!(plan.excluded_roots.contains(&411));
         assert!(plan.excluded_roots.contains(&412));
         assert!(plan.excluded_roots.contains(&413));
     }

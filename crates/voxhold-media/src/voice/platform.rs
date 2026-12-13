@@ -11,7 +11,7 @@ pub(super) struct PlatformAudio(pub(super) PeerConnectionFactory);
 /// are exercised without opening Windows audio.
 pub(super) trait AdmPlayout: Send + Sync {
     fn adm_resolve(&self, id: &str) -> Option<u16>;
-    fn adm_default(&self) -> Option<u16>;
+    fn adm_default(&self, communications: bool) -> Option<u16>;
     fn adm_device_id(&self, index: u16) -> Option<String>;
     fn adm_set_playout(&self, enabled: bool);
     fn adm_select(&self, index: u16) -> bool;
@@ -25,8 +25,8 @@ impl AdmPlayout for PlatformAudio {
         PlatformAudio::resolve(self, id, false)
     }
 
-    fn adm_default(&self) -> Option<u16> {
-        PlatformAudio::resolve(self, "", false)
+    fn adm_default(&self, communications: bool) -> Option<u16> {
+        PlatformAudio::resolve_with_role(self, "", false, communications)
     }
 
     fn adm_device_id(&self, index: u16) -> Option<String> {
@@ -137,6 +137,15 @@ impl PlatformAudio {
     /// default endpoint, resolved to its current GUID rather than assuming
     /// index 0 after a device-order change.
     pub(super) fn resolve(&self, id: &str, input: bool) -> Option<u16> {
+        self.resolve_with_role(id, input, input)
+    }
+
+    pub(super) fn resolve_with_role(
+        &self,
+        id: &str,
+        input: bool,
+        communications: bool,
+    ) -> Option<u16> {
         let factory = &self.0;
         let count = if input {
             factory.recording_devices()
@@ -161,7 +170,7 @@ impl PlatformAudio {
             // The Windows default is resolved to its current GUID. If that
             // query fails, do not guess index 0: the caller keeps the previous
             // working path rather than opening a different device.
-            let default = default_endpoint_guid(input)?;
+            let default = default_endpoint_guid(input, communications)?;
             return default_index(
                 Some(&default),
                 (0..count.max(0) as u16).map(|index| guid(index)),
@@ -289,35 +298,6 @@ impl Drop for PlatformAudio {
     }
 }
 
-#[cfg(windows)]
-pub(super) fn default_endpoint_guid(input: bool) -> Option<String> {
-    use windows::Win32::Media::Audio::{
-        IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eConsole, eRender,
-    };
-    use windows::Win32::System::Com::{
-        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-        CoUninitialize,
-    };
-    unsafe {
-        let initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
-        let result = (|| -> windows::core::Result<String> {
-            let enumerator: IMMDeviceEnumerator =
-                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-            let flow = if input { eCapture } else { eRender };
-            let device = enumerator.GetDefaultAudioEndpoint(flow, eConsole)?;
-            let id = device.GetId()?;
-            let value = id.to_string().unwrap_or_default();
-            CoTaskMemFree(Some(id.0 as *const core::ffi::c_void));
-            Ok(value)
-        })();
-        if initialized {
-            CoUninitialize();
-        }
-        result.ok().filter(|value| !value.is_empty())
-    }
-}
-
-#[cfg(not(windows))]
-pub(super) fn default_endpoint_guid(_input: bool) -> Option<String> {
-    None
+pub(super) fn default_endpoint_guid(input: bool, communications: bool) -> Option<String> {
+    crate::devices::default_endpoint_guid(input, communications)
 }

@@ -139,9 +139,6 @@ impl ProcessTree {
                     Ancestry::Unrelated
                 };
             }
-            if !visited.insert(parent) {
-                return Ancestry::Unknown;
-            }
             let Some(parent_node) = self.nodes.get(&parent) else {
                 if parent == ancestor {
                     found = true;
@@ -152,7 +149,23 @@ impl ProcessTree {
                     Ancestry::Unrelated
                 };
             };
-            let _ = parent_node;
+            if let (Some(child_created), Some(parent_created)) =
+                (node.creation_time, parent_node.creation_time)
+            {
+                if parent_created > child_created {
+                    // The original parent exited and its PID was reused by a
+                    // younger process. Stop walking before treating it as an
+                    // ancestor or a false cycle.
+                    return if found {
+                        Ancestry::Descendant
+                    } else {
+                        Ancestry::Unrelated
+                    };
+                }
+            }
+            if !visited.insert(parent) {
+                return Ancestry::Unknown;
+            }
             if parent == ancestor {
                 found = true;
             }
@@ -233,12 +246,44 @@ mod tests {
 
     #[test]
     fn a_cycle_is_unknown_and_does_not_loop() {
-        let tree = ProcessTree::new([node(10, 11), node(11, 10)]);
+        let mut a = node(10, 11);
+        a.creation_time = Some(1_000);
+        let mut b = node(11, 10);
+        b.creation_time = Some(1_000);
+        let tree = ProcessTree::new([a, b]);
         assert_eq!(tree.ancestry(10, 11), Ancestry::Unknown);
         assert_eq!(tree.ancestry(11, 10), Ancestry::Unknown);
         assert_eq!(tree.subtree_relation(10, 11), Ancestry::Unknown);
         assert_eq!(tree.subtree_relation(11, 10), Ancestry::Unknown);
         assert_eq!(tree.pids().collect::<Vec<_>>(), vec![10, 11]);
+    }
+
+    #[test]
+    fn a_reused_younger_parent_pid_stops_the_walk_without_a_false_cycle() {
+        // Process 10 (created at 100) was spawned by an exited parent whose PID
+        // 11 was later reused by a child of 10 (created at 200).
+        let old = ProcessNode {
+            pid: 10,
+            parent: 11,
+            image_name: Some("launcher.exe".into()),
+            creation_time: Some(100),
+        };
+        let younger_reused = ProcessNode {
+            pid: 11,
+            parent: 10,
+            image_name: Some("child.exe".into()),
+            creation_time: Some(200),
+        };
+        let unrelated_younger = ProcessNode {
+            pid: 20,
+            parent: 0,
+            image_name: Some("other.exe".into()),
+            creation_time: Some(300),
+        };
+        let tree = ProcessTree::new([old, younger_reused, unrelated_younger]);
+        assert_eq!(tree.ancestry(11, 10), Ancestry::Descendant);
+        assert_eq!(tree.ancestry(10, 11), Ancestry::Unrelated);
+        assert_eq!(tree.ancestry(10, 20), Ancestry::Unrelated);
     }
 
     #[test]

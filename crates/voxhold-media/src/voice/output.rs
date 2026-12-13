@@ -1,6 +1,7 @@
 //! Output-device state kept apart from the confirmed playout path.
 
 use super::*;
+use crate::mixer::PlayoutPhase;
 
 #[derive(Clone, Debug)]
 pub(super) struct SwitchResult {
@@ -128,6 +129,7 @@ pub(super) struct AdmFallbackOutcome {
 pub(super) fn apply_adm_fallback(
     audio: &dyn platform::AdmPlayout,
     selected: Option<&str>,
+    communications: bool,
 ) -> AdmFallbackOutcome {
     let (index, selected_id) = adm_fallback_output(
         selected,
@@ -136,8 +138,13 @@ pub(super) fn apply_adm_fallback(
     );
     if let Some(index) = index {
         if audio.adm_select(index) {
+            let was_running = audio.adm_running();
             audio.adm_set_playout(true);
-            if audio.adm_start() {
+            // In `webrtc-sys` `AdmProxy`, `set_adm_playout_enabled(true)`
+            // immediately starts `platform_adm_` inside `SwitchPlayoutMode()`
+            // when `playing_ == true`; calling `adm_start()` again would hit
+            // `InitPlayout()` on an already-playing core and fail.
+            if (!was_running && audio.adm_running()) || audio.adm_start() {
                 return AdmFallbackOutcome {
                     applied: selected_id,
                     started: true,
@@ -148,7 +155,7 @@ pub(super) fn apply_adm_fallback(
             }
         }
     }
-    let Some(default) = audio.adm_default() else {
+    let Some(default) = audio.adm_default(communications) else {
         audio.adm_set_playout(true);
         return AdmFallbackOutcome::default();
     };
@@ -156,10 +163,11 @@ pub(super) fn apply_adm_fallback(
         audio.adm_set_playout(true);
         return AdmFallbackOutcome::default();
     }
+    let was_running = audio.adm_running();
     audio.adm_set_playout(true);
     AdmFallbackOutcome {
         applied: None,
-        started: audio.adm_start(),
+        started: (!was_running && audio.adm_running()) || audio.adm_start(),
     }
 }
 
@@ -208,12 +216,68 @@ pub(super) fn platform_input_stalled(
 }
 
 impl Session {
+    fn migrate_default_endpoint(&mut self, input: bool, events: &Events) {
+        let communications = input || self.viewer.is_none();
+        let current = (self.default_endpoint)(input, communications);
+        let Some(next_guid) = current.filter(|guid| !guid.is_empty()) else {
+            return;
+        };
+        if input {
+            if self.active_default_input_guid.as_deref() == Some(next_guid.as_str()) {
+                return;
+            }
+            self.active_default_input_guid = Some(next_guid);
+            if self.mic.is_some() {
+                let _ = self.install_software_input(None, events);
+            } else if self.sender.is_some() && self.adm_calls_allowed() {
+                let _ = self.install_platform_input(None, events);
+            }
+        } else {
+            if self.active_default_output_guid.as_deref() == Some(next_guid.as_str()) {
+                return;
+            }
+            self.active_default_output_guid = Some(next_guid);
+            if self.software_playout_mode() {
+                let Some(playout) = &mut self.playout else {
+                    return;
+                };
+                if playout.reopen_default().is_ok() {
+                    self.playout_attempts.opened();
+                    self.last_playout_report = std::time::Instant::now();
+                    let mut stats = playout.stats();
+                    stats.phase = PlayoutPhase::Unstable;
+                    stats.reconnects = self.playout_reconnects;
+                    stats.blocks_written = 0;
+                    events.push(Event::Playout(self.path_report(stats)));
+                    events.push(Event::Output {
+                        applied: None,
+                        audible: true,
+                        working: true,
+                        error: None,
+                    });
+                }
+            } else if self.adm_calls_allowed() {
+                let outcome = self.apply_adm_output(None);
+                events.push(Event::Output {
+                    applied: outcome.applied,
+                    audible: outcome.started,
+                    working: outcome.started,
+                    error: None,
+                });
+            }
+        }
+    }
+
     /// A hot-unplugged device cannot be reported by WebRTC; poll the Core
-    /// Audio list once a second and fall back to the default path.
+    /// Audio list once a second (or immediately on `IMMNotificationClient`
+    /// generation change) and fall back or migrate default endpoints.
     pub(super) fn check_devices(&mut self, events: &Events) {
-        if self.device_check.elapsed() < Duration::from_secs(1) {
+        let gen_now = (self.default_endpoint_gen)();
+        let gen_changed = gen_now != self.endpoint_gen;
+        if !gen_changed && self.device_check.elapsed() < Duration::from_secs(1) {
             return;
         }
+        self.endpoint_gen = gen_now;
         self.device_check = std::time::Instant::now();
         for input in [true, false] {
             // A viewer session has no outgoing audio track. Its capture path
@@ -227,6 +291,7 @@ impl Session {
                 self.output.applied.as_deref()
             };
             let Some(id) = selected.filter(|id| !id.is_empty()) else {
+                self.migrate_default_endpoint(input, events);
                 continue;
             };
             if input && self.mic.is_some() {

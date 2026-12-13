@@ -406,3 +406,18 @@ fn window_capture_rejects_mixers_voxhold_and_parent_trees_containing_voxhold() {
         "browser parent process containing VoxHold in its subtree must be rejected"
     );
 }
+
+#[test]
+fn window_capture_fails_closed_when_target_or_local_pid_missing_from_tree() {
+    let tree_missing_target = ProcessTree::new([local_node()]);
+    assert!(
+        validate_window_capture_pid(100, &tree_missing_target, 999, Some("VoxHold.exe")).is_err(),
+        "missing target pid in ProcessTree must fail closed"
+    );
+
+    let tree_missing_local = ProcessTree::new([node(100, 0, Some("game.exe"), Some(10))]);
+    assert!(
+        validate_window_capture_pid(100, &tree_missing_local, 999, Some("VoxHold.exe")).is_err(),
+        "missing local VoxHold pid in ProcessTree must fail closed"
+    );
+}

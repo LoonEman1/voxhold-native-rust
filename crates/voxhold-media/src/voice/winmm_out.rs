@@ -96,7 +96,7 @@ unsafe extern "system" {
     fn CloseHandle(handle: usize) -> i32;
 }
 
-fn wait_millis(timeout: Duration) -> u32 {
+pub(super) fn wait_millis(timeout: Duration) -> u32 {
     ((timeout.as_nanos() + 999_999) / 1_000_000).min(u128::from(u32::MAX)) as u32
 }
 
@@ -248,6 +248,9 @@ pub(super) const OUTPUT_UNAVAILABLE: &str = "Выбранное устройст
 pub(super) struct ChosenOutput {
     pub(super) index: u32,
     pub(super) applied: Option<String>,
+    /// Core Audio endpoint GUID when the chosen device exposes one (`None` for
+    /// system default or legacy drivers without Core Audio endpoint IDs).
+    pub(super) endpoint: Option<String>,
 }
 
 /// Resolve a saved output preference against a device list. New preferences
@@ -263,6 +266,7 @@ pub(super) fn choose_output(
         return Ok(ChosenOutput {
             index: WAVE_MAPPER,
             applied: None,
+            endpoint: None,
         });
     };
     if let Some(device) = devices
@@ -272,6 +276,7 @@ pub(super) fn choose_output(
         return Ok(ChosenOutput {
             index: device.index,
             applied: Some(device.id()),
+            endpoint: device.endpoint.clone(),
         });
     }
     let name = match saved.split_once(':') {
@@ -290,6 +295,7 @@ pub(super) fn choose_output(
             return Ok(ChosenOutput {
                 index: device.index,
                 applied: Some(device.id()),
+                endpoint: device.endpoint.clone(),
             });
         }
         [] => {}
@@ -303,6 +309,7 @@ pub(super) fn choose_output(
         [device] => Ok(ChosenOutput {
             index: device.index,
             applied: Some(device.id()),
+            endpoint: device.endpoint.clone(),
         }),
         [] => Err(OUTPUT_UNAVAILABLE),
         _ => Err(OUTPUT_PREFIX_AMBIGUOUS),
@@ -321,6 +328,7 @@ pub(super) fn resolve_output(id: &str) -> Option<u32> {
 }
 
 pub(super) fn output_devices() -> Vec<OutputDevice> {
+    let friendly = crate::devices::friendly_names_map();
     let mut devices = Vec::new();
     for index in 0..unsafe { waveOutGetNumDevs() } {
         let mut caps: WaveOutCaps = unsafe { std::mem::zeroed() };
@@ -332,10 +340,17 @@ pub(super) fn output_devices() -> Vec<OutputDevice> {
                 .iter()
                 .position(|value| *value == 0)
                 .unwrap_or(caps.name.len());
+            let winmm_name = String::from_utf16_lossy(&caps.name[..end]);
+            let endpoint = crate::devices::output_endpoint_id(index);
+            let name = endpoint
+                .as_deref()
+                .and_then(|eid| friendly.get(eid))
+                .cloned()
+                .unwrap_or(winmm_name);
             devices.push(OutputDevice {
                 index,
-                name: String::from_utf16_lossy(&caps.name[..end]),
-                endpoint: crate::devices::output_endpoint_id(index),
+                name,
+                endpoint,
             });
         }
     }
@@ -360,8 +375,15 @@ pub(super) trait Sink: Send {
 
 /// Opens one sink. The playout keeps the factory so a resume/device switch uses
 /// the same implementation (the unit tests substitute a fake).
+#[cfg(test)]
 pub(super) type OpenSink = Box<dyn Fn(u32, u32) -> Result<Box<dyn Sink>, String> + Send + Sync>;
 
+/// Endpoint-aware sink opener used by production WASAPI + WinMM fallback.
+pub(super) type OpenEndpointSink =
+    Box<dyn Fn(Option<&str>, u32, u32) -> Result<Box<dyn Sink>, String> + Send + Sync>;
+
+#[cfg(test)]
+#[allow(dead_code)]
 pub(super) fn default_open(index: u32, rate: u32) -> Result<Box<dyn Sink>, String> {
     Ok(Box::new(WinOut::open(index, rate)?))
 }

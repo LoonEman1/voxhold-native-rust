@@ -118,6 +118,12 @@ pub(crate) fn validate_window_capture_pid(
     if pid == 0 {
         return Err("Процесс выбранного окна не определён.".into());
     }
+    if tree.node(pid).is_none() {
+        return Err("Процесс выбранного окна отсутствует в снимке процессов.".into());
+    }
+    if local_pid != 0 && tree.node(local_pid).is_none() {
+        return Err("Процесс Voxhold отсутствует в снимке процессов.".into());
+    }
     let local_image = local_image.map(image_name).filter(|name| !name.is_empty());
     let is_voxhold_pid = |candidate: u32| {
         (local_pid != 0 && candidate == local_pid)
@@ -156,11 +162,7 @@ pub(crate) fn validate_window_capture_pid(
             );
         }
     }
-    if local_pid != 0
-        && tree.node(pid).is_some()
-        && tree.node(local_pid).is_some()
-        && tree.subtree_relation(pid, local_pid) == Ancestry::Unknown
-    {
+    if local_pid != 0 && tree.subtree_relation(pid, local_pid) == Ancestry::Unknown {
         return Err(
             "Не удалось подтвердить изоляцию дерева процессов выбранного окна от Voxhold.".into(),
         );

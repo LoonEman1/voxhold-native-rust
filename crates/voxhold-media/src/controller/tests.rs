@@ -556,3 +556,42 @@ fn renegotiated_offer_mutes_tracks_dropped_from_owners() {
         "dropped track must be explicitly muted on renegotiation: {actions:?}"
     );
 }
+
+#[test]
+fn track_mids_prunes_dropped_renegotiated_and_departed_tracks() {
+    let mut controller = VoiceController::new(1, 2, Controls::default(), false);
+    controller.joined = true;
+    controller.participants = vec![Participant {
+        connection_id: "alice".into(),
+        user_id: 7,
+        channel_id: 2,
+        ..Participant::default()
+    }];
+    controller.owners.insert("0".into(), "alice".into());
+    controller.media_event(Event::Track {
+        track_id: "track-a".into(),
+        stream_id: None,
+        mid: Some("0".into()),
+    });
+    assert_eq!(controller.track_mids.len(), 1);
+
+    // Reassigning mid "0" to a newer track_id prunes the stale track_id.
+    controller.media_event(Event::Track {
+        track_id: "track-b".into(),
+        stream_id: None,
+        mid: Some("0".into()),
+    });
+    assert!(!controller.track_mids.contains_key("track-a"));
+    assert_eq!(
+        controller.track_mids.get("track-b").map(String::as_str),
+        Some("0")
+    );
+
+    // Participant leaving prunes their tracks and track_mids.
+    controller.on_signal(
+        "voice.participant_left",
+        &json!({"connection_id": "alice", "user_id": 7, "server_id": 1, "channel_id": 2}),
+    );
+    assert!(controller.tracks.is_empty());
+    assert!(controller.track_mids.is_empty());
+}

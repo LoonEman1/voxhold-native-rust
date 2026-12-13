@@ -33,8 +33,10 @@ use tokio_stream::StreamExt;
 
 use super::*;
 use crate::mixer::{BLOCK_SAMPLES, Bus, Mixer, PlayoutPhase, PlayoutStats, Source, SourcePool};
+#[cfg(test)]
+use winmm_out::OpenSink;
 use winmm_out::{
-    ChosenOutput, OpenSink, OutputDevice, Sink, SwitchFailure, WAVE_MAPPER, WakeSignal,
+    ChosenOutput, OpenEndpointSink, OutputDevice, Sink, SwitchFailure, WAVE_MAPPER, WakeSignal,
     choose_output, output_devices,
 };
 
@@ -369,6 +371,7 @@ pub(crate) fn adm_playout_ok(
 
 /// One bounded open attempt shared by resume and the sink-health tick. The
 /// test drives this exact function with a fake factory.
+#[cfg(test)]
 pub(crate) fn open_sink(
     open: &Arc<OpenSink>,
     device: Option<&str>,
@@ -376,6 +379,21 @@ pub(crate) fn open_sink(
     now: Instant,
 ) -> Result<Playout, FailureOutcome> {
     match Playout::start_with(device, open.clone()) {
+        Ok(playout) => {
+            recovery.opened();
+            Ok(playout)
+        }
+        Err(_) => Err(recovery.record_failure(now)),
+    }
+}
+
+pub(crate) fn open_sink_endpoint(
+    open: &Arc<OpenEndpointSink>,
+    device: Option<&str>,
+    recovery: &mut SinkRecovery,
+    now: Instant,
+) -> Result<Playout, FailureOutcome> {
+    match Playout::start_with_endpoint(device, Arc::new(output_devices), open.clone()) {
         Ok(playout) => {
             recovery.opened();
             Ok(playout)
@@ -392,7 +410,7 @@ pub(crate) struct Playout {
     metrics: Arc<Metrics>,
     state: StateSlot,
     tap: Tap,
-    open: Arc<OpenSink>,
+    open: Arc<OpenEndpointSink>,
     /// Generation of this mixer, used to tell a current attachment task from
     /// one bound to a replaced playout.
     serial: u64,
@@ -522,12 +540,25 @@ impl PlayoutClip {
     }
 }
 
+#[cfg(test)]
+fn adapt_open_sink(open: Arc<OpenSink>) -> Arc<OpenEndpointSink> {
+    Arc::new(Box::new(move |_endpoint, index, rate| open(index, rate)))
+}
+
 impl Playout {
+    /// Production constructor using WASAPI shared mode (`eCommunications`) with
+    /// WinMM fallback for legacy drivers.
+    pub(crate) fn start_production(device: Option<&str>) -> Result<Self, String> {
+        let open: Arc<OpenEndpointSink> = Arc::new(Box::new(super::wasapi_out::open_room_sink));
+        Self::start_with_endpoint(device, Arc::new(output_devices), open)
+    }
+
     /// Injectable constructor used by the recovery tests. A stale selected
     /// endpoint falls back to the Windows default so the room stays audible;
     /// the caller reports the applied choice through its normal output event.
+    #[cfg(test)]
     pub(crate) fn start_with(device: Option<&str>, open: Arc<OpenSink>) -> Result<Self, String> {
-        Self::start_with_list(device, Arc::new(output_devices), open)
+        Self::start_with_endpoint(device, Arc::new(output_devices), adapt_open_sink(open))
     }
 
     /// Test-only constructor with a fake device list, so a removed selection or
@@ -538,13 +569,13 @@ impl Playout {
         devices: Arc<DeviceList>,
         open: Arc<OpenSink>,
     ) -> Result<Self, String> {
-        Self::start_with_list(device, devices, open)
+        Self::start_with_endpoint(device, devices, adapt_open_sink(open))
     }
 
-    fn start_with_list(
+    pub(crate) fn start_with_endpoint(
         device: Option<&str>,
         devices: Arc<DeviceList>,
-        open: Arc<OpenSink>,
+        open: Arc<OpenEndpointSink>,
     ) -> Result<Self, String> {
         // A saved device that no longer resolves keeps the room audible on the
         // Windows default; the actual applied id is exposed to the caller so
@@ -555,11 +586,12 @@ impl Playout {
                 ChosenOutput {
                     index: WAVE_MAPPER,
                     applied: None,
+                    endpoint: None,
                 },
                 Some(reason),
             ),
         };
-        let sink = open(chosen.index, PLAYOUT_RATE)?;
+        let sink = open(chosen.endpoint.as_deref(), chosen.index, PLAYOUT_RATE)?;
         let (sender, receiver) = sync_channel(SOURCE_CHANNEL * 8);
         let metrics = Arc::new(Metrics::default());
         // A freshly opened sink is running until the thread proves otherwise;
@@ -659,7 +691,20 @@ impl Playout {
         device: Option<&str>,
     ) -> Result<Option<String>, SwitchFailure> {
         let chosen = choose_output(device, &(self.devices)()).map_err(SwitchFailure::Resolve)?;
-        let sink = (self.open)(chosen.index, PLAYOUT_RATE).map_err(SwitchFailure::Open)?;
+        let sink = (self.open)(chosen.endpoint.as_deref(), chosen.index, PLAYOUT_RATE)
+            .map_err(SwitchFailure::Open)?;
+        self.install_new_sink(sink, chosen.applied.clone());
+        Ok(chosen.applied)
+    }
+
+    /// Reopen the system default endpoint after a Windows default-device change.
+    pub(crate) fn reopen_default(&mut self) -> Result<(), SwitchFailure> {
+        let sink = (self.open)(None, WAVE_MAPPER, PLAYOUT_RATE).map_err(SwitchFailure::Open)?;
+        self.install_new_sink(sink, None);
+        Ok(())
+    }
+
+    fn install_new_sink(&mut self, sink: Box<dyn Sink>, applied: Option<String>) {
         let next_gen = self.sink_gen.saturating_add(1);
         self.controls.push(ControlMsg::Sink(next_gen, sink));
         self.wake.signal();
@@ -668,7 +713,7 @@ impl Playout {
         // swap is installed, so the old sink's writes and elapsed time can
         // never count toward the new proof.
         self.sink_gen = next_gen;
-        self.applied = chosen.applied.clone();
+        self.applied = applied;
         self.selection_error = None;
         if let Ok(mut stability) = self.stability.lock() {
             *stability = Stability {
@@ -676,7 +721,6 @@ impl Playout {
                 generation: next_gen,
             };
         }
-        Ok(chosen.applied)
     }
 
     pub(crate) fn set_state(&self, mut state: MixState) {
@@ -806,6 +850,7 @@ fn run(
     wake: Arc<WakeSignal>,
 ) {
     let _rt_guard = crate::rt_thread::ProAudioGuard::enter();
+    let _com_guard = super::wasapi_out::ComGuard::init();
     let mut mixer = Mixer::default();
     let mut pool = SourcePool::default();
     let mut block = vec![0_i16; BLOCK_SAMPLES];

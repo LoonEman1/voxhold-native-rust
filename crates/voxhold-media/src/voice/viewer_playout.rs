@@ -24,24 +24,25 @@ use libwebrtc::{
 use tokio::task::JoinHandle;
 use tokio_stream::StreamExt;
 
-use super::{
-    Events, Session,
-    platform::AdmPlayout,
-    winmm_out::{
-        ChosenOutput, OutputDevice, Sink, SwitchFailure, WAVE_MAPPER, WakeSignal, WinOut,
-        choose_output, output_devices, resolve_output,
-    },
+#[cfg(test)]
+use super::platform::AdmPlayout;
+use super::winmm_out::{
+    ChosenOutput, OutputDevice, Sink, SwitchFailure, WAVE_MAPPER, WakeSignal, choose_output,
+    output_devices,
 };
-use crate::{
-    Event,
-    viewer_audio::{StreamAudioConfig, ViewerAudioMode, ViewerAudioSlot},
-};
+use crate::viewer_audio::ViewerAudioSlot;
+#[cfg(test)]
+use crate::viewer_audio::{StreamAudioConfig, ViewerAudioMode};
 
 mod dsp;
 pub(crate) use dsp::VIEWER_BLOCK_SAMPLES;
 #[cfg(test)]
 pub(crate) use dsp::{RAMP_FRAMES, VIEWER_BLOCK_FRAMES, VIEWER_LIMIT_CEILING};
 use dsp::{ViewerDsp, ViewerOwner};
+mod runtime;
+pub(super) use runtime::ViewerAudioRuntime;
+#[cfg(test)]
+pub(crate) use runtime::apply_failure_policy;
 
 /// Viewer playout sample rate (48 kHz).
 pub(crate) const VIEWER_SAMPLE_RATE: u32 = 48_000;
@@ -54,16 +55,27 @@ const BLOCKED_WAIT: Duration = Duration::from_millis(50);
 const STALL_TIMEOUT: Duration = Duration::from_millis(1500);
 const TRACK_STATE_POLL: Duration = Duration::from_secs(1);
 
+#[cfg(test)]
 pub(crate) type OpenStereoSink =
     Box<dyn Fn(u32, u32, u16) -> Result<Box<dyn Sink>, String> + Send + Sync>;
+pub(crate) type OpenEndpointStereoSink =
+    Box<dyn Fn(Option<&str>, u32, u32, u16) -> Result<Box<dyn Sink>, String> + Send + Sync>;
 pub(super) type DeviceList = dyn Fn() -> Vec<OutputDevice> + Send + Sync;
 
-pub(crate) fn default_open_stereo(
+pub(crate) fn default_open_endpoint_stereo(
+    endpoint: Option<&str>,
     index: u32,
     rate: u32,
     channels: u16,
 ) -> Result<Box<dyn Sink>, String> {
-    Ok(Box::new(WinOut::open_channels(index, rate, channels)?))
+    super::wasapi_out::open_viewer_sink(endpoint, index, rate, channels)
+}
+
+#[cfg(test)]
+pub(super) fn adapt_open_stereo(open: Arc<OpenStereoSink>) -> Arc<OpenEndpointStereoSink> {
+    Arc::new(Box::new(move |_endpoint, index, rate, channels| {
+        open(index, rate, channels)
+    }))
 }
 
 enum Msg {
@@ -151,34 +163,19 @@ pub(crate) struct ViewerPlayout {
     sink_slot: Arc<Mutex<Option<Box<dyn Sink>>>>,
     clip: ViewerPlayoutClip,
     metrics: Arc<ViewerMetrics>,
-    open: Arc<OpenStereoSink>,
+    open: Arc<OpenEndpointStereoSink>,
     devices: Arc<DeviceList>,
     owner: ViewerOwner,
     stop: Arc<AtomicBool>,
     wake: Arc<WakeSignal>,
     thread: Option<std::thread::JoinHandle<()>>,
+    stability: Arc<Mutex<Instant>>,
     sink_gen: u64,
     applied: Option<String>,
     selection_error: Option<&'static str>,
 }
 
 impl ViewerPlayout {
-    pub(crate) fn start_with(
-        device: Option<&str>,
-        audio: ViewerAudioSlot,
-        open: Arc<OpenStereoSink>,
-    ) -> Result<Self, String> {
-        Self::start_with_list(device, audio, Arc::new(output_devices), open, false)
-    }
-
-    pub(crate) fn start_strict_with(
-        device: Option<&str>,
-        audio: ViewerAudioSlot,
-        open: Arc<OpenStereoSink>,
-    ) -> Result<Self, String> {
-        Self::start_with_list(device, audio, Arc::new(output_devices), open, true)
-    }
-
     #[cfg(test)]
     pub(crate) fn start_with_devices(
         device: Option<&str>,
@@ -187,14 +184,14 @@ impl ViewerPlayout {
         open: Arc<OpenStereoSink>,
         strict: bool,
     ) -> Result<Self, String> {
-        Self::start_with_list(device, audio, devices, open, strict)
+        Self::start_with_endpoint(device, audio, devices, adapt_open_stereo(open), strict)
     }
 
-    fn start_with_list(
+    pub(crate) fn start_with_endpoint(
         device: Option<&str>,
         audio: ViewerAudioSlot,
         devices: Arc<DeviceList>,
-        open: Arc<OpenStereoSink>,
+        open: Arc<OpenEndpointStereoSink>,
         strict: bool,
     ) -> Result<Self, String> {
         let (chosen, selection_error) = match choose_output(device, &devices()) {
@@ -203,22 +200,30 @@ impl ViewerPlayout {
                 ChosenOutput {
                     index: WAVE_MAPPER,
                     applied: None,
+                    endpoint: None,
                 },
                 Some(reason),
             ),
             Err(reason) => return Err(reason.to_owned()),
         };
-        let sink = open(chosen.index, VIEWER_SAMPLE_RATE, VIEWER_CHANNELS)?;
+        let sink = open(
+            chosen.endpoint.as_deref(),
+            chosen.index,
+            VIEWER_SAMPLE_RATE,
+            VIEWER_CHANNELS,
+        )?;
         let (sender, receiver) = sync_channel(VIEWER_QUEUE_FRAMES * 2);
         let metrics = Arc::new(ViewerMetrics::default());
         metrics.running.store(true, Ordering::Release);
         let owner = ViewerOwner::new();
         let stop = Arc::new(AtomicBool::new(false));
         let wake = Arc::new(WakeSignal::new());
+        let stability = Arc::new(Mutex::new(Instant::now()));
         let worker_metrics = metrics.clone();
         let worker_owner = owner.clone();
         let worker_stop = stop.clone();
         let worker_wake = wake.clone();
+        let worker_stability = stability.clone();
         let sink_slot: Arc<Mutex<Option<Box<dyn Sink>>>> = Arc::new(Mutex::new(None));
         let worker_sink_slot = sink_slot.clone();
         let thread = std::thread::Builder::new()
@@ -233,6 +238,7 @@ impl ViewerPlayout {
                     worker_stop,
                     worker_owner,
                     worker_wake,
+                    worker_stability,
                 )
             })
             .map_err(|error| format!("Не удалось запустить вывод звука трансляции: {error}"))?;
@@ -252,6 +258,7 @@ impl ViewerPlayout {
             stop,
             wake,
             thread: Some(thread),
+            stability,
             sink_gen: 1,
             applied: chosen.applied,
             selection_error,
@@ -274,6 +281,14 @@ impl ViewerPlayout {
         self.metrics.running.load(Ordering::Acquire)
     }
 
+    pub(crate) fn stable(&self, now: Instant) -> bool {
+        let Ok(since) = self.stability.lock() else {
+            return false;
+        };
+        now.duration_since(*since) >= super::playout::STABLE_AFTER
+            && self.metrics.written_blocks.load(Ordering::Acquire) >= super::playout::STABLE_BLOCKS
+    }
+
     #[cfg(test)]
     pub(crate) fn written_blocks(&self) -> u64 {
         self.metrics.written_blocks.load(Ordering::Acquire)
@@ -284,23 +299,43 @@ impl ViewerPlayout {
         self.wake.signal();
     }
 
-    /// Switch to another stereo WinMM endpoint without disturbing the peer.
+    /// Switch to another stereo endpoint without disturbing the peer.
     pub(crate) fn switch_sink(
         &mut self,
         device: Option<&str>,
     ) -> Result<Option<String>, SwitchFailure> {
         let chosen = choose_output(device, &(self.devices)()).map_err(SwitchFailure::Resolve)?;
-        let sink = (self.open)(chosen.index, VIEWER_SAMPLE_RATE, VIEWER_CHANNELS)
+        let sink = (self.open)(
+            chosen.endpoint.as_deref(),
+            chosen.index,
+            VIEWER_SAMPLE_RATE,
+            VIEWER_CHANNELS,
+        )
+        .map_err(SwitchFailure::Open)?;
+        self.install_new_sink(sink, chosen.applied.clone());
+        Ok(chosen.applied)
+    }
+
+    /// Reopen the Windows default endpoint after a default-device change.
+    pub(crate) fn reopen_default(&mut self) -> Result<(), SwitchFailure> {
+        let sink = (self.open)(None, WAVE_MAPPER, VIEWER_SAMPLE_RATE, VIEWER_CHANNELS)
             .map_err(SwitchFailure::Open)?;
+        self.install_new_sink(sink, None);
+        Ok(())
+    }
+
+    fn install_new_sink(&mut self, sink: Box<dyn Sink>, applied: Option<String>) {
         let next_gen = self.sink_gen.saturating_add(1);
         if let Ok(mut slot) = self.sink_slot.lock() {
             *slot = Some(sink);
         }
         self.wake.signal();
         self.sink_gen = next_gen;
-        self.applied = chosen.applied.clone();
+        self.applied = applied;
         self.selection_error = None;
-        Ok(chosen.applied)
+        if let Ok(mut since) = self.stability.lock() {
+            *since = Instant::now();
+        }
     }
 
     /// Synchronously revoke playback ownership and wait briefly (~100 ms max)
@@ -329,6 +364,7 @@ impl Drop for ViewerPlayout {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     mut sink: Box<dyn Sink>,
     receiver: Receiver<Msg>,
@@ -338,8 +374,10 @@ fn run(
     stop: Arc<AtomicBool>,
     owner: ViewerOwner,
     wake: Arc<WakeSignal>,
+    stability: Arc<Mutex<Instant>>,
 ) {
     let _rt_guard = crate::rt_thread::ProAudioGuard::enter();
+    let _com_guard = super::wasapi_out::ComGuard::init();
     let initial = audio.snapshot();
     let mut applied_revision = initial.revision;
     let mut dsp = ViewerDsp::new(initial.config);
@@ -356,6 +394,10 @@ fn run(
                 let mut old = std::mem::replace(&mut sink, next);
                 old.close();
                 stalled_since = None;
+                metrics.written_blocks.store(0, Ordering::Release);
+                if let Ok(mut since) = stability.lock() {
+                    *since = Instant::now();
+                }
             }
         }
         let mut disconnected = false;
@@ -430,516 +472,6 @@ fn run(
     }
     metrics.running.store(false, Ordering::Release);
     sink.close();
-}
-
-/// Outcome of the no-silent-jump policy when software playout is unavailable.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ViewerFallbackDecision {
-    pub(crate) mode: ViewerAudioMode,
-    pub(crate) applied_output: Option<String>,
-    pub(crate) adm_enabled: bool,
-    pub(crate) audible: bool,
-    pub(crate) working: bool,
-    pub(crate) track_enabled: bool,
-}
-
-/// Decide whether ADM 100% fallback is permitted or audio must remain silent.
-/// Never falls back to 100% ADM when `muted` or `percent != 100` unless
-/// `allow_adm_100` was explicitly set for the session.
-pub(crate) fn apply_failure_policy(
-    adm: Option<&dyn AdmPlayout>,
-    selected_output: Option<&str>,
-    config: StreamAudioConfig,
-) -> ViewerFallbackDecision {
-    if !config.can_fallback_to_adm() {
-        if let Some(adm) = adm {
-            adm.adm_set_playout(false);
-            if adm.adm_running() {
-                let _ = adm.adm_stop();
-            }
-        }
-        return ViewerFallbackDecision {
-            mode: ViewerAudioMode::MutedOnFailure,
-            applied_output: None,
-            adm_enabled: false,
-            audible: false,
-            working: false,
-            track_enabled: false,
-        };
-    }
-    let (applied_output, started) = match adm {
-        Some(adm) => {
-            let outcome = super::output::apply_adm_fallback(adm, selected_output);
-            (outcome.applied, outcome.started)
-        }
-        None => (None, false),
-    };
-    ViewerFallbackDecision {
-        mode: ViewerAudioMode::Adm100,
-        applied_output,
-        adm_enabled: true,
-        audible: started,
-        working: started,
-        track_enabled: !config.muted && config.percent > 0,
-    }
-}
-
-/// Session-owned state for the stream viewer's audio pipeline.
-pub(super) struct ViewerAudioRuntime {
-    pub(super) slot: ViewerAudioSlot,
-    pub(super) mode: ViewerAudioMode,
-    pub(super) reported: Option<(u64, ViewerAudioMode)>,
-    pub(super) playout: Option<ViewerPlayout>,
-    pub(super) open_sink: Arc<OpenStereoSink>,
-    pub(super) arrived: Arc<Mutex<Option<RtcAudioTrack>>>,
-    pub(super) track: Option<RtcAudioTrack>,
-    pub(super) task: Option<JoinHandle<()>>,
-}
-
-impl ViewerAudioRuntime {
-    pub(super) fn new(slot: ViewerAudioSlot) -> Self {
-        Self {
-            slot,
-            mode: ViewerAudioMode::Software,
-            reported: None,
-            playout: None,
-            open_sink: Arc::new(Box::new(default_open_stereo)),
-            arrived: Arc::new(Mutex::new(None)),
-            track: None,
-            task: None,
-        }
-    }
-}
-
-impl Drop for ViewerAudioRuntime {
-    fn drop(&mut self) {
-        if let Some(task) = self.task.take() {
-            task.abort();
-        }
-        if let Some(mut playout) = self.playout.take() {
-            playout.revoke_and_stop();
-        }
-    }
-}
-
-impl Session {
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn start_viewer(
-        servers: Vec<crate::IceServer>,
-        transport_policy: &str,
-        output: Option<String>,
-        events: &Arc<Events>,
-        capture: Arc<crate::voice::CaptureGate>,
-        track_notify: Arc<tokio::sync::Notify>,
-        video: Arc<crate::video::VideoStore>,
-        viewer_audio: ViewerAudioSlot,
-    ) -> Result<(Self, ViewerAudioRuntime), &'static str> {
-        let controls = crate::Controls {
-            output,
-            ..crate::Controls::default()
-        };
-        let mut rt = ViewerAudioRuntime::new(viewer_audio);
-        let mut session = Self::build(
-            servers,
-            transport_policy,
-            controls,
-            events,
-            capture,
-            track_notify,
-            Some((video, rt.arrived.clone())),
-        )?;
-        session.adopt_initial_viewer_playout(&mut rt);
-        Ok((session, rt))
-    }
-
-    fn viewer_adm_allowed(&self) -> bool {
-        #[cfg(test)]
-        {
-            !self.test_no_adm
-        }
-        #[cfg(not(test))]
-        {
-            true
-        }
-    }
-
-    fn viewer_adm(&self) -> &dyn AdmPlayout {
-        #[cfg(test)]
-        if let Some(adm) = &self.test_adm {
-            return adm.as_ref();
-        }
-        &self.audio
-    }
-
-    fn disable_viewer_adm(&self) {
-        if self.viewer_adm_allowed() {
-            let adm = self.viewer_adm();
-            adm.adm_set_playout(false);
-            if adm.adm_running() {
-                let _ = adm.adm_stop();
-            }
-        }
-    }
-
-    fn report_viewer_audio_mode(
-        &self,
-        rt: &mut ViewerAudioRuntime,
-        events: &Events,
-        revision: u64,
-        mode: ViewerAudioMode,
-    ) {
-        if rt.reported != Some((revision, mode)) {
-            rt.reported = Some((revision, mode));
-            events.push(Event::ViewerAudioMode { revision, mode });
-        }
-    }
-
-    fn sync_viewer_track_enabled(&self, rt: &ViewerAudioRuntime) {
-        let Some(track) = &rt.track else { return };
-        let enabled = match rt.mode {
-            ViewerAudioMode::Software => rt.playout.is_some(),
-            ViewerAudioMode::Adm100 => {
-                let cfg = rt.slot.config();
-                !cfg.muted && cfg.percent > 0
-            }
-            ViewerAudioMode::MutedOnFailure => false,
-        };
-        track.set_enabled(enabled);
-    }
-
-    fn attach_viewer_audio_track(&self, rt: &mut ViewerAudioRuntime) {
-        if let Some(task) = rt.task.take() {
-            task.abort();
-        }
-        let Some(track) = rt.track.clone() else {
-            return;
-        };
-        if let Some(playout) = &rt.playout {
-            track.set_enabled(true);
-            rt.task = Some(playout.clip().attach(track, self.runtime.clone()));
-        } else {
-            self.sync_viewer_track_enabled(rt);
-        }
-    }
-
-    fn install_viewer_playout(
-        &mut self,
-        rt: &mut ViewerAudioRuntime,
-        playout: ViewerPlayout,
-        events: &Events,
-        notice: Option<&'static str>,
-        initial: bool,
-    ) {
-        self.disable_viewer_adm();
-        let applied = playout.applied();
-        let selection_error = playout.selection_error();
-        rt.playout = Some(playout);
-        rt.mode = ViewerAudioMode::Software;
-        if initial {
-            self.output.request(applied.clone());
-        }
-        self.output.confirmed(applied.clone());
-        self.controls.output = applied.clone();
-        if initial {
-            if let Some(message) = selection_error {
-                events.push(Event::DeviceError { message });
-            }
-        } else {
-            self.attach_viewer_audio_track(rt);
-        }
-        events.push(Event::Output {
-            applied,
-            audible: true,
-            working: true,
-            error: notice.or(selection_error),
-        });
-        let revision = rt.slot.revision();
-        self.report_viewer_audio_mode(rt, events, revision, ViewerAudioMode::Software);
-    }
-
-    /// Initialize viewer stereo software playout or enforce the no-silent-jump policy if opening fails.
-    pub(super) fn adopt_initial_viewer_playout(&mut self, rt: &mut ViewerAudioRuntime) {
-        let events = self.events.clone();
-        let selected = self.controls.output.clone();
-        match ViewerPlayout::start_with(selected.as_deref(), rt.slot.clone(), rt.open_sink.clone())
-        {
-            Ok(playout) => self.install_viewer_playout(rt, playout, &events, None, true),
-            Err(_) => self.handle_viewer_playout_failure(
-                rt,
-                &events,
-                "Не удалось открыть программный вывод звука трансляции.",
-            ),
-        }
-    }
-
-    fn handle_viewer_playout_failure(
-        &mut self,
-        rt: &mut ViewerAudioRuntime,
-        events: &Events,
-        error_message: &'static str,
-    ) {
-        if let Some(task) = rt.task.take() {
-            task.abort();
-        }
-        if let Some(mut playout) = rt.playout.take() {
-            playout.revoke_and_stop();
-        }
-        let snap = rt.slot.snapshot();
-        let selected = self
-            .output
-            .selected
-            .clone()
-            .or_else(|| self.controls.output.clone());
-        let decision = {
-            let adm = self.viewer_adm_allowed().then(|| self.viewer_adm());
-            apply_failure_policy(adm, selected.as_deref(), snap.config)
-        };
-        rt.mode = decision.mode;
-        match decision.mode {
-            ViewerAudioMode::MutedOnFailure => {
-                self.output.failed();
-                self.output_index = None;
-                events.push(Event::Output {
-                    applied: None,
-                    audible: false,
-                    working: false,
-                    error: Some(error_message),
-                });
-            }
-            ViewerAudioMode::Adm100 => {
-                if decision.working {
-                    self.output.confirmed(decision.applied_output.clone());
-                    self.controls.output = decision.applied_output.clone();
-                } else {
-                    self.output.failed();
-                    self.output_index = None;
-                }
-                events.push(Event::Output {
-                    applied: decision.applied_output,
-                    audible: decision.audible,
-                    working: decision.working,
-                    error: (!decision.working).then_some(error_message),
-                });
-            }
-            ViewerAudioMode::Software => {}
-        }
-        self.sync_viewer_track_enabled(rt);
-        self.report_viewer_audio_mode(rt, events, snap.revision, decision.mode);
-    }
-
-    /// Apply a coalesced `ViewerAudioSlot` update without recreating the peer.
-    pub(super) fn apply_viewer_audio(&mut self, rt: &mut ViewerAudioRuntime, events: &Events) {
-        let snap = rt.slot.snapshot();
-        match rt.mode {
-            ViewerAudioMode::Software => {
-                if let Some(playout) = &rt.playout {
-                    playout.wake_config();
-                    self.report_viewer_audio_mode(
-                        rt,
-                        events,
-                        snap.revision,
-                        ViewerAudioMode::Software,
-                    );
-                } else {
-                    self.handle_viewer_playout_failure(
-                        rt,
-                        events,
-                        "Программный вывод звука трансляции недоступен.",
-                    );
-                }
-            }
-            ViewerAudioMode::Adm100 => {
-                if !snap.config.can_fallback_to_adm() {
-                    self.disable_viewer_adm();
-                    rt.mode = ViewerAudioMode::MutedOnFailure;
-                    self.output.failed();
-                    self.sync_viewer_track_enabled(rt);
-                    self.report_viewer_audio_mode(
-                        rt,
-                        events,
-                        snap.revision,
-                        ViewerAudioMode::MutedOnFailure,
-                    );
-                } else {
-                    self.sync_viewer_track_enabled(rt);
-                    self.report_viewer_audio_mode(
-                        rt,
-                        events,
-                        snap.revision,
-                        ViewerAudioMode::Adm100,
-                    );
-                }
-            }
-            ViewerAudioMode::MutedOnFailure => {
-                if snap.config.can_fallback_to_adm() {
-                    self.handle_viewer_playout_failure(
-                        rt,
-                        events,
-                        "Программный вывод звука трансляции недоступен.",
-                    );
-                } else {
-                    self.sync_viewer_track_enabled(rt);
-                    self.report_viewer_audio_mode(
-                        rt,
-                        events,
-                        snap.revision,
-                        ViewerAudioMode::MutedOnFailure,
-                    );
-                }
-            }
-        }
-    }
-
-    /// Attach a remote viewer audio track delivered on the WebRTC callback.
-    pub(super) fn pump_viewer_tracks(&self, rt: &mut ViewerAudioRuntime) {
-        let Some(track) = rt.arrived.lock().ok().and_then(|mut s| s.take()) else {
-            return;
-        };
-        rt.track = Some(track);
-        self.attach_viewer_audio_track(rt);
-    }
-
-    /// Periodic sink health check for the viewer playout thread.
-    pub(super) fn tick_viewer_playout(&mut self, rt: &mut ViewerAudioRuntime, events: &Events) {
-        if rt.mode == ViewerAudioMode::Software && rt.playout.as_ref().is_some_and(|p| !p.running())
-        {
-            self.handle_viewer_playout_failure(
-                rt,
-                events,
-                "Воспроизведение звука трансляции остановилось.",
-            );
-        }
-    }
-
-    /// Hot-unplug check for the viewer output device (1 Hz).
-    pub(super) fn check_viewer_devices(&mut self, rt: &mut ViewerAudioRuntime, events: &Events) {
-        if self.device_check.elapsed() < Duration::from_secs(1) {
-            return;
-        }
-        self.device_check = Instant::now();
-        let Some(id) = self.output.applied.clone().filter(|id| !id.is_empty()) else {
-            return;
-        };
-        match rt.mode {
-            ViewerAudioMode::Software if rt.playout.is_some() && resolve_output(&id).is_none() => {
-                self.switch_viewer_output(
-                    rt,
-                    None,
-                    events,
-                    Some("Устройство воспроизведения отключено, используется системное."),
-                );
-            }
-            ViewerAudioMode::Adm100 if self.audio.resolve(&id, false).is_none() => {
-                self.handle_viewer_playout_failure(
-                    rt,
-                    events,
-                    "Устройство воспроизведения отключено.",
-                );
-            }
-            _ => {}
-        }
-    }
-
-    /// Switch the viewer playout endpoint, recovering back to `Software` when in `Adm100` or `MutedOnFailure`.
-    pub(super) fn switch_viewer_output(
-        &mut self,
-        rt: &mut ViewerAudioRuntime,
-        output: Option<String>,
-        events: &Events,
-        unplug_notice: Option<&'static str>,
-    ) {
-        if rt.playout.is_some() && !self.output.needs_switch(&output) {
-            return;
-        }
-        self.output.request(output.clone());
-        self.controls.output = output.clone();
-        let target = output.as_deref().filter(|id| !id.is_empty());
-        if let Some(playout) = &mut rt.playout {
-            match playout.switch_sink(target) {
-                Ok(applied) => {
-                    self.output.confirmed(applied.clone());
-                    self.controls.output = applied.clone();
-                    events.push(Event::Output {
-                        applied,
-                        audible: true,
-                        working: true,
-                        error: unplug_notice,
-                    });
-                    let revision = rt.slot.revision();
-                    self.report_viewer_audio_mode(rt, events, revision, ViewerAudioMode::Software);
-                }
-                Err(err) => {
-                    let audible = playout.running();
-                    let applied = self.output.applied.clone();
-                    if audible {
-                        self.output.confirmed(applied.clone());
-                    } else {
-                        self.output.failed();
-                        self.output_index = None;
-                    }
-                    let reason = match err {
-                        SwitchFailure::Resolve(msg) => Some(msg),
-                        SwitchFailure::Open(_) => None,
-                    };
-                    let error = reason.or(Some(if audible {
-                        "Не удалось переключить устройство воспроизведения, прежнее работает."
-                    } else {
-                        "Не удалось переключить звук и восстановить прежнее устройство."
-                    }));
-                    events.push(Event::Output {
-                        applied,
-                        audible,
-                        working: audible,
-                        error,
-                    });
-                }
-            }
-            return;
-        }
-        match ViewerPlayout::start_strict_with(target, rt.slot.clone(), rt.open_sink.clone()) {
-            Ok(playout) => self.install_viewer_playout(rt, playout, events, unplug_notice, false),
-            Err(_) => self.handle_viewer_playout_failure(
-                rt,
-                events,
-                unplug_notice.unwrap_or("Не удалось переключить устройство воспроизведения."),
-            ),
-        }
-    }
-
-    /// Legacy `Command::ViewOutput` path for non-viewer sessions.
-    pub(super) fn apply_legacy_view_output(&mut self, output: Option<String>, events: &Events) {
-        if !self.output.needs_switch(&output) {
-            return;
-        }
-        self.output.request(output.clone());
-        self.controls.output = output.clone();
-        let result = match &output {
-            Some(id) if !id.is_empty() => self.switch_device(id, false, events),
-            _ => self.switch_device("", false, events),
-        };
-        if result.switched || result.audible {
-            self.output.confirmed(result.applied.clone());
-        } else {
-            self.output.failed();
-            self.output_index = None;
-        }
-        if result.switched {
-            self.controls.output = result.applied.clone();
-        }
-        let error = (!result.switched).then(|| {
-            result.reason.unwrap_or(if result.audible {
-                "Не удалось переключить устройство воспроизведения, прежнее работает."
-            } else {
-                "Не удалось переключить звук и восстановить прежнее устройство."
-            })
-        });
-        events.push(Event::Output {
-            applied: result.applied,
-            audible: result.audible,
-            working: result.switched || result.audible,
-            error,
-        });
-    }
 }
 
 #[cfg(test)]

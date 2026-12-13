@@ -160,6 +160,7 @@ fn label(name: &[u16]) -> String {
 }
 
 pub(super) fn list() -> Vec<DeviceInfo> {
+    let friendly = crate::devices::friendly_names_map();
     let mut devices = Vec::new();
     unsafe {
         for index in 0..waveInGetNumDevs() {
@@ -170,10 +171,17 @@ pub(super) fn list() -> Vec<DeviceInfo> {
                 std::mem::size_of::<WaveInCaps>() as u32,
             ) == 0
             {
+                let winmm_name = label(&caps.name);
+                let endpoint = crate::devices::endpoint_id(index);
+                let name = endpoint
+                    .as_deref()
+                    .and_then(|eid| friendly.get(eid))
+                    .cloned()
+                    .unwrap_or(winmm_name);
                 devices.push(DeviceInfo {
                     index,
-                    name: label(&caps.name),
-                    endpoint: crate::devices::endpoint_id(index),
+                    name,
+                    endpoint,
                     legacy_interface: crate::devices::legacy_interface_id(index),
                 });
             }
@@ -275,10 +283,16 @@ fn actual_device(handle: usize) -> Option<DeviceInfo> {
     {
         return None;
     }
+    let winmm_name = label(&caps.name);
+    let endpoint = crate::devices::endpoint_id(index);
+    let name = endpoint
+        .as_deref()
+        .and_then(crate::devices::endpoint_name)
+        .unwrap_or(winmm_name);
     Some(DeviceInfo {
         index,
-        name: label(&caps.name),
-        endpoint: crate::devices::endpoint_id(index),
+        name,
+        endpoint,
         legacy_interface: crate::devices::legacy_interface_id(index),
     })
 }
@@ -317,7 +331,21 @@ unsafe impl Send for WinIn {}
 
 impl WinIn {
     pub fn open(input: Option<&str>) -> Result<Self, String> {
-        let chosen = choose_device(input, &list())?;
+        let devices = list();
+        if input.is_none_or(str::is_empty) {
+            if let Some(comm_guid) = crate::devices::default_endpoint_guid(true, true) {
+                if let Ok(chosen) = choose_device(Some(&comm_guid), &devices) {
+                    if let Ok(opened) = Self::open_chosen(chosen) {
+                        return Ok(opened);
+                    }
+                }
+            }
+        }
+        let chosen = choose_device(input, &devices)?;
+        Self::open_chosen(chosen)
+    }
+
+    fn open_chosen(chosen: Chosen) -> Result<Self, String> {
         let format = WaveFormatEx {
             format_tag: WAVE_FORMAT_PCM,
             channels: super::CHANNELS as u16,
@@ -490,13 +518,17 @@ impl WinIn {
         true
     }
 
-    fn close_event(&mut self) {
+    fn close_wait_timer(&mut self) {
         if self.wait_timer != 0 {
             unsafe {
                 let _ = CloseHandle(self.wait_timer);
             }
             self.wait_timer = 0;
         }
+    }
+
+    fn close_event(&mut self) {
+        self.close_wait_timer();
         if self.event == 0 {
             return;
         }
@@ -580,6 +612,9 @@ impl WinIn {
     }
 
     fn close_device(&mut self) {
+        // `winmm.dll` never owns `self.wait_timer`, so close it unconditionally
+        // even if `waveInReset` or `waveInClose` fails.
+        self.close_wait_timer();
         if self.handle == 0 {
             self.close_event();
             return;
@@ -633,6 +668,7 @@ impl WinIn {
 impl Drop for WinIn {
     fn drop(&mut self) {
         self.close();
+        self.close_wait_timer();
         if self.handle != 0 {
             // The driver still owns the headers/PCM. Leaking them is the only
             // safe option; freeing now would be a use-after-free in winmm.

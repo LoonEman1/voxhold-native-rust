@@ -344,7 +344,6 @@ pub(crate) fn apply_staged_with_hooks(
                     Ok(())
                 }
             };
-            let _ = fsutil::remove_dir_with_timeout(staged_app, STAGING_CLEANUP_TIMEOUT);
             match rollback {
                 Ok(()) => Err(error),
                 Err(rollback_error) => Err(UpdateError::Apply(format!(
@@ -562,6 +561,7 @@ fn finish_success(
     // leave the handshake and the previous state for the next recovery run
     // instead of rolling back a working installation.
     state::save(&completed)?;
+    update_inno_display_version(target_dir, &applied.version);
     let backup_removed =
         fsutil::remove_dir_with_timeout(&completed.backup_dir, BACKUP_CLEANUP_TIMEOUT).is_ok();
     if backup_removed {
@@ -570,6 +570,85 @@ fn finish_success(
     let _ = fsutil::remove_dir_with_timeout(staged_app, STAGING_CLEANUP_TIMEOUT);
     Ok(ApplyOutcome { backup_removed })
 }
+
+/// Best-effort update of the Inno Setup uninstall `DisplayVersion` value when
+/// Voxhold was installed via Inno Setup and `InstallLocation` matches `target_dir`.
+#[cfg(windows)]
+pub fn update_inno_display_version(target_dir: &Path, new_version: &str) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegGetValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
+        KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, RRF_RT_REG_SZ,
+    };
+
+    const SUBKEY: &str =
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{6C2A9D54-9B1E-4C6B-8F2B-5C7E0B3F1A21}_is1";
+
+    fn wide(value: &str) -> Vec<u16> {
+        OsStr::new(value)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    let subkey = wide(SUBKEY);
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            0,
+            KEY_QUERY_VALUE | KEY_SET_VALUE,
+            &mut hkey,
+        )
+    };
+    if status != ERROR_SUCCESS || hkey.is_null() {
+        return;
+    }
+
+    let install_name = wide("InstallLocation");
+    let mut buf = [0u16; 1024];
+    let mut bytes = (buf.len() * std::mem::size_of::<u16>()) as u32;
+    let query = unsafe {
+        RegGetValueW(
+            hkey,
+            std::ptr::null(),
+            install_name.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if query == ERROR_SUCCESS {
+        let len = buf.iter().position(|u| *u == 0).unwrap_or(buf.len());
+        let location = String::from_utf16_lossy(&buf[..len]);
+        let trimmed = location.trim().trim_end_matches(['\\', '/']);
+        if !trimmed.is_empty() && crate::stage::paths_equal(Path::new(trimmed), target_dir) {
+            let value_name = wide("DisplayVersion");
+            let value_data = wide(new_version);
+            let data_bytes = (value_data.len() * std::mem::size_of::<u16>()) as u32;
+            unsafe {
+                RegSetValueExW(
+                    hkey,
+                    value_name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    value_data.as_ptr().cast(),
+                    data_bytes,
+                );
+            }
+        }
+    }
+    unsafe {
+        RegCloseKey(hkey);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn update_inno_display_version(_target_dir: &Path, _new_version: &str) {}
 
 fn choose_backup_path(target_dir: &Path, operation_id: &str) -> PathBuf {
     let canonical = state::backup_path(target_dir);

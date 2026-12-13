@@ -2,7 +2,8 @@
 //!
 //! A staged update is never written into the installation directory. It is
 //! prepared in its own directory, verified, unpacked into `app/` and marked
-//! with `ready.json`. Any failure removes the whole staging directory.
+//! with `ready.json`. Partial `.part` downloads are preserved across transient
+//! network errors so `Range` resumption works across attempts.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,14 +13,24 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 
+use crate::delta_v2;
 use crate::download::{download, CancelToken, DownloadRequest, ProgressFn, SIZE_MARGIN};
 use crate::error::{Result, UpdateError};
-use crate::manifest::{Offer, VerifiedManifest, WindowsVersion};
+use crate::manifest::{DeltaV2Entry, ManifestV2, Offer, VerifiedManifest, WindowsVersion};
 use crate::package::{self, PackageIndex, PackedPackage};
+
+#[path = "stage_proof.rs"]
+mod stage_proof;
+
+pub use stage_proof::{
+    cleanup_after_install, cleanup_after_install_payload, cleanup_legacy_layout, cleanup_stale,
+    cleanup_stale_keeping, cleanup_version, read_staged_metadata, verify_staged_proof,
+    verify_staged_proof_with,
+};
 
 /// Marker written after a successful stage.
 pub const READY_FILE: &str = "ready.json";
-/// Exact signed `latest.json` bytes kept next to the staged package.
+/// Exact signed `latest.json` / `latest-v2.json` bytes kept next to the staged package.
 pub const MANIFEST_FILE: &str = "manifest.json";
 /// Detached signature kept next to the staged package.
 pub const SIGNATURE_FILE: &str = "manifest.sig";
@@ -27,32 +38,19 @@ pub const SIGNATURE_FILE: &str = "manifest.sig";
 pub const APPLY_LOG: &str = "apply.log";
 /// Downloaded or reconstructed full package.
 pub const PACKAGE_FILE: &str = "package.zip";
-/// Downloaded delta package.
+/// Downloaded delta or v2 patch bundle.
 pub const DELTA_FILE: &str = "delta.zip";
 /// Unpacked next version.
 pub const APP_DIR: &str = "app";
+/// Notes snapshot for the currently installed version inside `updates_root/<install-id>/`.
+pub const LAST_INSTALLED_NOTES_FILE: &str = "last-installed-notes.json";
 /// Marker written while this process owns the staging directory.
-///
-/// It carries `{pid, created_at}`. `cleanup_stale*` skips a version directory
-/// that contains it, so a second process of the same installation cannot delete
-/// an active download. A PID alone is not enough: Windows reuses process ids,
-/// so a claim older than [`ACTIVE_MAX_AGE`] is stale even when the id is alive
-/// again. The marker is removed once `ready.json` exists.
 pub const ACTIVE_FILE: &str = "downloading.lock";
 /// Age after which a `downloading.lock` claim is stale regardless of its PID.
-///
-/// A download that runs longer than this is already beyond every timeout in
-/// the update layer; treating the directory as abandoned recovers from a crash
-/// and from a reused PID.
 pub const ACTIVE_MAX_AGE: Duration = Duration::from_secs(6 * 60 * 60);
-/// A staging directory is assembled as `<version>.staging-<pid>` and renamed
-/// into place after its owner marker exists. Cleanup leaves such a directory
-/// alone while it is younger than this grace window, so the short creation
-/// race cannot delete a download that has not written its marker yet.
+/// Grace window for `<version>.staging-<pid>` temporary directories.
 pub const STAGING_GRACE: Duration = Duration::from_secs(5);
-/// Suffix of the temporary directory name used by [`begin_staging`].
 const STAGING_TEMP_MARKER: &str = ".staging-";
-/// Distinguishes two staging attempts of the same process.
 static STAGING_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 /// Number of download attempts: the first try plus one retry.
 pub const DOWNLOAD_ATTEMPTS: u32 = 2;
@@ -80,6 +78,8 @@ pub enum StageMethod {
     Delta,
     Full,
     FullFallback,
+    #[serde(rename = "patch-v2")]
+    PatchV2,
 }
 
 /// Contents of `ready.json`.
@@ -93,11 +93,8 @@ pub struct ReadyMarker {
     pub method: StageMethod,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub fallback_reason: Option<String>,
-    /// SHA-256 of `manifest.json`. Empty in a marker written before signed
-    /// proofs were stored; such a marker is not installable.
     #[serde(default)]
     pub manifest_sha256: String,
-    /// Base64 detached signature over `manifest.json`.
     #[serde(default)]
     pub manifest_signature: String,
 }
@@ -110,9 +107,17 @@ pub struct StagedUpdate {
     pub staging_dir: PathBuf,
     pub app_dir: PathBuf,
     pub package_sha256: String,
-    /// `true` when the staging directory carries a signed manifest proof.
-    /// A marker without proof may be shown but is never installed.
     pub verified: bool,
+}
+
+/// Release notes and size metadata read from a staged directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedMetadata {
+    pub version: Version,
+    pub published_at: String,
+    pub notes: String,
+    pub full_size: u64,
+    pub method: StageMethod,
 }
 
 /// Result of a staging attempt.
@@ -124,15 +129,9 @@ pub enum StageOutcome {
 }
 
 /// Visible phase of a staging attempt.
-///
-/// The UI must not guess the phase from byte counters: a failed delta restarts
-/// the whole download, so a full package can begin after the first progress
-/// callback already reached its total. Staging reports every transition here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StagePhase {
-    /// A package body is being downloaded; `total` is its expected size.
     Downloading { total: u64 },
-    /// The body is on disk and is being hashed, verified and unpacked.
     Preparing,
 }
 
@@ -140,9 +139,6 @@ pub enum StagePhase {
 pub type PhaseFn = Arc<dyn Fn(StagePhase) + Send + Sync>;
 
 /// Input for [`stage_update`].
-///
-/// `manifest` is a [`VerifiedManifest`]: staging accepts only a document whose
-/// detached signature has already been checked.
 pub struct StageRequest<'a> {
     pub manifest: &'a VerifiedManifest,
     pub channel: &'a str,
@@ -152,8 +148,9 @@ pub struct StageRequest<'a> {
     pub updates_root: &'a Path,
     pub cancel: CancelToken,
     pub progress: Option<ProgressFn>,
-    /// Reported before every download and once its body is complete.
     pub phase: Option<PhaseFn>,
+    /// Optional live-updatable byte-rate cap in bytes/sec (`0` = unthrottled).
+    pub max_bytes_per_sec: Option<Arc<AtomicU64>>,
 }
 
 fn report_phase(request: &StageRequest<'_>, phase: StagePhase) {
@@ -162,12 +159,6 @@ fn report_phase(request: &StageRequest<'_>, phase: StagePhase) {
     }
 }
 
-/// Stop between stages, not only inside the download loop.
-///
-/// The UI can cancel while a finished body is hashed or unpacked. The blocking
-/// unpack cannot be interrupted, so the check runs before it and once more
-/// after it; either way the staging directory is removed and no update is
-/// offered.
 fn check_cancelled(request: &StageRequest<'_>) -> Result<()> {
     if request.cancel.is_cancelled() {
         Err(UpdateError::Cancelled)
@@ -177,10 +168,6 @@ fn check_cancelled(request: &StageRequest<'_>) -> Result<()> {
 }
 
 /// Default updates root for this user.
-///
-/// The directory is per-user and never a shared temporary directory. Without
-/// `LOCALAPPDATA` (Windows) or a usable cache/home directory elsewhere the
-/// function returns [`UpdateError::InvalidArgument`] instead of falling back.
 pub fn updates_root() -> Result<PathBuf> {
     #[cfg(windows)]
     {
@@ -214,10 +201,6 @@ fn updates_root_from_base(base: Option<&std::ffi::OsStr>) -> Result<PathBuf> {
 }
 
 /// Stable per-installation key.
-///
-/// Two portable copies under the same Windows user share `%LOCALAPPDATA%`.
-/// Binding staging to the canonical install path keeps their preparations (and
-/// the helper's cleanup) apart.
 pub fn installation_id(install_dir: &Path) -> String {
     let canonical =
         std::fs::canonicalize(install_dir).unwrap_or_else(|_| install_dir.to_path_buf());
@@ -244,12 +227,6 @@ pub fn read_ready(staging: &Path) -> Result<ReadyMarker> {
 }
 
 /// Whether another process is currently downloading into `staging`.
-///
-/// The marker carries the owner's PID and creation time. A claim is stale when
-/// it is older than [`ACTIVE_MAX_AGE`] or its process is gone, so a crashed
-/// download and a reused PID cannot block a retry forever. A marker that
-/// cannot be read or parsed is treated as active: cleanup never deletes a
-/// claim it does not understand. A missing marker is not a claim.
 pub fn staging_is_active(staging: &Path) -> bool {
     let marker = staging.join(ACTIVE_FILE);
     match std::fs::read_to_string(&marker) {
@@ -259,15 +236,11 @@ pub fn staging_is_active(staging: &Path) -> bool {
     }
 }
 
-/// Interpret a claim body: the current JSON form or a legacy plain PID.
 fn claim_is_active(text: &str) -> bool {
     let text = text.trim();
     if text.is_empty() {
-        // An empty claim is unreadable in effect: never clean it up.
         return true;
     }
-    // Legacy markers before `created_at` carried only the PID. Such a claim
-    // has no age, so only the process check can release it.
     if let Ok(pid) = text.parse::<u32>() {
         return process_alive(pid);
     }
@@ -294,8 +267,11 @@ fn process_alive(pid: u32) -> bool {
     unsafe {
         let handle = OpenProcess(SYNCHRONIZE, 0, pid);
         if handle.is_null() {
-            // No process with this id (or no access): the claim is stale.
-            return false;
+            // ERROR_ACCESS_DENIED (5) means a protected/elevated process is alive.
+            let code = std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or_default();
+            return code == 5;
         }
         let wait = WaitForSingleObject(handle, 0);
         CloseHandle(handle);
@@ -303,36 +279,19 @@ fn process_alive(pid: u32) -> bool {
     }
 }
 
-/// Outside Windows the client is not shipped; keeping an unclear claim is the
-/// safe choice for the shared library tests.
 #[cfg(not(windows))]
 fn process_alive(_pid: u32) -> bool {
     true
 }
 
-/// Whether cleanup must leave the directory alone.
-///
-/// The claim protects an unfinished download. If `ready.json` already exists,
-/// the package is complete and an owner that crashed between the rename and
-/// the marker removal must not leak the directory forever.
-fn cleanup_protected(staging: &Path) -> bool {
+pub(crate) fn cleanup_protected(staging: &Path) -> bool {
     staging_is_active(staging) && !staging.join(READY_FILE).is_file()
 }
 
-/// Whether a directory is a staging tree that is still being assembled.
-///
-/// `begin_staging` creates the tree under a temporary name, writes the claim
-/// and only then renames it to the version name. A cleanup that runs in the
-/// short window before the rename sees the temporary name; it must not remove
-/// it while it is fresh.
-fn staging_temp_young(name: &str, path: &Path) -> bool {
+pub(crate) fn staging_temp_young(name: &str, path: &Path) -> bool {
     name.contains(STAGING_TEMP_MARKER) && modified_within(path, STAGING_GRACE)
 }
 
-/// Whether the directory was modified less than `window` ago.
-///
-/// A metadata or clock failure is handled conservatively: a tree is treated as
-/// fresh when its age cannot be established.
 fn modified_within(path: &Path, window: Duration) -> bool {
     let Ok(modified) = std::fs::metadata(path).and_then(|metadata| metadata.modified()) else {
         return false;
@@ -343,14 +302,9 @@ fn modified_within(path: &Path, window: Duration) -> bool {
         .unwrap_or(true)
 }
 
-/// Create the staging directory and claim it for this process.
-///
-/// The tree is built under `<version>.staging-<pid>` with the claim already in
-/// place and renamed to its final name atomically. Cleanup therefore never
-/// sees the final directory without a marker, and the temporary tree is
-/// skipped by [`cleanup_stale_keeping`] while it is younger than
-/// [`STAGING_GRACE`].
-fn begin_staging(staging: &Path) -> Result<()> {
+/// Create the staging directory, claim it for this process, and preserve any
+/// valid non-empty `.part` / `.part.meta` files from a prior interrupted attempt.
+fn begin_staging(staging: &Path, preserve_parts: bool) -> Result<()> {
     let parent = staging.parent().ok_or_else(|| {
         UpdateError::InvalidArgument(format!("staging path {} has no parent", staging.display()))
     })?;
@@ -378,13 +332,21 @@ fn begin_staging(staging: &Path) -> Result<()> {
         let _ = std::fs::remove_dir_all(&temporary);
         return Err(UpdateError::io(&marker_path, error));
     }
+
+    if staging.exists() {
+        if preserve_parts {
+            move_non_empty_parts(staging, &temporary);
+        }
+        if let Err(error) = std::fs::remove_dir_all(staging) {
+            let _ = std::fs::remove_dir_all(&temporary);
+            return Err(UpdateError::io(staging, error));
+        }
+    }
+
     match std::fs::rename(&temporary, staging) {
         Ok(()) => Ok(()),
         Err(error) => {
             let _ = std::fs::remove_dir_all(&temporary);
-            // Another process may have completed the same directory between
-            // our existence check and the rename. Do not let the caller clean
-            // a tree this process never created.
             if staging.exists() {
                 Err(UpdateError::AlreadyDownloading(staging.to_path_buf()))
             } else {
@@ -394,14 +356,58 @@ fn begin_staging(staging: &Path) -> Result<()> {
     }
 }
 
+fn move_non_empty_parts(from_dir: &Path, to_dir: &Path) {
+    for base_name in [PACKAGE_FILE, DELTA_FILE] {
+        let part = crate::download::part_path(&from_dir.join(base_name));
+        let meta = crate::download::part_meta_path(&from_dir.join(base_name));
+        let non_empty = std::fs::metadata(&part)
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false);
+        if non_empty && meta.is_file() {
+            let _ = std::fs::rename(&part, crate::download::part_path(&to_dir.join(base_name)));
+            let _ = std::fs::rename(
+                &meta,
+                crate::download::part_meta_path(&to_dir.join(base_name)),
+            );
+        }
+    }
+}
+
+fn has_non_empty_parts(staging: &Path) -> bool {
+    [PACKAGE_FILE, DELTA_FILE].iter().any(|base_name| {
+        let part = crate::download::part_path(&staging.join(base_name));
+        std::fs::metadata(&part)
+            .map(|m| m.is_file() && m.len() > 0)
+            .unwrap_or(false)
+    })
+}
+
 /// Stage an update for the next start or an explicit install command.
 pub async fn stage_update(request: StageRequest<'_>) -> StageOutcome {
     match stage_inner(&request).await {
         Ok(Some(staged)) => StageOutcome::Ready(staged),
         Ok(None) => StageOutcome::UpToDate,
-        // The directory belongs to another process; deleting it here would
-        // destroy a download this process never started.
         Err(error @ UpdateError::AlreadyDownloading(_)) => StageOutcome::Failed(error),
+        Err(error @ UpdateError::Network(_)) => {
+            let staging = staging_dir(
+                request.updates_root,
+                request.install_dir,
+                &Version::parse(&request.manifest.version)
+                    .unwrap_or_else(|_| Version::new(0, 0, 0)),
+            );
+            if has_non_empty_parts(&staging) {
+                // Release the owner lock so the next attempt can resume `.part` via `Range`.
+                let _ = tokio::fs::remove_file(staging.join(ACTIVE_FILE)).await;
+            } else {
+                let _ = cleanup_version(
+                    request.updates_root,
+                    request.install_dir,
+                    &request.manifest.version,
+                )
+                .await;
+            }
+            StageOutcome::Failed(error)
+        }
         Err(error) => {
             let _ = cleanup_version(
                 request.updates_root,
@@ -426,32 +432,39 @@ async fn stage_inner(request: &StageRequest<'_>) -> Result<Option<StagedUpdate>>
 
     let version = candidate;
     let staging = staging_dir(request.updates_root, request.install_dir, &version);
-    if staging.exists() {
-        // A directory claimed by another process is never removed: the second
-        // client may be mid-download. The UI already refuses to start a
-        // download without the per-installation mutex.
-        if staging_is_active(&staging) {
-            return Err(UpdateError::AlreadyDownloading(staging));
-        }
-        tokio::fs::remove_dir_all(&staging)
-            .await
-            .map_err(|error| UpdateError::io(&staging, error))?;
+    if staging.exists() && staging_is_active(&staging) {
+        return Err(UpdateError::AlreadyDownloading(staging));
     }
-    begin_staging(&staging)?;
-
+    begin_staging(&staging, true)?;
     check_cancelled(request)?;
-    let base = base_package(request).await;
+
     let mut delta_reason = None;
-    if let Some((base, delta)) = base {
+    if let Some(v2) = request.manifest.v2() {
+        if let Some(delta_v2) = select_verified_v2_delta(request, v2).await {
+            match stage_patch_v2(request, &staging, v2, &delta_v2).await {
+                Ok(()) => {
+                    return ready(request, version, staging, StageMethod::PatchV2, None).map(Some);
+                }
+                Err(error @ (UpdateError::Cancelled | UpdateError::Network(_))) => {
+                    return Err(error);
+                }
+                Err(error) => {
+                    delta_reason = Some(format!("{}: {error}", error.code()));
+                    begin_staging(&staging, false)?;
+                }
+            }
+        }
+    } else if let Some((base, delta)) = base_package(request).await {
         match stage_delta(request, &staging, base, delta).await {
             Ok(()) => {
                 return ready(request, version, staging, StageMethod::Delta, None).map(Some);
             }
-            Err(UpdateError::Cancelled) => return Err(UpdateError::Cancelled),
+            Err(error @ (UpdateError::Cancelled | UpdateError::Network(_))) => {
+                return Err(error);
+            }
             Err(error) => {
                 delta_reason = Some(format!("{}: {error}", error.code()));
-                let _ = tokio::fs::remove_dir_all(&staging).await;
-                begin_staging(&staging)?;
+                begin_staging(&staging, false)?;
             }
         }
     }
@@ -465,10 +478,84 @@ async fn stage_inner(request: &StageRequest<'_>) -> Result<Option<StagedUpdate>>
     ready(request, version, staging, method, delta_reason).map(Some)
 }
 
+async fn select_verified_v2_delta(
+    request: &StageRequest<'_>,
+    v2: &ManifestV2,
+) -> Option<DeltaV2Entry> {
+    let installed = request.installed?;
+    let installed_ver = Version::parse(&installed.version).ok()?;
+    let from_files_sha = package::canonical_hash(&installed.files);
+    let delta = v2.select_delta(&installed_ver, &from_files_sha)?.clone();
+    let install_dir = request.install_dir.to_path_buf();
+    let index = installed.clone();
+    let ok = tokio::task::spawn_blocking(move || {
+        delta_v2::verify_installed_files_on_disk(&install_dir, &index)
+    })
+    .await
+    .ok()?;
+    ok.then_some(delta)
+}
+
+async fn stage_patch_v2(
+    request: &StageRequest<'_>,
+    staging: &Path,
+    v2: &ManifestV2,
+    delta: &DeltaV2Entry,
+) -> Result<()> {
+    let delta_path = staging.join(DELTA_FILE);
+    let mut attempt = 1;
+    report_phase(request, StagePhase::Downloading { total: delta.size });
+    let outcome = loop {
+        let result = download(DownloadRequest {
+            url: &delta.url,
+            dest: &delta_path,
+            expected_size: delta.size,
+            expected_sha256: &delta.sha256,
+            max_bytes: delta.size.saturating_add(SIZE_MARGIN),
+            cancel: request.cancel.clone(),
+            progress: request.progress.clone(),
+            max_bytes_per_sec: request.max_bytes_per_sec.clone(),
+        })
+        .await;
+        match result {
+            Err(UpdateError::Network(_)) if attempt < DOWNLOAD_ATTEMPTS => {
+                attempt += 1;
+                tokio::time::sleep(RETRY_DELAY).await;
+                continue;
+            }
+            other => break other?,
+        }
+    };
+    report_phase(request, StagePhase::Preparing);
+    check_cancelled(request)?;
+    if outcome.sha256 != delta.sha256 {
+        return Err(UpdateError::HashMismatch { path: delta_path });
+    }
+    let install_dir = request.install_dir.to_path_buf();
+    let patch_zip = delta_path.clone();
+    let app_dir = staging.join(APP_DIR);
+    let to_version = v2.version.clone();
+    let to_files = v2.files.clone();
+    tokio::task::spawn_blocking(move || {
+        delta_v2::apply_v2_to_dir(&install_dir, &patch_zip, &app_dir, &to_version, &to_files)
+    })
+    .await
+    .map_err(|error| UpdateError::Apply(format!("patch task failed: {error}")))??;
+    let _ = tokio::fs::remove_file(&delta_path).await;
+    check_cancelled(request)
+}
+
 async fn base_package(
     request: &StageRequest<'_>,
 ) -> Option<(PackedPackage, crate::manifest::DeltaEntry)> {
     let installed = request.installed?;
+    let installed_ver = Version::parse(&installed.version).ok()?;
+    // Check if any schema-1 delta matches `installed.version` BEFORE reading/recompressing 60 MB.
+    if !request.manifest.deltas.iter().any(|delta| {
+        delta.from_version == installed.version && delta.size < request.manifest.full.size
+    }) {
+        return None;
+    }
     let install_dir = request.install_dir.to_path_buf();
     let index = installed.clone();
     let packed =
@@ -478,7 +565,7 @@ async fn base_package(
             .ok()?;
     let delta = request
         .manifest
-        .select_delta(&Version::parse(&installed.version).ok()?, &packed.sha256)?;
+        .select_delta(&installed_ver, &packed.sha256)?;
     Some((packed, delta.clone()))
 }
 
@@ -500,6 +587,7 @@ async fn stage_delta(
             max_bytes: delta.size.saturating_add(SIZE_MARGIN),
             cancel: request.cancel.clone(),
             progress: request.progress.clone(),
+            max_bytes_per_sec: request.max_bytes_per_sec.clone(),
         })
         .await;
         match result {
@@ -519,8 +607,6 @@ async fn stage_delta(
     let bytes = tokio::fs::read(&delta_path)
         .await
         .map_err(|error| UpdateError::io(&delta_path, error))?;
-    // The base package is moved into the blocking task instead of being
-    // cloned: the archive is the largest buffer in the delta path.
     let target = tokio::task::spawn_blocking(move || crate::delta::apply(&base.bytes, &bytes))
         .await
         .map_err(|error| UpdateError::Apply(format!("delta task failed: {error}")))??;
@@ -553,6 +639,7 @@ async fn stage_full(request: &StageRequest<'_>, staging: &Path) -> Result<()> {
             max_bytes: request.manifest.full.size.saturating_add(SIZE_MARGIN),
             cancel: request.cancel.clone(),
             progress: request.progress.clone(),
+            max_bytes_per_sec: request.max_bytes_per_sec.clone(),
         })
         .await;
         match result {
@@ -569,8 +656,6 @@ async fn stage_full(request: &StageRequest<'_>, staging: &Path) -> Result<()> {
     if outcome.sha256 != request.manifest.full.package_sha256 {
         return Err(UpdateError::HashMismatch { path: package_path });
     }
-    // Hash and unpack one opened file: a different file cannot slip between
-    // the digest check and the ZIP reader.
     unpack_file_to(
         staging,
         &package_path,
@@ -631,15 +716,15 @@ fn ready(
     method: StageMethod,
     fallback_reason: Option<String>,
 ) -> Result<StagedUpdate> {
-    // A cancel that arrived after the unpack must not leave `ready.json`
-    // behind: the next start would offer an update the user stopped.
     check_cancelled(request)?;
     let package_sha256 = request.manifest.full.package_sha256.clone();
-    // Keep the exact bytes and signature that were verified. A value built
-    // only in memory has no signature; its marker stays displayable but the
-    // startup check refuses to install it.
     let manifest_bytes = if request.manifest.signed_bytes().is_empty() {
-        serde_json::to_vec(request.manifest.manifest()).expect("manifest serialization")
+        match request.manifest.v2() {
+            Some(v2) => serde_json::to_vec(v2).expect("manifest v2 serialization"),
+            None => {
+                serde_json::to_vec(request.manifest.manifest()).expect("manifest serialization")
+            }
+        }
     } else {
         request.manifest.signed_bytes().to_vec()
     };
@@ -668,11 +753,8 @@ fn ready(
     let path = staging.join(READY_FILE);
     let temporary = staging.join("ready.json.tmp");
     let bytes = serde_json::to_vec_pretty(&marker).expect("ready marker serialization");
-    // The marker is small; a synchronous write keeps the function total.
     std::fs::write(&temporary, bytes).map_err(|error| UpdateError::io(&temporary, error))?;
     std::fs::rename(&temporary, &path).map_err(|error| UpdateError::io(&path, error))?;
-    // The package is complete once `ready.json` exists. Releasing the claim
-    // afterwards means a cleanup never sees a half-finished directory.
     let _ = std::fs::remove_file(staging.join(ACTIVE_FILE));
     Ok(StagedUpdate {
         version,
@@ -684,274 +766,12 @@ fn ready(
     })
 }
 
-/// Verify the signed proof stored with a staged package, offline.
-///
-/// The startup scan and the app's pre-launch check use this via
-/// [`verify_staged_proof_with`]; the helper calls this immediately before
-/// [`crate::apply::apply_staged`]. Between the app's check and the helper's
-/// copy there is a window in which `app/package.json` could be replaced, so the
-/// helper must repeat the check itself instead of trusting the app.
-///
-/// Uses the embedded release key. Checks the detached signature, channel,
-/// version, install directory, full ZIP hash, the index inside the ZIP and the
-/// unpacked payload (including `app/package.json`).
-pub fn verify_staged_proof(staging: &Path, install_dir: &Path) -> Result<StagedUpdate> {
-    let key = crate::verify::embedded_public_key()?;
-    verify_staged_proof_with(staging, install_dir, &key)
-}
-
-/// [`verify_staged_proof`] with an explicit key for tests and local acceptance.
-pub fn verify_staged_proof_with(
-    staging: &Path,
-    install_dir: &Path,
-    key: &crate::verify::UpdatePublicKey,
-) -> Result<StagedUpdate> {
-    let marker = read_ready(staging)?;
-    let mismatch = || {
-        UpdateError::InvalidPackage(format!(
-            "staged proof at {} does not match the staged package",
-            staging.display()
-        ))
-    };
-    if marker.manifest_sha256.is_empty() || marker.manifest_signature.is_empty() {
-        return Err(mismatch());
-    }
-    let manifest_path = staging.join(MANIFEST_FILE);
-    let raw =
-        std::fs::read(&manifest_path).map_err(|error| UpdateError::io(&manifest_path, error))?;
-    if package::sha256_hex(&raw) != marker.manifest_sha256 {
-        return Err(mismatch());
-    }
-    let signature_path = staging.join(SIGNATURE_FILE);
-    let signature = match std::fs::read_to_string(&signature_path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            marker.manifest_signature.clone()
-        }
-        Err(error) => return Err(UpdateError::io(&signature_path, error)),
-    };
-    if signature.trim() != marker.manifest_signature.trim() {
-        return Err(mismatch());
-    }
-    let manifest = crate::verify::verify_and_parse(key, &raw, &signature)?;
-    if manifest.channel != crate::manifest::BETA_CHANNEL || manifest.version != marker.version {
-        return Err(mismatch());
-    }
-    let version = Version::parse(&marker.version)
-        .map_err(|_| UpdateError::InvalidVersion(marker.version.clone()))?;
-    if let Some(windows) = WindowsVersion::current() {
-        manifest.check_windows(&windows)?;
-    }
-    if marker.install_dir.is_empty() || !paths_equal(Path::new(&marker.install_dir), install_dir) {
-        return Err(mismatch());
-    }
-    if manifest.full.package_sha256 != marker.package_sha256 {
-        return Err(mismatch());
-    }
-    let package_path = staging.join(PACKAGE_FILE);
-    if package::sha256_file(&package_path)? != marker.package_sha256 {
-        return Err(mismatch());
-    }
-    let index = package::read_package_json_from_file(&package_path)?;
-    if index.version != marker.version {
-        return Err(mismatch());
-    }
-    // `package.json` is not part of its own file index, so a replaced copy
-    // would pass `verify_dir`. Compare it with the verified ZIP index and with
-    // the canonical bytes; the helper reads this file when it copies the tree.
-    let app = staging.join(APP_DIR);
-    let app_index = package::read_package_json_from_dir(&app)?;
-    if app_index != index {
-        return Err(mismatch());
-    }
-    let app_json_path = app.join(package::PACKAGE_JSON);
-    let app_json =
-        std::fs::read(&app_json_path).map_err(|error| UpdateError::io(&app_json_path, error))?;
-    if app_json != app_index.to_json() {
-        return Err(mismatch());
-    }
-    package::verify_dir(&app, &index)?;
-    Ok(StagedUpdate {
-        version,
-        method: marker.method,
-        staging_dir: staging.to_path_buf(),
-        app_dir: app,
-        package_sha256: marker.package_sha256,
-        verified: true,
-    })
-}
-
-/// Compare two paths the way Windows does: canonical when possible, then
-/// case-insensitively.
-fn paths_equal(left: &Path, right: &Path) -> bool {
+pub(crate) fn paths_equal(left: &Path, right: &Path) -> bool {
     let canonical_left = std::fs::canonicalize(left).unwrap_or_else(|_| left.to_path_buf());
     let canonical_right = std::fs::canonicalize(right).unwrap_or_else(|_| right.to_path_buf());
     canonical_left
         .to_string_lossy()
         .eq_ignore_ascii_case(&canonical_right.to_string_lossy())
-}
-
-/// Remove one version's staging directory for an installation.
-pub async fn cleanup_version(root: &Path, install_dir: &Path, version: &str) -> Result<()> {
-    let path = root.join(installation_id(install_dir)).join(version);
-    match tokio::fs::remove_dir_all(&path).await {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(UpdateError::io(path, error)),
-    }
-}
-
-/// Remove leftovers from older attempts on startup.
-///
-/// `keep_version` keeps the staging directory of an update that is ready to
-/// install. Every other directory and stray file under `root` is removed.
-///
-/// The function is best-effort per entry: an entry that cannot be removed (a
-/// relocated `helper.exe` that is still running, a file held by another
-/// process, a directory with such a file) is skipped so that the remaining
-/// entries are still cleaned. The first start after an update therefore does
-/// not fail because the helper is still waiting for its handshake. The
-/// returned count is the number of entries that were actually removed; the
-/// next start retries the skipped ones. Only a failure to enumerate `root`
-/// itself is reported as [`UpdateError::Io`].
-pub fn cleanup_stale(root: &Path, keep_version: Option<&str>) -> Result<usize> {
-    match keep_version {
-        Some(version) => cleanup_stale_keeping(root, &[version]),
-        None => cleanup_stale_keeping(root, &[]),
-    }
-}
-
-/// Remove leftovers while keeping several version directories.
-///
-/// The application needs this on the first start after an update: the version
-/// directory of the running build still holds `helper.exe` and the handshake
-/// file, while a different directory may hold a staged update that must stay
-/// available to the user. Keeping both cannot be expressed with a single
-/// `keep_version`. A directory claimed by an active download
-/// ([`ACTIVE_FILE`]) is skipped as well, even when it is not in
-/// `keep_versions`.
-pub fn cleanup_stale_keeping(root: &Path, keep_versions: &[&str]) -> Result<usize> {
-    let entries = match std::fs::read_dir(root) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(UpdateError::io(root, error)),
-    };
-    let mut removed = 0;
-    for entry in entries {
-        // A failed entry has no usable path to report; keep cleaning the rest.
-        let Ok(entry) = entry else {
-            continue;
-        };
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if keep_versions.iter().any(|keep| *keep == name.as_ref()) {
-            continue;
-        }
-        let path = entry.path();
-        let removed_ok = match entry.file_type() {
-            Ok(file_type) if file_type.is_dir() => {
-                // The directory may be a staging tree that is still being
-                // assembled under its temporary name; its marker is written
-                // immediately after creation, but the rename comes last.
-                if staging_temp_young(&name, &path) {
-                    continue;
-                }
-                // Another process claimed this directory for an active
-                // download; deleting it would break that update.
-                if cleanup_protected(&path) {
-                    continue;
-                }
-                std::fs::remove_dir_all(&path).is_ok()
-            }
-            Ok(_) => std::fs::remove_file(&path).is_ok(),
-            Err(_) => false,
-        };
-        if removed_ok {
-            removed += 1;
-        }
-    }
-    Ok(removed)
-}
-
-/// Remove the pre-per-install layout `updates\<version>` from the shared base.
-///
-/// Older builds staged directly under `%LOCALAPPDATA%\VoxHold\updates`. The
-/// current layout uses `updates\<installation-id>\<version>`, so an old
-/// version directory under the base is never used again. Only entries that
-/// look like that layout are removed: a directory whose name parses as a
-/// version, and stray files. Every other directory (an installation id) is
-/// left untouched, as is a version directory that another process is actively
-/// downloading into. Best-effort per entry, like [`cleanup_stale`].
-pub fn cleanup_legacy_layout(base: &Path) -> Result<usize> {
-    let entries = match std::fs::read_dir(base) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(UpdateError::io(base, error)),
-    };
-    let mut removed = 0;
-    for entry in entries.flatten() {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let path = entry.path();
-        let legacy_dir =
-            file_type.is_dir() && Version::parse(&name).is_ok() && !cleanup_protected(&path);
-        let removed_ok = if legacy_dir {
-            std::fs::remove_dir_all(&path).is_ok()
-        } else if file_type.is_file() {
-            std::fs::remove_file(&path).is_ok()
-        } else {
-            false
-        };
-        if removed_ok {
-            removed += 1;
-        }
-    }
-    Ok(removed)
-}
-
-/// Remove a staging directory after a successful install.
-pub fn cleanup_after_install(staging: &Path) -> Result<()> {
-    match std::fs::remove_dir_all(staging) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(UpdateError::io(staging, error)),
-    }
-}
-
-/// Remove the staged payload but keep the relocated helper image and its log.
-///
-/// Windows cannot delete a running executable. When the helper was copied into
-/// the staging directory it removes everything else here; `helper.exe` and
-/// `apply.log` stay behind until the next start calls [`cleanup_stale`]. The
-/// helper additionally calls [`cleanup_stale`] for the other version
-/// directories before it exits.
-pub fn cleanup_after_install_payload(staging: &Path) -> Result<()> {
-    let entries = match std::fs::read_dir(staging) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(UpdateError::io(staging, error)),
-    };
-    for entry in entries {
-        let entry = entry.map_err(|error| UpdateError::io(staging, error))?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.eq_ignore_ascii_case(crate::apply::HELPER_FILE) || name == APPLY_LOG {
-            continue;
-        }
-        let path = entry.path();
-        let file_type = entry
-            .file_type()
-            .map_err(|error| UpdateError::io(&path, error))?;
-        if file_type.is_dir() {
-            std::fs::remove_dir_all(&path).map_err(|error| UpdateError::io(&path, error))?;
-        } else {
-            std::fs::remove_file(&path).map_err(|error| UpdateError::io(&path, error))?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

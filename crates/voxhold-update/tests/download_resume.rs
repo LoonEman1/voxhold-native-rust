@@ -1,9 +1,11 @@
 mod support;
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
 
 use support::{Route, TestServer};
-use voxhold_update::download::{download, part_path, CancelToken, DownloadRequest};
+use voxhold_update::download::{download, part_meta_path, part_path, CancelToken, DownloadRequest};
 use voxhold_update::error::UpdateError;
 use voxhold_update::package::sha256_hex;
 
@@ -47,6 +49,7 @@ async fn resumes_partial_download_with_range() {
         max_bytes: body.len() as u64 + 1024,
         cancel: CancelToken::new(),
         progress: None,
+        max_bytes_per_sec: None,
     })
     .await;
     assert!(matches!(first, Err(UpdateError::Network(_))), "{first:?}");
@@ -65,6 +68,7 @@ async fn resumes_partial_download_with_range() {
         max_bytes: body.len() as u64 + 1024,
         cancel: CancelToken::new(),
         progress: None,
+        max_bytes_per_sec: None,
     })
     .await
     .unwrap();
@@ -106,6 +110,7 @@ async fn hash_mismatch_removes_artifact() {
         max_bytes: body.len() as u64 + 1024,
         cancel: CancelToken::new(),
         progress: None,
+        max_bytes_per_sec: None,
     })
     .await;
     assert!(matches!(result, Err(UpdateError::HashMismatch { .. })));
@@ -140,6 +145,7 @@ async fn cancellation_removes_partial_file() {
         max_bytes: body.len() as u64 + 1024,
         cancel,
         progress: None,
+        max_bytes_per_sec: None,
     })
     .await;
     assert!(matches!(result, Err(UpdateError::Cancelled)));
@@ -168,6 +174,7 @@ async fn reports_http_status_without_query() {
         max_bytes: 2048,
         cancel: CancelToken::new(),
         progress: None,
+        max_bytes_per_sec: None,
     })
     .await;
     match result {
@@ -193,7 +200,93 @@ async fn rejects_plain_http_remote_host() {
         max_bytes: 100,
         cancel: CancelToken::new(),
         progress: None,
+        max_bytes_per_sec: None,
     })
     .await;
     assert!(matches!(result, Err(UpdateError::InsecureUrl { .. })));
+}
+
+#[tokio::test]
+async fn stale_part_from_another_hash_is_discarded_via_meta() {
+    let body = payload(64 * 1024);
+    let digest = sha256_hex(&body);
+    let mut routes = HashMap::new();
+    routes.insert(
+        "/pkg.zip".to_string(),
+        Route {
+            body: body.clone(),
+            allow_range: true,
+            ..Route::default()
+        },
+    );
+    let server = TestServer::start(routes);
+    let temp = tempfile::tempdir().unwrap();
+    let dest = temp.path().join("pkg.zip");
+    let part = part_path(&dest);
+    let meta = part_meta_path(&dest);
+    std::fs::write(&part, b"stale partial bytes from older version").unwrap();
+    std::fs::write(
+        &meta,
+        format!(
+            r#"{{"expected_sha256":"{}","expected_size":65536}}"#,
+            "0".repeat(64)
+        ),
+    )
+    .unwrap();
+
+    let url = server.url("/pkg.zip");
+    let outcome = download(DownloadRequest {
+        url: &url,
+        dest: &dest,
+        expected_size: body.len() as u64,
+        expected_sha256: &digest,
+        max_bytes: body.len() as u64 + 1024,
+        cancel: CancelToken::new(),
+        progress: None,
+        max_bytes_per_sec: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome.resumed_from, 0);
+    assert_eq!(std::fs::read(&dest).unwrap(), body);
+    assert!(!meta.exists());
+}
+
+#[tokio::test]
+async fn throttles_download_when_rate_cap_is_set() {
+    let body = payload(128 * 1024);
+    let digest = sha256_hex(&body);
+    let mut routes = HashMap::new();
+    routes.insert(
+        "/pkg.zip".to_string(),
+        Route {
+            body: body.clone(),
+            allow_range: true,
+            ..Route::default()
+        },
+    );
+    let server = TestServer::start(routes);
+    let temp = tempfile::tempdir().unwrap();
+    let dest = temp.path().join("pkg.zip");
+    let url = server.url("/pkg.zip");
+    let cap = Arc::new(AtomicU64::new(256 * 1024));
+    let started = std::time::Instant::now();
+    let outcome = download(DownloadRequest {
+        url: &url,
+        dest: &dest,
+        expected_size: body.len() as u64,
+        expected_sha256: &digest,
+        max_bytes: body.len() as u64 + 1024,
+        cancel: CancelToken::new(),
+        progress: None,
+        max_bytes_per_sec: Some(cap),
+    })
+    .await
+    .unwrap();
+    assert_eq!(outcome.bytes, body.len() as u64);
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(300),
+        "expected throttled duration >= 300ms, got {:?}",
+        started.elapsed()
+    );
 }

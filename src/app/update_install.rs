@@ -15,7 +15,7 @@ impl Voxhold {
     ///
     /// Both stop working when this process exits, so the manual path asks for
     /// a second click in either case.
-    fn transmission_active_for_install(&self, cx: &Context<Self>) -> bool {
+    pub(super) fn transmission_active_for_install(&self, cx: &Context<Self>) -> bool {
         #[cfg(feature = "voxhold-media")]
         {
             return self.voice.as_ref().is_some_and(|panel| {
@@ -90,8 +90,9 @@ impl Voxhold {
             cx.notify();
             return;
         }
-        let confirmed = confirmed || self.update.confirm_install;
-        if !confirmed && self.transmission_active_for_install(cx) {
+        let active = self.transmission_active_for_install(cx);
+        let confirmed = confirmed || (self.update.confirm_install && active);
+        if !confirmed && active {
             self.update.confirm_install = true;
             cx.notify();
             return;
@@ -185,6 +186,14 @@ impl Voxhold {
             cx.notify();
             return;
         }
+        if !check_install_writability(&install_dir) {
+            self.update.phase = UpdatePhase::Error {
+                message: "Нет прав на запись в папку установки. Запустите Voxhold от имени администратора или обновитесь через установщик.".into(),
+                retry: RetryKind::Install,
+            };
+            cx.notify();
+            return;
+        }
         // The helper copies the running image back into the installation by
         // this name. A build under a different name (`voxhold-native-rust.exe`)
         // must not make it fail after this process has already quit.
@@ -204,7 +213,7 @@ impl Voxhold {
             "--pid".into(),
             OsString::from(pid.to_string()),
             "--target".into(),
-            install_dir.into_os_string(),
+            install_dir.clone().into_os_string(),
             "--staged".into(),
             staging_dir.into_os_string(),
             "--exe".into(),
@@ -223,6 +232,23 @@ impl Voxhold {
         if let Some(monitor) = monitor_work_area_argument(window) {
             args.push("--monitor".into());
             args.push(OsString::from(monitor));
+        }
+        let notes_root = self
+            .update
+            .root
+            .clone()
+            .or_else(|| self.update.root_override.clone())
+            .or_else(|| voxhold_update::stage::updates_root_for(&install_dir).ok());
+        if let Some(root) = notes_root {
+            let snapshot = self
+                .update
+                .release_notes
+                .clone()
+                .filter(|snap| snap.version == staged.version.to_string())
+                .or_else(|| update::notes_from_staged(&staged));
+            if let Some(snapshot) = snapshot {
+                let _ = update::save_installed_notes(&root, &snapshot);
+            }
         }
         let request = LaunchRequest { exe: helper, args };
         self.update.quit_requested = false;
@@ -414,4 +440,35 @@ pub(super) fn acquire_install_lock(install_dir: &Path) -> Option<isize> {
         return None;
     }
     Some(handle as isize)
+}
+
+/// Pre-flight writability check before quitting the client for an update swap.
+///
+/// Refuses drive roots (`parent().is_none()`) and verifies that both
+/// `install_dir` and its parent can create and delete a probe file (catching
+/// `Program Files` / read-only media before entering a guaranteed rollback).
+pub(super) fn check_install_writability(install_dir: &Path) -> bool {
+    let Some(parent) = install_dir.parent() else {
+        return false;
+    };
+    probe_dir_writable(install_dir) && probe_dir_writable(parent)
+}
+
+fn probe_dir_writable(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    let probe = dir.join(format!(".voxhold-write-probe-{}.tmp", uuid::Uuid::new_v4()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(file) => {
+            drop(file);
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
 }

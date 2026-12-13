@@ -1,12 +1,14 @@
-//! Background download with cancellation, a size limit and `Range` resume.
+//! Background download with cancellation, a size limit, `Range` resume,
+//! and dynamic call-safe bandwidth throttling.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::header::{CONTENT_RANGE, RANGE};
 use reqwest::StatusCode;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Notify;
@@ -17,6 +19,10 @@ use crate::urls::{is_loopback_host, validate_update_url};
 
 /// Extra bytes allowed above the manifest size.
 pub const SIZE_MARGIN: u64 = 1024 * 1024;
+/// Default bandwidth cap while a live call or screen share is active (1.5 MiB/s).
+pub const CALL_THROTTLE_BPS: u64 = 1_536 * 1024;
+/// Timeout waiting for response headers.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 /// Timeout for one body chunk.
 const CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -35,7 +41,7 @@ impl CancelToken {
     /// Request cancellation. Safe to call from any thread and more than once.
     pub fn cancel(&self) {
         self.flag.store(true, Ordering::SeqCst);
-        self.notify.notify_one();
+        self.notify.notify_waiters();
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -62,6 +68,8 @@ pub struct DownloadRequest<'a> {
     pub max_bytes: u64,
     pub cancel: CancelToken,
     pub progress: Option<ProgressFn>,
+    /// Optional live-updatable byte-rate cap in bytes/sec (`0` = unthrottled).
+    pub max_bytes_per_sec: Option<Arc<AtomicU64>>,
 }
 
 /// Successful download.
@@ -72,11 +80,46 @@ pub struct DownloadOutcome {
     pub resumed_from: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PartMeta {
+    expected_sha256: String,
+    expected_size: u64,
+}
+
 /// Path of the partial file next to `dest`.
 pub fn part_path(dest: &Path) -> PathBuf {
     let mut name = dest.as_os_str().to_os_string();
     name.push(".part");
     PathBuf::from(name)
+}
+
+/// Path of the metadata sidecar for `dest.part`.
+pub fn part_meta_path(dest: &Path) -> PathBuf {
+    let mut name = dest.as_os_str().to_os_string();
+    name.push(".part.meta");
+    PathBuf::from(name)
+}
+
+async fn read_part_meta(meta: &Path) -> Option<PartMeta> {
+    let bytes = tokio::fs::read(meta).await.ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+async fn write_part_meta(meta: &Path, expected_sha256: &str, expected_size: u64) -> Result<()> {
+    let body = serde_json::to_vec(&PartMeta {
+        expected_sha256: expected_sha256.to_string(),
+        expected_size,
+    })
+    .expect("part meta serialization");
+    tokio::fs::write(meta, body)
+        .await
+        .map_err(|error| UpdateError::io(meta, error))
+}
+
+async fn remove_part_and_meta(part: &Path, meta: &Path) -> Result<()> {
+    remove_if_exists(part).await?;
+    remove_if_exists(meta).await?;
+    Ok(())
 }
 
 /// Download `url` into `dest`, resuming a `.part` file when possible.
@@ -93,6 +136,7 @@ pub async fn download(request: DownloadRequest<'_>) -> Result<DownloadOutcome> {
         ));
     }
     let part = part_path(request.dest);
+    let meta = part_meta_path(request.dest);
     if let Some(parent) = part.parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -103,13 +147,20 @@ pub async fn download(request: DownloadRequest<'_>) -> Result<DownloadOutcome> {
         .await
         .map(|metadata| metadata.len())
         .unwrap_or(0);
-    if offset > request.expected_size {
-        remove_if_exists(&part).await?;
-        offset = 0;
+    if offset > 0 {
+        let valid_meta = read_part_meta(&meta).await.is_some_and(|stored| {
+            stored.expected_sha256 == request.expected_sha256
+                && stored.expected_size == request.expected_size
+        });
+        if !valid_meta || offset > request.expected_size {
+            remove_part_and_meta(&part, &meta).await?;
+            offset = 0;
+        }
     }
     if offset == request.expected_size {
         if hash_file(&part).await? == request.expected_sha256 {
             replace_file(&part, request.dest).await?;
+            let _ = remove_if_exists(&meta).await;
             notify(&request.progress, offset, Some(request.expected_size));
             return Ok(DownloadOutcome {
                 bytes: offset,
@@ -117,12 +168,12 @@ pub async fn download(request: DownloadRequest<'_>) -> Result<DownloadOutcome> {
                 resumed_from: offset,
             });
         }
-        remove_if_exists(&part).await?;
+        remove_part_and_meta(&part, &meta).await?;
         offset = 0;
     }
 
     if request.cancel.is_cancelled() {
-        remove_if_exists(&part).await?;
+        remove_part_and_meta(&part, &meta).await?;
         return Err(UpdateError::Cancelled);
     }
 
@@ -131,7 +182,19 @@ pub async fn download(request: DownloadRequest<'_>) -> Result<DownloadOutcome> {
     if offset > 0 {
         builder = builder.header(RANGE, format!("bytes={offset}-"));
     }
-    let response = builder.send().await.map_err(network_error)?;
+    let response = tokio::select! {
+        _ = request.cancel.cancelled() => {
+            remove_part_and_meta(&part, &meta).await?;
+            return Err(UpdateError::Cancelled);
+        }
+        res = tokio::time::timeout(HEADER_TIMEOUT, builder.send()) => {
+            match res {
+                Err(_) => return Err(UpdateError::Network("download request timed out".into())),
+                Ok(Err(error)) => return Err(network_error(error)),
+                Ok(Ok(response)) => response,
+            }
+        }
+    };
     let status = response.status();
     let resumed_from = offset;
     let mut start_offset = offset;
@@ -147,14 +210,14 @@ pub async fn download(request: DownloadRequest<'_>) -> Result<DownloadOutcome> {
                 .and_then(parse_content_range)
                 .ok_or_else(|| UpdateError::Network("missing Content-Range".into()))?;
             if range.start != offset {
-                remove_if_exists(&part).await?;
+                remove_part_and_meta(&part, &meta).await?;
                 return Err(UpdateError::Network(
                     "server resumed at a different offset".into(),
                 ));
             }
             if let Some(total) = range.total {
                 if total != request.expected_size {
-                    remove_if_exists(&part).await?;
+                    remove_part_and_meta(&part, &meta).await?;
                     return Err(UpdateError::SizeMismatch {
                         path: part,
                         expected: request.expected_size,
@@ -164,14 +227,14 @@ pub async fn download(request: DownloadRequest<'_>) -> Result<DownloadOutcome> {
             }
         }
         StatusCode::RANGE_NOT_SATISFIABLE => {
-            remove_if_exists(&part).await?;
+            remove_part_and_meta(&part, &meta).await?;
             return Err(UpdateError::HttpStatus {
                 url: redact_url(request.url),
                 status: status.as_u16(),
             });
         }
         other => {
-            remove_if_exists(&part).await?;
+            remove_part_and_meta(&part, &meta).await?;
             return Err(UpdateError::HttpStatus {
                 url: redact_url(request.url),
                 status: other.as_u16(),
@@ -182,7 +245,7 @@ pub async fn download(request: DownloadRequest<'_>) -> Result<DownloadOutcome> {
     if let Some(length) = response.content_length() {
         let total = length.saturating_add(start_offset);
         if total > request.max_bytes {
-            remove_if_exists(&part).await?;
+            remove_part_and_meta(&part, &meta).await?;
             return Err(UpdateError::TooLarge {
                 path: part,
                 limit: request.max_bytes,
@@ -191,6 +254,7 @@ pub async fn download(request: DownloadRequest<'_>) -> Result<DownloadOutcome> {
         }
     }
 
+    write_part_meta(&meta, request.expected_sha256, request.expected_size).await?;
     let mut file = if start_offset == 0 {
         tokio::fs::File::create(&part)
             .await
@@ -206,11 +270,15 @@ pub async fn download(request: DownloadRequest<'_>) -> Result<DownloadOutcome> {
     let mut written = start_offset;
     notify(&request.progress, written, Some(request.expected_size));
     let mut response = response;
+    let mut window_start = tokio::time::Instant::now();
+    let mut window_bytes = 0u64;
+    let mut was_throttled = false;
+
     loop {
         let chunk = tokio::select! {
             _ = request.cancel.cancelled() => {
                 drop(file);
-                remove_if_exists(&part).await?;
+                remove_part_and_meta(&part, &meta).await?;
                 return Err(UpdateError::Cancelled);
             }
             chunk = tokio::time::timeout(CHUNK_TIMEOUT, response.chunk()) => {
@@ -233,7 +301,7 @@ pub async fn download(request: DownloadRequest<'_>) -> Result<DownloadOutcome> {
         written = written.saturating_add(chunk.len() as u64);
         if written > request.max_bytes {
             drop(file);
-            remove_if_exists(&part).await?;
+            remove_part_and_meta(&part, &meta).await?;
             return Err(UpdateError::TooLarge {
                 path: part,
                 limit: request.max_bytes,
@@ -244,6 +312,36 @@ pub async fn download(request: DownloadRequest<'_>) -> Result<DownloadOutcome> {
             .await
             .map_err(|error| UpdateError::io(&part, error))?;
         notify(&request.progress, written, Some(request.expected_size));
+
+        let cap = request
+            .max_bytes_per_sec
+            .as_ref()
+            .map(|limit| limit.load(Ordering::Relaxed))
+            .unwrap_or(0);
+        if cap > 0 {
+            if !was_throttled || window_start.elapsed() >= Duration::from_secs(1) {
+                window_start = tokio::time::Instant::now();
+                window_bytes = 0;
+            }
+            was_throttled = true;
+            window_bytes = window_bytes.saturating_add(chunk.len() as u64);
+            let expected = Duration::from_secs_f64(window_bytes as f64 / cap as f64);
+            let elapsed = window_start.elapsed();
+            if expected > elapsed {
+                let wait = (expected - elapsed).min(Duration::from_secs(2));
+                tokio::select! {
+                    _ = request.cancel.cancelled() => {
+                        drop(file);
+                        remove_part_and_meta(&part, &meta).await?;
+                        return Err(UpdateError::Cancelled);
+                    }
+                    _ = tokio::time::sleep(wait) => {}
+                }
+            }
+        } else {
+            was_throttled = false;
+            window_bytes = 0;
+        }
     }
     file.flush()
         .await
@@ -255,7 +353,7 @@ pub async fn download(request: DownloadRequest<'_>) -> Result<DownloadOutcome> {
         .map(|metadata| metadata.len())
         .unwrap_or(0);
     if actual != request.expected_size {
-        remove_if_exists(&part).await?;
+        remove_part_and_meta(&part, &meta).await?;
         return Err(UpdateError::SizeMismatch {
             path: part,
             expected: request.expected_size,
@@ -264,10 +362,11 @@ pub async fn download(request: DownloadRequest<'_>) -> Result<DownloadOutcome> {
     }
     let digest = hash_file(&part).await?;
     if digest != request.expected_sha256 {
-        remove_if_exists(&part).await?;
+        remove_part_and_meta(&part, &meta).await?;
         return Err(UpdateError::HashMismatch { path: part });
     }
     replace_file(&part, request.dest).await?;
+    let _ = remove_if_exists(&meta).await;
     Ok(DownloadOutcome {
         bytes: actual,
         sha256: digest,

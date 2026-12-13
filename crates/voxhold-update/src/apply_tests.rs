@@ -309,6 +309,10 @@ fn rolls_back_when_launch_fails() {
         fs::read(target.join("settings.json")).unwrap(),
         b"user settings"
     );
+    assert!(
+        staged.exists(),
+        "rollback must keep staged_app intact for diagnostics and manual retry"
+    );
     assert!(!backup_path(&target).exists());
     assert_state_cleared(&target);
 }

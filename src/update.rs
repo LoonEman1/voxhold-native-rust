@@ -13,10 +13,12 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use voxhold_update::error::UpdateError;
 use voxhold_update::manifest::{Manifest, Offer, WindowsVersion, BETA_CHANNEL};
+use voxhold_update::package::{canonical_hash, PackageIndex};
 use voxhold_update::recovery::{recover_install, RecoveryMode, RecoveryOutcome};
 use voxhold_update::stage::{
-    cleanup_legacy_layout, cleanup_stale_keeping, read_ready, updates_root_for,
-    verify_staged_proof, verify_staged_proof_with, StagedUpdate, APP_DIR,
+    cleanup_legacy_layout, cleanup_stale_keeping, read_ready, read_staged_metadata,
+    updates_root_for, verify_staged_proof, verify_staged_proof_with, StageMethod, StagedUpdate,
+    APP_DIR, LAST_INSTALLED_NOTES_FILE,
 };
 use voxhold_update::urls::validate_update_url;
 use voxhold_update::verify::{embedded_public_key, UpdatePublicKey};
@@ -165,6 +167,104 @@ pub fn save_prefs(path: Option<&Path>, prefs: &UpdatePrefs) -> std::io::Result<(
     };
     let bytes = serde_json::to_vec_pretty(prefs).map_err(std::io::Error::other)?;
     crate::file_io::write_atomic(path, &bytes)
+}
+
+/// Cached release notes metadata preserved across download, preparation,
+/// cold startup, and post-update launch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseNotesSnapshot {
+    pub version: String,
+    #[serde(default)]
+    pub published_at: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub transfer_bytes: Option<u64>,
+    #[serde(default)]
+    pub full_bytes: Option<u64>,
+    #[serde(default)]
+    pub is_delta: bool,
+}
+
+/// Build a release-notes snapshot from a verified manifest and optional
+/// installed package index (estimating delta/patch savings without disk I/O).
+pub fn notes_from_verified(
+    manifest: &voxhold_update::manifest::VerifiedManifest,
+    installed: Option<&PackageIndex>,
+) -> ReleaseNotesSnapshot {
+    let mut transfer_bytes = Some(manifest.full.size);
+    let mut is_delta = false;
+    if let Some(installed) = installed {
+        if let Some(v2) = manifest.v2() {
+            if let Ok(ver) = Version::parse(&installed.version) {
+                let hash = canonical_hash(&installed.files);
+                if let Some(delta) = v2.select_delta(&ver, &hash) {
+                    transfer_bytes = Some(delta.size);
+                    is_delta = true;
+                }
+            }
+        } else if let Some(delta) = manifest.deltas.iter().find(|delta| {
+            delta.from_version == installed.version && delta.size < manifest.full.size
+        }) {
+            transfer_bytes = Some(delta.size);
+            is_delta = true;
+        }
+    }
+    ReleaseNotesSnapshot {
+        version: manifest.version.clone(),
+        published_at: manifest.published_at.clone(),
+        notes: manifest.notes.clone(),
+        transfer_bytes,
+        full_bytes: Some(manifest.full.size),
+        is_delta,
+    }
+}
+
+/// Build a release-notes snapshot from a verified staged directory on disk.
+pub fn notes_from_staged(staged: &StagedUpdate) -> Option<ReleaseNotesSnapshot> {
+    let meta = read_staged_metadata(&staged.staging_dir)?;
+    Some(ReleaseNotesSnapshot {
+        version: meta.version.to_string(),
+        published_at: meta.published_at,
+        notes: meta.notes,
+        transfer_bytes: None,
+        full_bytes: Some(meta.full_size),
+        is_delta: matches!(meta.method, StageMethod::Delta | StageMethod::PatchV2),
+    })
+}
+
+/// Path to `last-installed-notes.json` inside `updates_root/<install-id>/`.
+pub fn last_installed_notes_path(root: &Path) -> PathBuf {
+    root.join(LAST_INSTALLED_NOTES_FILE)
+}
+
+/// Load `last-installed-notes.json` when it matches `current` version and has notes.
+pub fn load_installed_notes(root: &Path, current: &Version) -> Option<ReleaseNotesSnapshot> {
+    let bytes = std::fs::read(last_installed_notes_path(root)).ok()?;
+    let snapshot: ReleaseNotesSnapshot = serde_json::from_slice(&bytes).ok()?;
+    if snapshot.version == current.to_string() && !snapshot.notes.trim().is_empty() {
+        Some(snapshot)
+    } else {
+        None
+    }
+}
+
+/// Persist `last-installed-notes.json` atomically.
+pub fn save_installed_notes(root: &Path, snapshot: &ReleaseNotesSnapshot) -> std::io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(snapshot).map_err(std::io::Error::other)?;
+    crate::file_io::write_atomic(&last_installed_notes_path(root), &bytes)
+}
+
+/// Whether `error` is a transient network/CDN error eligible for automatic retry.
+pub fn is_transient_network_error(error: &UpdateError) -> bool {
+    matches!(
+        error,
+        UpdateError::Network(_)
+            | UpdateError::HttpStatus {
+                status: 429 | 500..=599,
+                ..
+            }
+    )
 }
 
 /// Which action a failed state retries.

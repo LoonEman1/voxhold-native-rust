@@ -19,6 +19,7 @@ tokio = { version = "1", features = ["fs", "io-util", "macros", "rt", "sync", "t
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 zip = { version = "9.5.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zstd = "0.13"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

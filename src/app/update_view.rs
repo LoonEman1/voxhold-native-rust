@@ -1,25 +1,27 @@
-//! Header update icon, hover tooltip and the 320 px popup.
+//! Header update icon, hover tooltip, 380 px popup with rich Markdown
+//! changelog, and installation surfaces.
 //!
 //! Only palette tokens are used, so light and dark themes share one layout.
 //! The popup is positioned from the chat rectangle and clamped to the client
 //! area; at narrow widths it shrinks instead of leaving the window.
 
 use super::*;
-use crate::update::{self, RetryKind, UpdatePhase};
+use crate::update::{self, ReleaseNotesSnapshot, RetryKind, UpdatePhase};
 use gpui::AnyElement;
 
-const PANEL_WIDTH: f32 = 320.0;
+mod changelog;
+mod surfaces;
+
+const PANEL_WIDTH: f32 = 380.0;
 const PANEL_MARGIN: f32 = 8.0;
 const HEADER_GAP: f32 = 6.0;
-/// Everything above and below the notes block: padding, gaps, header, version
-/// line, the two preference rows, phase title and the 30 px button row. Keeps
-/// the buttons painted.
-const PANEL_CHROME: f32 = 186.0;
-const NOTES_MAX_HEIGHT: f32 = 120.0;
+/// Non-notes chrome height so action buttons always stay inside the panel.
+const PANEL_CHROME: f32 = 188.0;
+const NOTES_MAX_HEIGHT: f32 = 240.0;
 const NOTES_MIN_HEIGHT: f32 = 40.0;
 
 impl Voxhold {
-    fn update_tooltip_blocked(&self, cx: &gpui::App) -> bool {
+    pub(super) fn update_tooltip_blocked(&self, cx: &gpui::App) -> bool {
         self.fullscreen_player_open(cx)
             || self.media.viewer.is_some()
             || self.active_settings.is_some()
@@ -103,8 +105,6 @@ impl Voxhold {
             .max(PANEL_MARGIN)
             .min((viewport_width - width - PANEL_MARGIN).max(PANEL_MARGIN));
         let top = chat.y + header_height + HEADER_GAP;
-        // The panel must not slide under the mobile bottom bar, so the chat
-        // rectangle (not the viewport) is the real lower bound.
         let lower = chat.bottom().min(viewport_height);
         let max_height = (lower - top - PANEL_MARGIN).max(120.0);
         let notes_max = (max_height - PANEL_CHROME).clamp(NOTES_MIN_HEIGHT, NOTES_MAX_HEIGHT);
@@ -122,8 +122,8 @@ impl Voxhold {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .gap_2()
-            .p(px(12.))
+            .gap(px(6.))
+            .p(px(10.))
             .rounded(px(12.))
             .bg(ink(p.surface))
             .border_1()
@@ -163,6 +163,7 @@ impl Voxhold {
             .child(self.update_prefs_rows(p, cx));
 
         let phase = self.update.phase.clone();
+        let notes_snap = self.update.release_notes.as_ref();
         match phase {
             UpdatePhase::Idle => {
                 panel = panel.child(self.update_note("Проверка ещё не выполнялась.", p));
@@ -190,6 +191,40 @@ impl Voxhold {
             }
             UpdatePhase::UpToDate => {
                 panel = panel.child(self.update_note("Установлена последняя версия.", p));
+                if let Some(installed) = self
+                    .update
+                    .installed_notes
+                    .as_ref()
+                    .filter(|snap| !snap.notes.trim().is_empty())
+                {
+                    let open = self.update.installed_notes_open;
+                    panel = panel.child(
+                        div()
+                            .id("update-installed-notes-toggle")
+                            .debug_selector(|| "update-installed-notes-toggle".into())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .text_size(px(11.))
+                            .text_color(ink(p.story_accent))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.update.installed_notes_open =
+                                    !view.update.installed_notes_open;
+                                cx.notify();
+                            }))
+                            .child(format!("Что нового в {}", installed.version))
+                            .child(if open {
+                                "Скрыть"
+                            } else {
+                                "Показать"
+                            }),
+                    );
+                    if open {
+                        panel = panel.child(notes_box(&installed.notes, notes_max, p));
+                    }
+                }
                 panel = panel.child(update_button(
                     "update-check",
                     "Проверить снова",
@@ -207,17 +242,23 @@ impl Voxhold {
                         .font_weight(gpui::FontWeight::BOLD)
                         .child(format!("Доступна версия {version}")),
                 );
-                if !notes.trim().is_empty() {
+                if let Some(line) = transfer_savings_line(notes_snap) {
                     panel = panel.child(
                         div()
-                            .id("update-notes")
-                            .debug_selector(|| "update-notes".into())
-                            .min_h(px(0.))
-                            .max_h(px(notes_max))
-                            .overflow_y_scroll()
-                            .text_color(ink(p.muted))
-                            .child(notes),
+                            .id("update-transfer-savings")
+                            .debug_selector(|| "update-transfer-savings".into())
+                            .flex_shrink_0()
+                            .text_size(px(11.))
+                            .text_color(ink(p.story_accent))
+                            .child(line),
                     );
+                }
+                let effective_notes = notes_snap
+                    .map(|snap| snap.notes.as_str())
+                    .filter(|text| !text.trim().is_empty())
+                    .unwrap_or(notes.as_str());
+                if !effective_notes.trim().is_empty() {
+                    panel = panel.child(notes_box(effective_notes, notes_max, p));
                 }
                 panel = panel.child(
                     div()
@@ -253,13 +294,26 @@ impl Voxhold {
                 let pct = update::percent(downloaded, total);
                 panel = panel.child(
                     div()
+                        .flex_shrink_0()
                         .font_weight(gpui::FontWeight::BOLD)
                         .child(format!("Загружаем {version}")),
                 );
+                if let Some(line) = transfer_savings_line(notes_snap) {
+                    panel = panel.child(
+                        div()
+                            .id("update-transfer-savings")
+                            .debug_selector(|| "update-transfer-savings".into())
+                            .flex_shrink_0()
+                            .text_size(px(11.))
+                            .text_color(ink(p.story_accent))
+                            .child(line),
+                    );
+                }
                 panel = panel.child(
                     div()
                         .id("update-progress")
                         .debug_selector(|| "update-progress".into())
+                        .flex_shrink_0()
                         .h(px(6.))
                         .w_full()
                         .rounded_full()
@@ -269,13 +323,14 @@ impl Voxhold {
                                 .h_full()
                                 .rounded_full()
                                 .bg(ink(p.lime))
-                                .w(px((width - 24.0) * f32::from(pct) / 100.0)),
+                                .w(px((width - 20.0) * f32::from(pct) / 100.0)),
                         ),
                 );
                 panel = panel.child(
                     div()
                         .id("update-percent")
                         .debug_selector(|| "update-percent".into())
+                        .flex_shrink_0()
                         .text_size(px(11.))
                         .text_color(ink(p.muted))
                         .child(format!(
@@ -284,6 +339,9 @@ impl Voxhold {
                             format_bytes(total)
                         )),
                 );
+                if let Some(snap) = notes_snap.filter(|s| !s.notes.trim().is_empty()) {
+                    panel = panel.child(notes_box(&snap.notes, notes_max, p));
+                }
                 let cancelling = self.update.cancelling;
                 panel = panel.child(update_button(
                     "update-cancel",
@@ -302,12 +360,14 @@ impl Voxhold {
             UpdatePhase::Preparing { version } => {
                 panel = panel.child(
                     div()
+                        .flex_shrink_0()
                         .font_weight(gpui::FontWeight::BOLD)
                         .child(format!("Версия {version}")),
                 );
                 panel = panel.child(self.update_note("Проверяем и готовим обновление…", p));
-                // Staging still owns the cancel token here: a rejected delta
-                // restarts the full download from this phase.
+                if let Some(snap) = notes_snap.filter(|s| !s.notes.trim().is_empty()) {
+                    panel = panel.child(notes_box(&snap.notes, notes_max, p));
+                }
                 let cancelling = self.update.cancelling;
                 panel = panel.child(update_button(
                     "update-cancel",
@@ -326,10 +386,13 @@ impl Voxhold {
             UpdatePhase::Ready { version, .. } => {
                 panel = panel.child(
                     div()
+                        .flex_shrink_0()
                         .font_weight(gpui::FontWeight::BOLD)
                         .child(format!("Версия {version} готова")),
                 );
-                let note = if self.update.confirm_install {
+                let confirming =
+                    self.update.confirm_install && self.transmission_active_for_install(cx);
+                let note = if confirming {
                     "Идёт звонок или трансляция. Нажмите ещё раз, чтобы перезапустить."
                 } else {
                     update::ready_note(
@@ -338,19 +401,38 @@ impl Voxhold {
                     )
                 };
                 panel = panel.child(self.update_note(note, p));
-                panel = panel.child(update_button(
-                    "update-install",
-                    if self.update.confirm_install {
-                        "Подтвердить перезапуск"
-                    } else {
-                        "Перезапустить и установить"
-                    },
-                    true,
-                    true,
-                    p,
-                    cx,
-                    |view, window, cx| view.install_ready(window, cx),
-                ));
+                if let Some(snap) = notes_snap.filter(|s| !s.notes.trim().is_empty()) {
+                    panel = panel.child(notes_box(&snap.notes, notes_max, p));
+                }
+                panel = panel.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .flex_shrink_0()
+                        .gap_2()
+                        .child(update_button(
+                            "update-install",
+                            if confirming {
+                                "Подтвердить перезапуск"
+                            } else {
+                                "Перезапустить и установить"
+                            },
+                            true,
+                            true,
+                            p,
+                            cx,
+                            |view, window, cx| view.install_ready(window, cx),
+                        ))
+                        .child(update_button(
+                            "update-skip",
+                            "Пропустить версию",
+                            false,
+                            true,
+                            p,
+                            cx,
+                            |view, _, cx| view.skip_version(cx),
+                        )),
+                );
             }
             UpdatePhase::Error { message, retry } => {
                 panel = panel.child(
@@ -401,8 +483,6 @@ impl Voxhold {
         panel.into_any_element()
     }
 
-    /// The two background switches. They are visible in every phase because
-    /// they change what the next check and the next start will do.
     fn update_prefs_rows(&self, p: theme::Palette, cx: &mut Context<Self>) -> AnyElement {
         let auto = self.update.prefs.auto_download;
         let install = self.update.prefs.install_on_next_start;
@@ -430,9 +510,6 @@ impl Voxhold {
             .into_any_element()
     }
 
-    /// Blocking surface while the helper takes over the installation. The
-    /// process is about to exit, so the window only explains why. The mark and
-    /// the static ring mirror the helper window that follows.
     pub(super) fn update_install_overlay(&self) -> AnyElement {
         let p = self.palette;
         div()
@@ -482,13 +559,47 @@ impl Voxhold {
 
     fn update_note(&self, text: &str, p: theme::Palette) -> AnyElement {
         div()
+            .flex_shrink_0()
             .text_color(ink(p.muted))
             .child(text.to_string())
             .into_any_element()
     }
 }
 
-fn pref_row(
+fn notes_box(raw: &str, notes_max: f32, p: theme::Palette) -> AnyElement {
+    div()
+        .id("update-notes")
+        .debug_selector(|| "update-notes".into())
+        .min_h(px(0.))
+        .max_h(px(notes_max))
+        .overflow_y_scroll()
+        .p(px(8.))
+        .rounded(px(8.))
+        .bg(ink(p.bg))
+        .border_1()
+        .border_color(ink(p.line))
+        .child(changelog::render_changelog(raw, p))
+        .into_any_element()
+}
+
+pub(super) fn transfer_savings_line(snapshot: Option<&ReleaseNotesSnapshot>) -> Option<String> {
+    let snap = snapshot?;
+    if !snap.is_delta {
+        return None;
+    }
+    let transfer = snap.transfer_bytes?;
+    let full = snap.full_bytes?;
+    if transfer == 0 || transfer >= full {
+        return None;
+    }
+    Some(format!(
+        "Дифф обновления: {} из {}",
+        format_bytes(transfer),
+        format_bytes(full)
+    ))
+}
+
+pub(super) fn pref_row(
     id: &'static str,
     label: &'static str,
     enabled: bool,
@@ -517,7 +628,7 @@ fn pref_row(
         .into_any_element()
 }
 
-fn update_button(
+pub(super) fn update_button(
     id: &'static str,
     label: impl Into<String>,
     primary: bool,
@@ -560,7 +671,7 @@ fn update_button(
     button.into_any_element()
 }
 
-fn format_bytes(bytes: u64) -> String {
+pub(super) fn format_bytes(bytes: u64) -> String {
     const KIB: u64 = 1024;
     const MIB: u64 = 1024 * 1024;
     if bytes >= MIB {

@@ -21,6 +21,7 @@
 pub mod apply;
 pub mod check;
 pub mod delta;
+pub mod delta_v2;
 pub mod download;
 pub mod error;
 mod fsutil;
@@ -39,8 +40,9 @@ pub mod verify;
 
 pub use error::{redact_url, Result, UpdateError};
 pub use manifest::{
-    DeltaEntry, FullPackage, Manifest, Offer, SetupPackage, VerifiedManifest, WindowsVersion,
-    BETA_CHANNEL, MAX_PACKAGE_BYTES, SCHEMA_VERSION,
+    DeltaEntry, DeltaV2Entry, FullPackage, Manifest, ManifestV2, Offer, SetupPackage,
+    VerifiedManifest, WindowsVersion, BETA_CHANNEL, MAX_PACKAGE_BYTES, SCHEMA_V2_VERSION,
+    SCHEMA_VERSION,
 };
 pub use package::{PackageFile, PackageIndex, PackedPackage};
 pub use verify::UpdatePublicKey;

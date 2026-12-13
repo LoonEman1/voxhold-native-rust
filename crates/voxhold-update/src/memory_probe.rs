@@ -303,6 +303,7 @@ fn run_stage(
         cancel: CancelToken::new(),
         progress: None,
         phase: None,
+        max_bytes_per_sec: None,
     }));
     match outcome {
         StageOutcome::Ready(staged) => {

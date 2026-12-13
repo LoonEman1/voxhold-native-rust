@@ -17,16 +17,25 @@ UI (иконка, прогресс, отмена, tooltip) подключён в
 Один канал беты в закреплённом репозитории:
 
 ```text
+https://github.com/LoonEman1/voxhold-native-rust/releases/download/beta/latest-v2.json
+https://github.com/LoonEman1/voxhold-native-rust/releases/download/beta/latest-v2.json.sig
 https://github.com/LoonEman1/voxhold-native-rust/releases/download/beta/latest.json
 https://github.com/LoonEman1/voxhold-native-rust/releases/download/beta/latest.json.sig
 ```
 
+Клиент сначала запрашивает `latest-v2.json` и `latest-v2.json.sig` (с заголовком
+`Cache-Control: no-cache` и 3 ретраями `1 s → 3 s → 6 s` при CDN-гонке `404`/`BadSignature`).
+Только при HTTP `404` на `latest-v2.json` происходит откат на `latest.json` (`schema: 1`);
+невалидная подпись или схема на `latest-v2.json` всегда завершаются ошибкой (fail-closed).
+
 В релизе `v<version>` доступны Setup и portable ZIP. Подписанный манифест
-указывает на эти файлы и на опциональные дельты в релизе `beta`.
-В `beta` лежат `latest.json` и `latest.json.sig`, архив подписанной пары
-`manifest-v<version>.json[.sig]` для каждой новой версии и дельты вида
-`VoxHold-delta-<from>-to-<version>.zip`. Апдейтер следует адресам из
-подписанного манифеста и поддерживает оба варианта размещения.
+указывает на эти файлы и на опциональные патчи/дельты в релизе `beta`.
+В `beta` лежат `latest-v2.json[.sig]`, `latest.json[.sig]`, архивы подписанных пар
+`manifest-v2-v<version>.json[.sig]` и `manifest-v<version>.json[.sig]`,
+schema-1 дельта `VoxHold-delta-<from>-to-<version>.zip` (для совместимости со
+старыми клиентами `<= 0.3.0`) и schema-2 патчи `VoxHold-patch-<from>-to-<version>.zip`
+для до 4 предыдущих релизов (`N-1..N-4`). Устаревшие ассеты старше 6 последних
+релизов очищаются при публикации, чтобы не упереться в лимит 1000 ассетов GitHub.
 Токены не используются и не должны требоваться. Разрешён только HTTPS;
 исключение — HTTP на `127.0.0.1`, `::1` или `localhost` для локальной приёмки.
 URL с query-параметрами разрешены, но в логи и ошибки попадает только
@@ -92,6 +101,27 @@ CI загружает версионные файлы канала, провер
 * понижение версии — ошибка `Downgrade`, равная версия — `UpToDate`;
 * дельта выбирается только при совпадении `from_version` и
   `from_package_sha256` и только если её размер меньше полного пакета.
+
+## Схема `latest-v2.json` (schema 2) и `VXZS`-диффы
+
+`latest-v2.json` (`schema: 2`) расширяет манифест подписанной таблицей целевых
+файлов `files: Vec<PackageFile>` и массивом `deltas` с `from_files_sha256`
+(`package::canonical_hash(&base.files)`), ссылающихся на `VoxHold-patch-<from>-to-<to>.zip`.
+
+Внутри patch-бандла `delta.json` (`schema: 2`):
+* `copy` — файл берётся напрямую с диска из `install_dir` с потоковой проверкой
+  размера и SHA-256 (0 байт по сети, без `repack_installed` и Deflate-9);
+* `replace` — полный новый файл в `files/<path>`;
+* `patch` — бинарный словарь-патч `VXZS` в `patches/<path>`:
+  `b"VXZS" + version(1) + target_len(u64 LE) + zstd(base-dict, window_log 10..=27)`.
+  На стороне клиента декодер ограничивает `window_log_max(27)` и читает через
+  `Read::take(expected_size + 1)`, что защищает от OOM на битых патчах.
+* Применяется напрямую в `staging/app/` (`StageMethod::PatchV2`) без создания
+  лишнего 24 МБ `staging/package.zip`. `verify_staged_proof_with` проверяет
+  подпись `staging/manifest.json`, `app/package.json` и точный состав `app/`
+  (`verify_dir_exact`) по подписанному `manifest.files`.
+* `latest.json` (`schema: 1`) и `VXD1`-дельты продолжают генерироваться для
+  полной обратной совместимости с клиентами `<= 0.3.0`.
 
 ## Подпись
 
@@ -355,13 +385,26 @@ updates\<installation-id>\<version>\
 
 * только HTTPS (loopback HTTP — для тестов);
 * лимит `size + 1 МиБ`, проверка `Content-Length` и фактических байтов;
-* `.part` и `Range: bytes=<offset>-`; ответ 206 проверяется по
-  `Content-Range`, ответ 200 начинает загрузку заново;
+* таймаут заголовков 30 с (отменяемый через `CancelToken`) и таймаут чанка 60 с;
+* `.part` + `.part.meta` (`expected_sha256`, `expected_size`) и `Range: bytes=<offset>-`;
+  ответ 206 проверяется по `Content-Range`, ответ 200 начинает загрузку заново;
+  несовпавший `.part.meta` безопасно удаляет устаревший `.part`;
 * отмена через `CancelToken`;
+* динамическое ограничение скорости `CALL_THROTTLE_BPS` (1.5 МиБ/с) через
+  атомарный флаг при активном звонке или трансляции экрана;
 * SHA-256 проверяется после завершения; при несовпадении, отмене или
-  превышении размера `.part` удаляется; при сетевом обрыве `.part`
-  сохраняется для продолжения;
+  превышении размера `.part` и `.part.meta` удаляются; при сетевом обрыве `.part`
+  и `.part.meta` сохраняются в `staging` для продолжения на следующей попытке;
 * URL в ошибках — без query и учётных данных.
+* При неудаче `apply_staged` каталог `staging/app` сохраняется (не удаляется
+  при откате), чтобы сохранялся `apply.log` и оставалась возможность ручного повтора.
+  Перед выходом клиента выполняется pre-flight проверка прав на запись в `install_dir`
+  и его родительский каталог, а после успешного запуска обновлённой версии
+  best-effort обновляется `DisplayVersion` в реестре Inno Setup (`HKCU\...\Uninstall\{6C2A9D54-9B1E-4C6B-8F2B-5C7E0B3F1A21}_is1`),
+  если `InstallLocation` совпадает с `target_dir`.
+* Заметки о выпуске (`ReleaseNotesSnapshot`) сохраняются на всех фазах (`Available`,
+  `Downloading`, `Preparing`, `Ready`, холодный старт из `manifest.json` и
+  `last-installed-notes.json` после обновления) и отображаются в Markdown-виджете.
 
 Память:
 

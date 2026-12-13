@@ -291,8 +291,9 @@ fn fail_apply(arguments: &Arguments, log_path: &Path) -> ExitCode {
             if let Some(version) = version {
                 // The refusal body carries only the version; paths and
                 // errors stay in `apply.log`.
-                let body = format!("{{\"version\":\"{}\"}}", version);
-                if let Err(error) = write_marker(path, body.as_bytes()) {
+                let body = serde_json::to_vec(&serde_json::json!({ "version": version }))
+                    .unwrap_or_default();
+                if let Err(error) = write_marker(path, &body) {
                     log(log_path, &format!("cannot record install refusal: {error}"));
                 }
             }

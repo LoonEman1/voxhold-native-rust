@@ -1031,3 +1031,5 @@ async fn a_ready_marker_is_shown_but_not_applied(cx: &mut TestAppContext) {
         assert!(!v.update.quit_requested);
     });
 }
+
+mod changelog_tests;

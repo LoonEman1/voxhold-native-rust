@@ -155,6 +155,16 @@ pub fn resolve_device(id: &str, devices: &[(u32, String)]) -> Option<u32> {
         .map(|(index, _)| *index)
 }
 
+/// Resolve an input preference against `(winmm_index, friendly_name, endpoint_id)`.
+/// Modern settings save Core Audio endpoint GUIDs; match them exactly before
+/// falling back to legacy `"index:name"` / bare name lookup.
+pub fn resolve_input_device_with_endpoints(
+    id: &str,
+    devices: &[(u32, String, Option<String>)],
+) -> Option<u32> {
+    resolve_output_device(id, devices)
+}
+
 /// Resolve an output preference against `(winmm_index, winmm_name, endpoint_id)`.
 /// Modern settings save Core Audio endpoint GUIDs; match them exactly before
 /// falling back to legacy `"index:name"` / bare name lookup.
@@ -497,10 +507,35 @@ mod windows {
         devices
     }
 
+    pub(super) fn input_devices_with_endpoints() -> Vec<(u32, String, Option<String>)> {
+        let friendly = crate::devices::friendly_names_map();
+        input_devices()
+            .into_iter()
+            .map(|(index, winmm_name)| {
+                let ep = crate::devices::endpoint_id(index);
+                let name = ep
+                    .as_deref()
+                    .and_then(|eid| friendly.get(eid))
+                    .cloned()
+                    .unwrap_or(winmm_name);
+                (index, name, ep)
+            })
+            .collect()
+    }
+
     pub(super) fn output_devices_with_endpoints() -> Vec<(u32, String, Option<String>)> {
+        let friendly = crate::devices::friendly_names_map();
         output_devices()
             .into_iter()
-            .map(|(index, name)| (index, name, crate::devices::output_endpoint_id(index)))
+            .map(|(index, winmm_name)| {
+                let ep = crate::devices::output_endpoint_id(index);
+                let name = ep
+                    .as_deref()
+                    .and_then(|eid| friendly.get(eid))
+                    .cloned()
+                    .unwrap_or(winmm_name);
+                (index, name, ep)
+            })
             .collect()
     }
 
@@ -781,14 +816,26 @@ pub fn tone_available() -> bool {
 
 #[cfg(windows)]
 fn resolve_input_device(id: &str) -> Option<u32> {
-    let devices = windows::input_devices();
-    if let Some(index) = resolve_device(id, &devices) {
+    let devices = windows::input_devices_with_endpoints();
+    if id.is_empty() {
+        if let Some(comm_guid) = crate::devices::default_endpoint_guid(true, true) {
+            if let Some(index) = resolve_input_device_with_endpoints(&comm_guid, &devices) {
+                return Some(index);
+            }
+        }
+        return Some(WAVE_MAPPER);
+    }
+    if let Some(index) = resolve_input_device_with_endpoints(id, &devices) {
         return Some(index);
     }
-    // New preferences store the Core Audio endpoint id (R07b). Resolve it to
-    // the WinMM index only when the display name identifies one device.
+    // Legacy PnP interface ids do not match Core Audio endpoint GUIDs. Resolve
+    // them by full friendly name only when one current input owns that name.
     let name = crate::devices::endpoint_name(id)?;
-    unique_index_by_name(&name, &devices)
+    let names: Vec<(u32, String)> = devices
+        .into_iter()
+        .map(|(index, name, _)| (index, name))
+        .collect();
+    unique_index_by_name(&name, &names)
 }
 
 /// Start the level preview on the selected WinMM input. An unknown id is

@@ -39,6 +39,12 @@ impl Session {
             .create_answer(AnswerOptions::default())
             .await
             .map_err(|_| "Не удалось создать ответ WebRTC.")?;
+        let answer = if self.viewer.is_none() {
+            let munged = enable_opus_fec_dtx(&answer.to_string());
+            SessionDescription::parse(&munged, SdpType::Answer).unwrap_or(answer)
+        } else {
+            answer
+        };
         let sdp = answer.to_string();
         self.peer
             .set_local_description(answer)
@@ -90,9 +96,14 @@ pub(super) struct RemoteSdp {
 impl RemoteSdp {
     pub(super) fn new(sdp: &str) -> Self {
         let mut ufrags = Vec::new();
+        if sdp.trim().is_empty() {
+            return Self { ufrags };
+        }
         for ufrag in sdp
             .lines()
             .filter_map(|line| line.strip_prefix("a=ice-ufrag:"))
+            .map(str::trim)
+            .filter(|ufrag| !ufrag.is_empty())
         {
             if !ufrags.iter().any(|value| value == ufrag) {
                 ufrags.push(ufrag.to_owned());
@@ -112,8 +123,98 @@ impl Candidate {
     pub(super) fn ufrag(&self) -> Option<&str> {
         self.username_fragment
             .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
             .or_else(|| candidate_ufrag(&self.candidate))
     }
+}
+
+/// Ensure Opus `a=fmtp` in `m=audio` sections enables `useinbandfec=1` and `usedtx=1`.
+pub(super) fn enable_opus_fec_dtx(sdp: &str) -> String {
+    let line_ending = if sdp.contains("\r\n") { "\r\n" } else { "\n" };
+    let trailing_newline = sdp.ends_with('\n');
+    let lines: Vec<&str> = sdp.lines().collect();
+
+    // First pass: collect Opus payload types inside `m=audio` sections.
+    let mut opus_pts: Vec<String> = Vec::new();
+    let mut fmtp_pts: Vec<String> = Vec::new();
+    let mut in_audio = false;
+    for &line in &lines {
+        if line.starts_with("m=") {
+            in_audio = line.starts_with("m=audio ");
+            continue;
+        }
+        if !in_audio {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("a=rtpmap:") {
+            if let Some((pt, codec)) = rest.split_once(' ') {
+                if codec.to_ascii_lowercase().starts_with("opus/48000")
+                    && !opus_pts.iter().any(|existing| existing == pt)
+                {
+                    opus_pts.push(pt.to_owned());
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("a=fmtp:") {
+            if let Some((pt, _)) = rest.split_once(' ') {
+                if !fmtp_pts.iter().any(|existing| existing == pt) {
+                    fmtp_pts.push(pt.to_owned());
+                }
+            }
+        }
+    }
+    if opus_pts.is_empty() {
+        return sdp.to_owned();
+    }
+
+    let mut out = Vec::with_capacity(lines.len() + opus_pts.len());
+    in_audio = false;
+    for &line in &lines {
+        if line.starts_with("m=") {
+            in_audio = line.starts_with("m=audio ");
+            out.push(line.to_owned());
+            continue;
+        }
+        if in_audio {
+            if let Some(rest) = line.strip_prefix("a=fmtp:") {
+                if let Some((pt, params)) = rest.split_once(' ') {
+                    if opus_pts.iter().any(|opus| opus == pt) {
+                        let mut tokens: Vec<&str> = params
+                            .split(';')
+                            .map(str::trim)
+                            .filter(|token| !token.is_empty())
+                            .collect();
+                        if !tokens.iter().any(|t| t.starts_with("useinbandfec=")) {
+                            tokens.push("useinbandfec=1");
+                        }
+                        if !tokens.iter().any(|t| t.starts_with("usedtx=")) {
+                            tokens.push("usedtx=1");
+                        }
+                        out.push(format!("a=fmtp:{pt} {}", tokens.join(";")));
+                        continue;
+                    }
+                }
+            }
+            out.push(line.to_owned());
+            if let Some(rest) = line.strip_prefix("a=rtpmap:") {
+                if let Some((pt, _)) = rest.split_once(' ') {
+                    if opus_pts.iter().any(|opus| opus == pt)
+                        && !fmtp_pts.iter().any(|existing| existing == pt)
+                    {
+                        out.push(format!("a=fmtp:{pt} minptime=10;useinbandfec=1;usedtx=1"));
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(line.to_owned());
+    }
+
+    let mut joined = out.join(line_ending);
+    if trailing_newline {
+        joined.push_str(line_ending);
+    }
+    joined
 }
 
 pub(super) fn candidate_ufrag(candidate: &str) -> Option<&str> {

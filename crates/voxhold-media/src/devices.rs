@@ -5,6 +5,23 @@ pub struct AudioDevice {
     pub name: String,
     pub input: bool,
 }
+
+/// Returns `true` when `name` matches a known virtual audio mixer / DSP router
+/// (VoiceMeeter, FxSound, VB-Cable, SteelSeries Sonar, Elgato Wave Link).
+pub fn is_virtual_mixer_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("voicemeeter")
+        || lower.contains("fxsound")
+        || lower.contains("dfx audio")
+        || lower.contains("vb-audio")
+        || lower.contains("vb-cable")
+        || lower.contains("cable input")
+        || lower.contains("cable output")
+        || lower.contains("steelseries sonar")
+        || lower.contains("wave link")
+        || lower.contains("wavelink")
+        || lower.contains("elgato wave")
+}
 #[cfg(windows)]
 mod windows {
     use super::AudioDevice;
@@ -137,22 +154,100 @@ mod windows {
         ) -> windows::core::HRESULT;
     }
 
+    unsafe fn read_friendly_name(
+        device: &windows::Win32::Media::Audio::IMMDevice,
+    ) -> Option<String> {
+        use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
+        use windows::Win32::System::Variant::VT_LPWSTR;
+        use windows::core::Interface;
+
+        unsafe {
+            // IMMDevice vtable[4] = OpenPropertyStore(STGM_READ=0, ppProperties)
+            type OpenPropertyStoreFn = unsafe extern "system" fn(
+                *mut core::ffi::c_void,
+                u32,
+                *mut *mut core::ffi::c_void,
+            )
+                -> windows::core::HRESULT;
+            let raw = device.as_raw();
+            let vtbl = *(raw as *const *const usize);
+            let open_store: OpenPropertyStoreFn =
+                std::mem::transmute::<usize, OpenPropertyStoreFn>(*vtbl.add(4));
+            let mut store_raw: *mut core::ffi::c_void = core::ptr::null_mut();
+            if open_store(raw, 0, &mut store_raw).is_err() || store_raw.is_null() {
+                return None;
+            }
+            let store = IPropertyStoreMinimal::from_raw(store_raw);
+            let mut prop = PROPVARIANT::default();
+            let mut out = None;
+            if store
+                .get_value(&PKEY_DEVICE_FRIENDLY_NAME, &mut prop)
+                .is_ok()
+            {
+                if prop.Anonymous.Anonymous.vt == VT_LPWSTR {
+                    let pwsz = prop.Anonymous.Anonymous.Anonymous.pwszVal;
+                    if !pwsz.is_null() {
+                        if let Ok(friendly) = pwsz.to_string() {
+                            if !friendly.is_empty() {
+                                out = Some(friendly);
+                            }
+                        }
+                    }
+                }
+                let _ = PropVariantClear(&mut prop);
+            }
+            out
+        }
+    }
+
+    /// Direct `IMMDeviceEnumerator::GetDevice` lookup for a Core Audio endpoint
+    /// GUID without enumerating every endpoint on the system.
+    fn friendly_name_for_endpoint(id: &str) -> Option<String> {
+        use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+        use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator};
+        use windows::Win32::System::Com::{
+            CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+        };
+        use windows::core::PCWSTR;
+
+        if id.is_empty() {
+            return None;
+        }
+        let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let co = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let uninit = co.is_ok();
+            if co.is_err() && co != RPC_E_CHANGED_MODE {
+                return None;
+            }
+            let name = (|| -> windows::core::Result<Option<String>> {
+                let enumerator: IMMDeviceEnumerator =
+                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+                let device = enumerator.GetDevice(PCWSTR(wide.as_ptr()))?;
+                Ok(read_friendly_name(&device))
+            })()
+            .ok()
+            .flatten();
+            if uninit {
+                CoUninitialize();
+            }
+            name
+        }
+    }
+
     /// Read untruncated Core Audio friendly names keyed by `IMMDevice::GetId()`.
     /// WinMM caps truncate virtual mixer labels at 31 UTF-16 code units, which
     /// makes `VoiceMeeter Input` / `AUX` / `VAIO3` indistinguishable on Russian Windows.
-    fn friendly_names_by_endpoint() -> std::collections::HashMap<String, String> {
+    pub(crate) fn friendly_names_by_endpoint() -> std::collections::HashMap<String, String> {
         use std::collections::HashMap;
         use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
         use windows::Win32::Media::Audio::{
             DEVICE_STATE_ACTIVE, IMMDeviceEnumerator, MMDeviceEnumerator, eAll,
         };
-        use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
         use windows::Win32::System::Com::{
             CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
             CoUninitialize,
         };
-        use windows::Win32::System::Variant::VT_LPWSTR;
-        use windows::core::Interface;
 
         let mut names = HashMap::new();
         unsafe {
@@ -178,38 +273,8 @@ mod windows {
                     if endpoint_id.is_empty() {
                         continue;
                     }
-                    // IMMDevice vtable[4] = OpenPropertyStore(STGM_READ=0, ppProperties)
-                    type OpenPropertyStoreFn = unsafe extern "system" fn(
-                        *mut core::ffi::c_void,
-                        u32,
-                        *mut *mut core::ffi::c_void,
-                    )
-                        -> windows::core::HRESULT;
-                    let raw = device.as_raw();
-                    let vtbl = *(raw as *const *const usize);
-                    let open_store: OpenPropertyStoreFn =
-                        std::mem::transmute::<usize, OpenPropertyStoreFn>(*vtbl.add(4));
-                    let mut store_raw: *mut core::ffi::c_void = core::ptr::null_mut();
-                    if open_store(raw, 0, &mut store_raw).is_err() || store_raw.is_null() {
-                        continue;
-                    }
-                    let store = IPropertyStoreMinimal::from_raw(store_raw);
-                    let mut prop = PROPVARIANT::default();
-                    if store
-                        .get_value(&PKEY_DEVICE_FRIENDLY_NAME, &mut prop)
-                        .is_ok()
-                    {
-                        if prop.Anonymous.Anonymous.vt == VT_LPWSTR {
-                            let pwsz = prop.Anonymous.Anonymous.Anonymous.pwszVal;
-                            if !pwsz.is_null() {
-                                if let Ok(friendly) = pwsz.to_string() {
-                                    if !friendly.is_empty() {
-                                        names.insert(endpoint_id, friendly);
-                                    }
-                                }
-                            }
-                        }
-                        let _ = PropVariantClear(&mut prop);
+                    if let Some(friendly) = read_friendly_name(&device) {
+                        names.insert(endpoint_id, friendly);
                     }
                 }
                 Ok(())
@@ -219,6 +284,158 @@ mod windows {
             }
         }
         names
+    }
+
+    pub(crate) fn default_endpoint_info(
+        input: bool,
+        communications: bool,
+    ) -> Option<(String, String)> {
+        use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+        use windows::Win32::Media::Audio::{
+            IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eCommunications, eConsole, eRender,
+        };
+        use windows::Win32::System::Com::{
+            CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+            CoUninitialize,
+        };
+
+        unsafe {
+            let co = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let uninit = co.is_ok();
+            if co.is_err() && co != RPC_E_CHANGED_MODE {
+                return None;
+            }
+            let info = (|| -> windows::core::Result<(String, String)> {
+                let enumerator: IMMDeviceEnumerator =
+                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+                let flow = if input { eCapture } else { eRender };
+                let device = if communications {
+                    enumerator
+                        .GetDefaultAudioEndpoint(flow, eCommunications)
+                        .or_else(|_| enumerator.GetDefaultAudioEndpoint(flow, eConsole))?
+                } else {
+                    enumerator.GetDefaultAudioEndpoint(flow, eConsole)?
+                };
+                let id_pwstr = device.GetId()?;
+                let guid = id_pwstr.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(id_pwstr.0 as *const core::ffi::c_void));
+                if guid.is_empty() {
+                    return Err(windows::core::Error::empty());
+                }
+                let friendly = read_friendly_name(&device).unwrap_or_default();
+                Ok((guid, friendly))
+            })()
+            .ok();
+            if uninit {
+                CoUninitialize();
+            }
+            info
+        }
+    }
+
+    pub(crate) fn default_endpoint_guid(input: bool, communications: bool) -> Option<String> {
+        default_endpoint_info(input, communications).map(|(guid, _)| guid)
+    }
+
+    static ENDPOINT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+    pub(crate) fn bump_endpoint_generation() {
+        ENDPOINT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    #[windows::core::implement(windows::Win32::Media::Audio::IMMNotificationClient)]
+    struct EndpointNotificationClient;
+
+    impl windows::Win32::Media::Audio::IMMNotificationClient_Impl for EndpointNotificationClient_Impl {
+        fn OnDeviceStateChanged(
+            &self,
+            _pwstrdeviceid: &windows::core::PCWSTR,
+            _dwnewstate: windows::Win32::Media::Audio::DEVICE_STATE,
+        ) -> windows::core::Result<()> {
+            bump_endpoint_generation();
+            Ok(())
+        }
+
+        fn OnDeviceAdded(
+            &self,
+            _pwstrdeviceid: &windows::core::PCWSTR,
+        ) -> windows::core::Result<()> {
+            bump_endpoint_generation();
+            Ok(())
+        }
+
+        fn OnDeviceRemoved(
+            &self,
+            _pwstrdeviceid: &windows::core::PCWSTR,
+        ) -> windows::core::Result<()> {
+            bump_endpoint_generation();
+            Ok(())
+        }
+
+        fn OnDefaultDeviceChanged(
+            &self,
+            _flow: windows::Win32::Media::Audio::EDataFlow,
+            _role: windows::Win32::Media::Audio::ERole,
+            _pwstrdefaultdeviceid: &windows::core::PCWSTR,
+        ) -> windows::core::Result<()> {
+            bump_endpoint_generation();
+            Ok(())
+        }
+
+        fn OnPropertyValueChanged(
+            &self,
+            _pwstrdeviceid: &windows::core::PCWSTR,
+            _key: &windows::Win32::Foundation::PROPERTYKEY,
+        ) -> windows::core::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct WatcherRegistration {
+        _enumerator: windows::Win32::Media::Audio::IMMDeviceEnumerator,
+        _client: windows::Win32::Media::Audio::IMMNotificationClient,
+    }
+
+    // COM MTA interfaces are agile across threads when MTA usage is incremented.
+    unsafe impl Send for WatcherRegistration {}
+    unsafe impl Sync for WatcherRegistration {}
+
+    static ENDPOINT_WATCHER: std::sync::OnceLock<Option<WatcherRegistration>> =
+        std::sync::OnceLock::new();
+
+    pub(crate) fn ensure_endpoint_watcher() {
+        use windows::Win32::Media::Audio::{
+            IMMDeviceEnumerator, IMMNotificationClient, MMDeviceEnumerator,
+        };
+        use windows::Win32::System::Com::{
+            CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoIncrementMTAUsage,
+            CoInitializeEx, CoUninitialize,
+        };
+
+        let _ = ENDPOINT_WATCHER.get_or_init(|| unsafe {
+            let _ = CoIncrementMTAUsage();
+            let co = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let uninit = co.is_ok();
+            let reg = (|| -> windows::core::Result<WatcherRegistration> {
+                let enumerator: IMMDeviceEnumerator =
+                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+                let client: IMMNotificationClient = EndpointNotificationClient.into();
+                enumerator.RegisterEndpointNotificationCallback(&client)?;
+                Ok(WatcherRegistration {
+                    _enumerator: enumerator,
+                    _client: client,
+                })
+            })()
+            .ok();
+            if uninit {
+                CoUninitialize();
+            }
+            reg
+        });
+    }
+
+    pub(crate) fn endpoint_generation() -> u64 {
+        ENDPOINT_GENERATION.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Stable Core Audio endpoint id for a WinMM output index. The ADM exposes
@@ -290,15 +507,14 @@ mod windows {
     /// interface id from settings written before the switch to the endpoint
     /// id.
     pub fn endpoint_name(id: &str) -> Option<String> {
-        let friendly = friendly_names_by_endpoint();
-        if let Some(name) = friendly.get(id) {
-            return Some(name.clone());
+        if let Some(name) = friendly_name_for_endpoint(id) {
+            return Some(name);
         }
         for index in 0..unsafe { waveInGetNumDevs() } {
             let ep = endpoint_id(index);
             if ep.as_deref() == Some(id) || legacy_interface_id(index).as_deref() == Some(id) {
-                if let Some(name) = ep.as_deref().and_then(|eid| friendly.get(eid)) {
-                    return Some(name.clone());
+                if let Some(name) = ep.as_deref().and_then(friendly_name_for_endpoint) {
+                    return Some(name);
                 }
                 let mut caps: WaveInCaps = unsafe { zeroed() };
                 if unsafe {
@@ -394,6 +610,31 @@ pub(crate) fn endpoint_name(id: &str) -> Option<String> {
     windows::endpoint_name(id)
 }
 
+#[cfg(windows)]
+pub(crate) fn friendly_names_map() -> std::collections::HashMap<String, String> {
+    windows::friendly_names_by_endpoint()
+}
+
+#[cfg(windows)]
+pub(crate) fn default_endpoint_guid(input: bool, communications: bool) -> Option<String> {
+    windows::default_endpoint_guid(input, communications)
+}
+
+#[cfg(windows)]
+pub(crate) fn default_endpoint_info(input: bool, communications: bool) -> Option<(String, String)> {
+    windows::default_endpoint_info(input, communications)
+}
+
+#[cfg(windows)]
+pub(crate) fn ensure_endpoint_watcher() {
+    windows::ensure_endpoint_watcher();
+}
+
+#[cfg(windows)]
+pub(crate) fn endpoint_generation() -> u64 {
+    windows::endpoint_generation()
+}
+
 /// Public migration helper for the settings tab: turn an old WinMM interface
 /// id into the Core Audio endpoint id that new preferences store.
 pub fn canonical_input_id(id: &str) -> Option<String> {
@@ -426,4 +667,52 @@ pub(crate) fn legacy_interface_id(_index: u32) -> Option<String> {
 #[cfg(not(windows))]
 pub(crate) fn endpoint_name(_id: &str) -> Option<String> {
     None
+}
+
+#[cfg(not(windows))]
+pub(crate) fn friendly_names_map() -> std::collections::HashMap<String, String> {
+    std::collections::HashMap::new()
+}
+
+#[cfg(not(windows))]
+pub(crate) fn default_endpoint_guid(_input: bool, _communications: bool) -> Option<String> {
+    None
+}
+
+#[cfg(not(windows))]
+pub(crate) fn default_endpoint_info(
+    _input: bool,
+    _communications: bool,
+) -> Option<(String, String)> {
+    None
+}
+
+#[cfg(not(windows))]
+pub(crate) fn ensure_endpoint_watcher() {}
+
+#[cfg(not(windows))]
+pub(crate) fn endpoint_generation() -> u64 {
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn virtual_mixer_names_are_recognized() {
+        for name in [
+            "VoiceMeeter Input (VB-Audio VoiceMeeter VAIO)",
+            "VoiceMeeter Aux Input (VB-Audio VoiceMeeter AUX VAIO)",
+            "VoiceMeeter VAIO3 Input",
+            "FxSound Speakers (FxSound Audio Enhancer)",
+            "CABLE Input (VB-Audio Virtual Cable)",
+            "SteelSeries Sonar - Chat",
+            "Wave Link System (Elgato Wave:3)",
+        ] {
+            assert!(is_virtual_mixer_name(name), "expected mixer: {name}");
+        }
+        assert!(!is_virtual_mixer_name("Speakers (Realtek(R) Audio)"));
+        assert!(!is_virtual_mixer_name("Headphones (Sony WH-1000XM5)"));
+    }
 }

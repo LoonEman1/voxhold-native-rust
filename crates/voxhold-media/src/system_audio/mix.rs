@@ -28,17 +28,18 @@ use std::{
 use super::{
     AudioProducer, BLOCK_FRAMES, BLOCK_SAMPLES, CHANNELS, MAX_QUEUE_BLOCKS, SAMPLE_RATE,
     plan::{AudioSessionSnapshot, CapturePlan},
-    process_tree::ProcessTree,
-    timeline::{
-        BlockClock, StampPolicy, TimedBlock, Timeline, align_block, monotonic_clock, monotonic_now,
-    },
+    timeline::{BlockClock, TimedBlock, Timeline, monotonic_clock, monotonic_now},
 };
 
 mod open;
 pub use open::{PreparedRoot, RootOpenFailure, RootOpener};
 use open::{RequestEpochs, SharedEpochs, current_epoch};
+mod process_loopback;
+pub use process_loopback::ProcessLoopbackFactory;
 mod retire;
 pub(crate) use retire::Retirer;
+mod track;
+use track::{FadeOut, Track};
 
 /// A short 2.5 ms ramp. It is applied per source, not across the whole mix, so
 /// a start or stop cannot hide a duplicate from another source.
@@ -203,181 +204,6 @@ pub trait CaptureSourceFactory: Send {
     ) -> Result<Box<dyn CaptureSource>, SourceOpenError>;
 }
 
-struct Track {
-    source: Option<Box<dyn CaptureSource>>,
-    queue: VecDeque<TimedBlock>,
-    /// Last sample delivered by this source, used for a per-source fade.
-    last: [i16; CHANNELS as usize],
-    playing: bool,
-    /// Cumulative counters of this root before this open. They keep a
-    /// remove/re-add from resetting the public statistics.
-    base_dropped: u64,
-    base_late: u64,
-    queue_dropped: u64,
-    late: u64,
-    source_dropped: u64,
-}
-
-impl Track {
-    fn new(source: Box<dyn CaptureSource>, base_dropped: u64, base_late: u64) -> Self {
-        Self {
-            source: Some(source),
-            queue: VecDeque::with_capacity(MAX_QUEUE_BLOCKS),
-            last: [0; CHANNELS as usize],
-            playing: false,
-            base_dropped,
-            base_late,
-            queue_dropped: 0,
-            late: 0,
-            source_dropped: 0,
-        }
-    }
-
-    fn total_dropped(&self) -> u64 {
-        self.base_dropped
-            .saturating_add(self.queue_dropped)
-            .saturating_add(self.source_dropped)
-    }
-
-    fn total_late(&self) -> u64 {
-        self.base_late.saturating_add(self.late)
-    }
-
-    fn refresh_source_dropped(&mut self) {
-        self.source_dropped = self.source.as_ref().map_or(0, |source| source.dropped());
-    }
-
-    /// Move everything currently available into the bounded queue. The loop is
-    /// capped, so a misbehaving source cannot hold the engine tick.
-    fn pump(&mut self, now_frame: u64) {
-        for _ in 0..MAX_QUEUE_BLOCKS {
-            let next = match self.source.as_mut() {
-                Some(source) => source.poll(now_frame),
-                None => break,
-            };
-            let Some(mut block) = next else {
-                break;
-            };
-            if !block.is_full_block() {
-                self.queue_dropped += 1;
-                continue;
-            }
-            block.start_frame = align_block(block.start_frame);
-            if self.queue.len() >= MAX_QUEUE_BLOCKS {
-                self.queue.pop_front();
-                self.queue_dropped += 1;
-            }
-            self.queue.push_back(block);
-        }
-        self.refresh_source_dropped();
-    }
-
-    /// Add this source's contribution for `position` into `out`. A block that
-    /// starts before the master position is stale: it is counted and dropped,
-    /// never replayed. A block that starts later stays queued for its slot.
-    fn render(&mut self, position: u64, out: &mut [i32; BLOCK_SAMPLES]) {
-        self.pump(position);
-        while self
-            .queue
-            .front()
-            .is_some_and(|block| block.start_frame < position)
-        {
-            self.queue.pop_front();
-            self.queue_dropped += 1;
-            self.late += 1;
-        }
-        let block = match self.queue.front() {
-            Some(block) if block.start_frame == position => self.queue.pop_front(),
-            _ => None,
-        };
-        match block {
-            Some(block) => {
-                if self.playing {
-                    self.add_block(&block.samples, out);
-                } else {
-                    self.add_with_fade_in(&block.samples, out);
-                }
-                self.playing = true;
-                let channels = CHANNELS as usize;
-                let last_frame = (BLOCK_FRAMES as usize - 1) * channels;
-                self.last
-                    .copy_from_slice(&block.samples[last_frame..last_frame + channels]);
-            }
-            None if self.playing => {
-                self.add_fade_out(out);
-                self.playing = false;
-                self.last = [0; CHANNELS as usize];
-            }
-            None => {}
-        }
-        self.refresh_source_dropped();
-    }
-
-    /// A steady source block must not be attenuated: the fade belongs only to
-    /// the first block after a start or resume, never to every 10 ms block.
-    fn add_block(&self, input: &[i16], out: &mut [i32; BLOCK_SAMPLES]) {
-        for (target, sample) in out.iter_mut().zip(input.iter()) {
-            *target += i32::from(*sample);
-        }
-    }
-
-    fn add_with_fade_in(&self, input: &[i16], out: &mut [i32; BLOCK_SAMPLES]) {
-        for frame in 0..BLOCK_FRAMES as usize {
-            let step = (frame + 1).min(RAMP_FRAMES) as i32;
-            for channel in 0..CHANNELS as usize {
-                let index = frame * CHANNELS as usize + channel;
-                let sample = i32::from(input[index]);
-                let value = if frame < RAMP_FRAMES {
-                    let last = i32::from(self.last[channel]);
-                    (last * (RAMP_FRAMES as i32 - step) + sample * step) / RAMP_FRAMES as i32
-                } else {
-                    sample
-                };
-                out[index] += value;
-            }
-        }
-    }
-
-    fn add_fade_out(&self, out: &mut [i32; BLOCK_SAMPLES]) {
-        FadeOut { last: self.last }.add(out);
-    }
-
-    /// Hand the source to the stopper thread and return the cumulative
-    /// counters. `stop`/join must never run on the audio tick: a broken device
-    /// may hold the join for its full timeout.
-    fn take_for_retire(&mut self) -> (Option<Box<dyn CaptureSource>>, u64, u64) {
-        self.refresh_source_dropped();
-        let cleared = self.queue.len() as u64;
-        self.queue.clear();
-        self.queue_dropped = self.queue_dropped.saturating_add(cleared);
-        let dropped = self.total_dropped();
-        let late = self.total_late();
-        (self.source.take(), dropped, late)
-    }
-
-    fn fade_out(&self) -> Option<FadeOut> {
-        self.playing.then_some(FadeOut { last: self.last })
-    }
-}
-
-/// One block of fade-to-silence after a source is removed or fails. It is mixed into the next output block so unlinking a source does not click.
-struct FadeOut {
-    last: [i16; CHANNELS as usize],
-}
-
-impl FadeOut {
-    fn add(&self, out: &mut [i32; BLOCK_SAMPLES]) {
-        for frame in 0..RAMP_FRAMES {
-            let step = (frame + 1) as i32;
-            let remaining = RAMP_FRAMES as i32 - step;
-            for channel in 0..CHANNELS as usize {
-                let index = frame * CHANNELS as usize + channel;
-                out[index] += i32::from(self.last[channel]) * remaining / RAMP_FRAMES as i32;
-            }
-        }
-    }
-}
-
 /// One `AudioProducer` for the whole monitor mix.
 pub struct MultiSourceProducer {
     factory: Arc<Mutex<Box<dyn CaptureSourceFactory>>>,
@@ -393,6 +219,7 @@ pub struct MultiSourceProducer {
     retirer: Retirer,
     pending_errors: VecDeque<MixError>,
     fade_outs: Vec<FadeOut>,
+    failed_scratch: Vec<(u32, String)>,
 }
 
 impl MultiSourceProducer {
@@ -437,6 +264,7 @@ impl MultiSourceProducer {
             retirer: Retirer::new(),
             pending_errors: VecDeque::new(),
             fade_outs: Vec::new(),
+            failed_scratch: Vec::new(),
         };
         for root in &plan.roots {
             if let Err(error) = producer.open_and_insert(*root, None) {
@@ -788,35 +616,45 @@ impl AudioProducer for MultiSourceProducer {
     fn next_block(&mut self) -> Option<Vec<i16>> {
         let position = self.timeline.position();
         let mut mixed = [0_i32; BLOCK_SAMPLES];
-        let mut failed = Vec::new();
+        let mut recycle: Option<Vec<i16>> = None;
+        self.failed_scratch.clear();
         let Self {
-            tracks, statuses, ..
+            tracks,
+            statuses,
+            failed_scratch,
+            ..
         } = self;
         for (&root, track) in tracks.iter_mut() {
             let failure = track.source.as_ref().and_then(|source| source.failure());
             if let Some(detail) = failure {
-                failed.push((root, detail));
+                failed_scratch.push((root, detail));
                 continue;
             }
-            track.render(position, &mut mixed);
+            track.render(position, &mut mixed, &mut recycle);
             if let Some(status) = statuses.get_mut(&root) {
                 status.dropped = track.total_dropped();
                 status.late = track.total_late();
             }
         }
-        for (root, detail) in failed {
-            self.fail_root(root, detail);
+        if !self.failed_scratch.is_empty() {
+            let count = self.failed_scratch.len();
+            for index in 0..count {
+                let (root, detail) =
+                    std::mem::replace(&mut self.failed_scratch[index], (0, String::new()));
+                self.fail_root(root, detail);
+            }
+            self.failed_scratch.clear();
         }
         for fade in self.fade_outs.drain(..) {
             fade.add(&mut mixed);
         }
         self.timeline.advance();
-        Some(
-            mixed
-                .iter()
-                .map(|sample| (*sample).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16)
-                .collect(),
-        )
+        let mut out = recycle.unwrap_or_else(|| Vec::with_capacity(BLOCK_SAMPLES));
+        out.resize(BLOCK_SAMPLES, 0);
+        for (slot, &sample) in out.iter_mut().zip(mixed.iter()) {
+            *slot = sample.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        }
+        Some(out)
     }
 
     /// Per-root failures are queued and reported in [`RootStatus`]. Only when
@@ -839,157 +677,6 @@ impl AudioProducer for MultiSourceProducer {
 impl Drop for MultiSourceProducer {
     fn drop(&mut self) {
         self.stop_all();
-    }
-}
-
-/// Production adapter: one Windows process-loopback capture per root.
-///
-/// The factory never asks for a whole-device scope. Every open is identity
-/// checked against a **fresh** process snapshot twice: before activation and
-/// again after the capture is open. A mismatch stops the capture. The expected
-/// session may come from [`Self::expect`] (initial plan) or from
-/// `session` passed by a runtime add.
-///
-/// Residual window: `SystemAudio`'s internal retry/reopen after a device change does not rerun `same_process`; this slice is fail-closed at each factory open, with that window documented.
-pub struct ProcessLoopbackFactory {
-    expected: BTreeMap<u32, AudioSessionSnapshot>,
-    provider: Option<Box<dyn FnMut() -> Result<ProcessTree, String> + Send>>,
-    opener: Option<Box<dyn FnMut(u32) -> Result<Box<dyn CaptureSource>, SourceOpenError> + Send>>,
-}
-
-impl Default for ProcessLoopbackFactory {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ProcessLoopbackFactory {
-    pub fn new() -> Self {
-        Self {
-            expected: BTreeMap::new(),
-            provider: None,
-            opener: None,
-        }
-    }
-
-    /// Provide a fresh process snapshot for every open. The callback must
-    /// enumerate the process table again; returning a cached tree reopens the
-    /// PID-reuse window. Without a provider, `open` fails closed.
-    pub fn with_process_tree_provider(
-        mut self,
-        provider: impl FnMut() -> Result<ProcessTree, String> + Send + 'static,
-    ) -> Self {
-        self.provider = Some(Box::new(provider));
-        self
-    }
-
-    /// Require the planned session identity. [`super::enumerator::same_process`]
-    /// checks the PID and creation time against the fresh snapshot before the
-    /// capture opens.
-    pub fn expect(&mut self, session: AudioSessionSnapshot) {
-        self.expected.insert(session.pid, session);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_test_opener(
-        mut self,
-        opener: impl FnMut(u32) -> Result<Box<dyn CaptureSource>, SourceOpenError> + Send + 'static,
-    ) -> Self {
-        self.opener = Some(Box::new(opener));
-        self
-    }
-}
-
-impl CaptureSourceFactory for ProcessLoopbackFactory {
-    fn open(
-        &mut self,
-        root: u32,
-        _clock: BlockClock,
-        session: Option<&AudioSessionSnapshot>,
-    ) -> Result<Box<dyn CaptureSource>, SourceOpenError> {
-        let expected = session
-            .cloned()
-            .or_else(|| self.expected.get(&root).cloned());
-        let Some(session) = expected.filter(|session| session.pid == root) else {
-            return Err(SourceOpenError::identity_changed());
-        };
-        let Some(provider) = self.provider.as_mut() else {
-            return Err(SourceOpenError::snapshot_unavailable(
-                "Нет источника свежего снимка процессов.",
-            ));
-        };
-        let tree_before = provider().map_err(SourceOpenError::snapshot_unavailable)?;
-        if !super::enumerator::same_process(&session, &tree_before) {
-            return Err(SourceOpenError::identity_changed());
-        }
-
-        let mut source: Box<dyn CaptureSource> = if let Some(opener) = self.opener.as_mut() {
-            opener(root)?
-        } else {
-            let capture = super::SystemAudio::start(super::CaptureScope::Process { pid: root })
-                .map_err(SourceOpenError::capture)?;
-            Box::new(ProcessLoopbackSource {
-                capture: Some(capture),
-                stamp: StampPolicy::new(),
-            })
-        };
-
-        // The PID can be reused between the pre-check and activation. Check a
-        // second fresh snapshot after the capture is open; on mismatch stop it
-        // instead of mixing another process.
-        let Some(provider) = self.provider.as_mut() else {
-            source.stop();
-            return Err(SourceOpenError::snapshot_unavailable(
-                "Снимок процессов исчез после открытия.",
-            ));
-        };
-        let tree_after = match provider() {
-            Ok(tree) => tree,
-            Err(error) => {
-                source.stop();
-                return Err(SourceOpenError::snapshot_unavailable(error));
-            }
-        };
-        if !super::enumerator::same_process(&session, &tree_after) {
-            source.stop();
-            return Err(SourceOpenError::identity_changed());
-        }
-        // Persist a session supplied by an identity-aware add so a later bare
-        // re-add still has a proven identity to check against.
-        self.expected.insert(root, session);
-        Ok(source)
-    }
-}
-
-struct ProcessLoopbackSource {
-    capture: Option<super::SystemAudio>,
-    stamp: StampPolicy,
-}
-
-impl CaptureSource for ProcessLoopbackSource {
-    fn poll(&mut self, now_frame: u64) -> Option<TimedBlock> {
-        let block = self.capture.as_mut()?.next_block()?;
-        // Stamp from the master tick, never from a fresh QPC read: a slow pump
-        // would otherwise run ahead of the timeline and stay silent forever.
-        let start = self.stamp.stamp(now_frame);
-        Some(TimedBlock {
-            start_frame: start,
-            samples: block,
-        })
-    }
-
-    fn failure(&self) -> Option<String> {
-        self.capture.as_ref().and_then(|capture| capture.failure())
-    }
-
-    fn dropped(&self) -> u64 {
-        self.capture.as_ref().map_or(0, super::SystemAudio::dropped)
-    }
-
-    fn stop(&mut self) {
-        // Dropping the `SystemAudio` joins its worker with the existing bounded
-        // timeout; the field also makes a second stop a no-op.
-        self.capture = None;
     }
 }
 

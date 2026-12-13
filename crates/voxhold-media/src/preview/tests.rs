@@ -259,3 +259,46 @@ fn a_cue_sample_follows_the_frontend_oscillator_and_envelope() {
         samples[index]
     );
 }
+
+#[test]
+fn input_endpoint_guid_resolves_over_31_char_russian_and_voicemeeter_names() {
+    let devices = vec![
+        (
+            0,
+            "Микрофон (VB-Audio VoiceMeeter VAIO) длинное имя устройства".to_owned(),
+            Some("{0.0.1.00000000}.{aaaaaaaa-1111-1111-1111-111111111111}".to_owned()),
+        ),
+        (
+            1,
+            "Микрофон (VB-Audio VoiceMeeter AUX VAIO) длинное имя устройства".to_owned(),
+            Some("{0.0.1.00000000}.{bbbbbbbb-2222-2222-2222-222222222222}".to_owned()),
+        ),
+        (
+            2,
+            "Микрофон (USB Audio Device Long Name Exceeding 31 Chars)".to_owned(),
+            Some("{0.0.1.00000000}.{cccccccc-3333-3333-3333-333333333333}".to_owned()),
+        ),
+    ];
+    assert_eq!(
+        resolve_input_device_with_endpoints(
+            "{0.0.1.00000000}.{bbbbbbbb-2222-2222-2222-222222222222}",
+            &devices
+        ),
+        Some(1)
+    );
+    assert_eq!(
+        resolve_input_device_with_endpoints(
+            "{0.0.1.00000000}.{cccccccc-3333-3333-3333-333333333333}",
+            &devices
+        ),
+        Some(2)
+    );
+    assert_eq!(
+        resolve_input_device_with_endpoints("", &devices),
+        Some(WAVE_MAPPER)
+    );
+    assert_eq!(
+        resolve_input_device_with_endpoints("missing-guid", &devices),
+        None
+    );
+}

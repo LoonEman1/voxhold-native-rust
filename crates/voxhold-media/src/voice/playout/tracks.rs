@@ -60,17 +60,36 @@ impl TrackSet {
 
     /// Drop handles whose stream ended on its own. The task already removed
     /// the source from the mixer, so the id must not be reattached later.
-    pub(crate) fn prune(&mut self) {
+    pub(crate) fn prune(&mut self) -> Vec<String> {
         let ended: Vec<String> = self
             .tasks
             .iter()
             .filter(|(_, attachment)| attachment.task.is_finished())
             .map(|(id, _)| id.clone())
             .collect();
-        for id in ended {
-            self.tasks.remove(&id);
-            self.known.remove(&id);
+        for id in &ended {
+            self.tasks.remove(id);
+            self.known.remove(id);
         }
+        ended
+    }
+
+    /// Track ids currently owned by live attachment tasks or waiting to attach.
+    pub(crate) fn active_ids(&self) -> std::collections::HashSet<String> {
+        let mut ids: std::collections::HashSet<String> = self.tasks.keys().cloned().collect();
+        ids.extend(
+            self.known
+                .iter()
+                .filter(|(_, track)| track.state() == RtcTrackState::Live)
+                .map(|(id, _)| id.clone()),
+        );
+        ids.extend(
+            self.pending
+                .iter()
+                .filter(|(_, track)| track.state() == RtcTrackState::Live)
+                .map(|(id, _)| id.clone()),
+        );
+        ids
     }
 
     /// Attach every queued receiver to `playout`. A re-offered id closes its
@@ -174,6 +193,13 @@ impl TrackSet {
     #[cfg(test)]
     pub(crate) fn attached_to(&self, track_id: &str) -> Option<u64> {
         self.tasks.get(track_id).map(|attachment| attachment.mixer)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_remove(&mut self, track_id: &str) {
+        self.close(track_id);
+        self.known.remove(track_id);
+        self.pending.retain(|(id, _)| id != track_id);
     }
 
     #[cfg(test)]

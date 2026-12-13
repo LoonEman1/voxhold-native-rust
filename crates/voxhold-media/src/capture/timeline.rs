@@ -97,9 +97,12 @@ pub struct PcmJitter {
     /// True until the reserve exists, and again after every underrun.
     buffering: bool,
     next_tick: Option<Instant>,
-    /// Last sample handed to the source, used only to ramp an empty underrun
-    /// to silence instead of stepping from full scale to zero.
+    /// Last sample handed to the source (post-DSP), used only to ramp an
+    /// empty underrun to silence instead of stepping from full scale to zero.
     last_sample: i16,
+    /// Last raw pre-DSP sample emitted by `tick`, used by `splice_from_last`
+    /// before `BlockProcessor` applies gain so 200% `input_gain` never double-boosts.
+    last_raw_sample: i16,
     underruns: u64,
     overflow_blocks: u64,
     dropped_blocks: u64,
@@ -129,6 +132,7 @@ impl PcmJitter {
             buffering: true,
             next_tick: None,
             last_sample: 0,
+            last_raw_sample: 0,
             underruns: 0,
             overflow_blocks: 0,
             dropped_blocks: 0,
@@ -172,6 +176,7 @@ impl PcmJitter {
         self.buffering = true;
         self.next_tick = None;
         self.last_sample = 0;
+        self.last_raw_sample = 0;
         self.ramp_pending = true;
         self.splice_pending = false;
     }
@@ -240,6 +245,7 @@ impl PcmJitter {
             } else {
                 self.splice_from_last(out);
             }
+            self.last_raw_sample = out[BLOCK - 1];
             Tick::Send
         } else {
             self.underrun(out);
@@ -338,14 +344,15 @@ impl PcmJitter {
         }
     }
 
-    /// Crossfade the first 2 ms after an overflow eviction from `last_sample`
-    /// so CPU-starved buffer drops never emit a raw full-scale step click.
+    /// Crossfade the first 5 ms (`FADE_SAMPLES` = 240 samples) after an
+    /// overflow eviction from `last_raw_sample` (pre-DSP) so CPU-starved
+    /// buffer drops never emit a raw step click or double-amplify under gain.
     fn splice_from_last(&mut self, out: &mut [i16; BLOCK]) {
         if !self.splice_pending {
             return;
         }
         self.splice_pending = false;
-        let last = i32::from(self.last_sample);
+        let last = i32::from(self.last_raw_sample);
         let length = FADE_SAMPLES as i32;
         for (index, sample) in out.iter_mut().take(FADE_SAMPLES).enumerate() {
             let weight = index as i32;
@@ -389,6 +396,7 @@ impl PcmJitter {
         self.dropped_blocks += (self.samples.len() / BLOCK) as u64;
         self.samples.clear();
         self.last_sample = 0;
+        self.last_raw_sample = 0;
         self.splice_pending = false;
         self.buffering = true;
         self.next_tick = None;
@@ -889,7 +897,7 @@ mod tests {
         assert_eq!(out[0], 12_000, "first sample matches previous block tail");
         assert_eq!(
             out[FADE_SAMPLES], -12_000,
-            "full amplitude resumes after 2 ms splice"
+            "full amplitude resumes after 5 ms splice"
         );
         assert!(
             max_step <= 300,

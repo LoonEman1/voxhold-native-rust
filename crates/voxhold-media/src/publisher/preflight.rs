@@ -73,6 +73,29 @@ pub fn run(
     cancelled: &AtomicBool,
     budget: Duration,
 ) -> Result<PreflightReport, String> {
+    if request.encoder.is_gpu() {
+        #[cfg(windows)]
+        {
+            if cancelled.load(Ordering::SeqCst) {
+                return Err(PREFLIGHT_CANCELLED.into());
+            }
+            match crate::screen_capture::wgc::preflight_source(&request.source) {
+                Ok(Some((width, height))) => {
+                    return finish_preflight_checks(
+                        request,
+                        width,
+                        height,
+                        cancelled,
+                        &SystemPlatform,
+                    );
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    return Err(format!("Новая настройка не открылась: {error}"));
+                }
+            }
+        }
+    }
     run_with(request, cancelled, budget, |source, target, fps, latest| {
         // A preflight validates the device only: its temporary capture never
         // feeds the on-air card, so the preview demand stays disabled.
@@ -80,6 +103,47 @@ pub fn run(
         ScreenCapture::start(source, target, fps, latest, demand)
             .map_err(|error| format!("Новая настройка не открылась: {error}"))
             .map(|capture| Box::new(capture) as Box<dyn PreflightCapture>)
+    })
+}
+
+fn finish_preflight_checks(
+    request: &PublishRequest,
+    width: u32,
+    height: u32,
+    cancelled: &AtomicBool,
+    platform: &dyn AudioPlatform,
+) -> Result<PreflightReport, String> {
+    // The capturer is addressed by a numeric monitor id for the moment the
+    // real capture starts. If the display configuration changed between the
+    // picker and this check, that id may now name another screen.
+    if let Err(error) = crate::screen_capture::confirm_source_topology(&request.source) {
+        return Err(format!(
+            "{}. Текущая трансляция не тронута.",
+            error.message()
+        ));
+    }
+    if cancelled.load(Ordering::SeqCst) {
+        return Err(PREFLIGHT_CANCELLED.into());
+    }
+    let mut audio_scope = None;
+    if request.audio {
+        // Validate the same normalized scope and route the engine will start
+        // without spawning a live refresh worker or retiring a whole mixer.
+        audio_scope = wire::preflight_request_audio(
+            true,
+            request.effective_audio_scope(),
+            &request.source,
+            cancelled,
+            platform,
+        )?;
+    }
+    if cancelled.load(Ordering::SeqCst) {
+        return Err(PREFLIGHT_CANCELLED.into());
+    }
+    Ok(PreflightReport {
+        width,
+        height,
+        audio_scope,
     })
 }
 
@@ -153,39 +217,9 @@ where
                 .into(),
         );
     };
-    // The capturer is addressed by a numeric monitor id for the moment the
-    // real capture starts. If the display configuration changed between the
-    // picker and this first frame, that id may now name another screen.
-    if let Err(error) = crate::screen_capture::confirm_source_topology(&request.source) {
-        return Err(format!(
-            "{}. Текущая трансляция не тронута.",
-            error.message()
-        ));
-    }
-    if cancelled.load(Ordering::SeqCst) {
-        return Err(PREFLIGHT_CANCELLED.into());
-    }
-    let mut audio_scope = None;
-    if request.audio {
-        // Validate the same normalized scope and route the engine will start
-        // without spawning a live refresh worker or retiring a whole mixer.
-        audio_scope = wire::preflight_request_audio(
-            true,
-            request.effective_audio_scope(),
-            &request.source,
-            cancelled,
-            platform,
-        )?;
-    }
-    if cancelled.load(Ordering::SeqCst) {
-        return Err(PREFLIGHT_CANCELLED.into());
-    }
+    let report = finish_preflight_checks(request, width, height, cancelled, platform)?;
     drop(capture);
-    Ok(PreflightReport {
-        width,
-        height,
-        audio_scope,
-    })
+    Ok(report)
 }
 
 /// The quality a preflight opened, for a test that cannot touch a device.
@@ -291,6 +325,25 @@ mod tests {
         let error = run(&request(), &cancelled, PREFLIGHT_BUDGET)
             .expect_err("a cancelled preflight must not open a device");
         assert!(error.contains("отменена"), "{error}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gpu_preflight_validates_missing_window_without_desktop_capturer() {
+        let mut req = request();
+        req.source.kind = SourceKind::Window;
+        req.source.id = 0;
+        req.source.monitor = None;
+        req.encoder = crate::video_encoder::EncoderPlan {
+            backend: crate::video_encoder::EncoderBackend::Gpu,
+            adapter: None,
+            profile: None,
+            generation: 1,
+        };
+        let cancelled = AtomicBool::new(false);
+        let error = run(&req, &cancelled, PREFLIGHT_BUDGET)
+            .expect_err("invalid window HWND must fail lightweight GPU preflight");
+        assert!(error.contains("не существует"), "{error}");
     }
 
     struct UnconfirmedMonitor;

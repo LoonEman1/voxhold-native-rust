@@ -29,10 +29,10 @@ fn publish_frame(
         .lock()
         .ok()
         .and_then(|mut slot| {
-            // A frame from another selection is not a buffer to reclaim.
-            slot.take()
-                .filter(|frame| frame.selection == selection)
-                .map(|frame| frame.bgra)
+            slot.take().map(|mut frame| {
+                frame.bgra.clear();
+                frame.bgra
+            })
         })
         .unwrap_or_default();
     let (width, height) = (render.width(), render.height());

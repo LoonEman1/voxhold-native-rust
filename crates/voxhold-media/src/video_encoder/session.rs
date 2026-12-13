@@ -417,6 +417,10 @@ pub trait GpuEncoder: Send {
     /// Take the oldest encoded access unit, if any.
     fn next_packet(&mut self) -> Option<EncodedAccessUnit>;
 
+    /// Return a consumed encoded access unit's payload buffer for reuse so
+    /// steady-state 60-120 Hz encoding avoids per-packet heap allocations.
+    fn recycle_packet(&mut self, _packet: EncodedAccessUnit) {}
+
     /// The pass-through encoder asked for a keyframe (PLI/FIR or an internal
     /// reconfiguration).
     fn request_keyframe(&mut self);
@@ -476,6 +480,29 @@ pub fn open_zero_copy_gpu_encoder(
     preview: Arc<PreviewStore>,
     demand: Arc<PreviewDemand>,
 ) -> Result<Box<dyn GpuEncoder>, String> {
+    open_zero_copy_gpu_encoder_for_resolution(
+        source,
+        adapter,
+        codec,
+        query,
+        crate::publisher::Resolution::Native,
+        bitrate_bps,
+        preview,
+        demand,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn open_zero_copy_gpu_encoder_for_resolution(
+    source: &ScreenSource,
+    adapter: &AdapterInfo,
+    codec: Codec,
+    query: EncodeQuery,
+    resolution: crate::publisher::Resolution,
+    bitrate_bps: u32,
+    preview: Arc<PreviewStore>,
+    demand: Arc<PreviewDemand>,
+) -> Result<Box<dyn GpuEncoder>, String> {
     #[cfg(windows)]
     {
         zero_copy::ZeroCopyGpuEncoder::open(
@@ -483,6 +510,7 @@ pub fn open_zero_copy_gpu_encoder(
             adapter,
             codec,
             query,
+            resolution,
             bitrate_bps,
             preview,
             demand,
@@ -491,7 +519,16 @@ pub fn open_zero_copy_gpu_encoder(
     }
     #[cfg(not(windows))]
     {
-        let _ = (source, adapter, codec, query, bitrate_bps, preview, demand);
+        let _ = (
+            source,
+            adapter,
+            codec,
+            query,
+            resolution,
+            bitrate_bps,
+            preview,
+            demand,
+        );
         Err(unsupported::MESSAGE.to_owned())
     }
 }

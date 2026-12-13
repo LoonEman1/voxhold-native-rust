@@ -112,7 +112,9 @@ async fn run_session(
         output: controller.controls.output.clone(),
         output_working: true,
         stream: None,
+        stream_commands: None,
         stream_selection: None,
+        video_pause: requests.video_pause.clone(),
         publisher: crate::publisher::Publisher::new(controller.server_id, controller.channel_id),
         screen: None,
         bitrate: screen::BitrateQueue::default(),
@@ -144,6 +146,7 @@ async fn run_session(
         frame,
         updates,
         wake,
+        ice_disconnected_since: None,
         ice_failed_since: None,
         connected_since: None,
     };
@@ -374,10 +377,13 @@ async fn run_session(
                     } else {
                         Command::Suspend
                     };
-                    if let Err(error) = live.media.command(command) {
+                    if let Err(error) = live.media.command(command.clone()) {
                         live.updates.push(VoiceUpdate::DeviceError(format!(
                             "Не удалось передать состояние питания медиадвижку: {error:?}"
                         )));
+                    }
+                    if let Some(stream_commands) = &live.stream_commands {
+                        let _ = stream_commands.try_send(command);
                     }
                     if resumed && pending_pong.is_none() {
                         let req_id = format!("native-voice-hb-{ping_seq}");
@@ -387,6 +393,49 @@ async fn run_session(
                             .await
                             .is_err()
                         {
+                            if live.can_inplace_reconnect(client, requests, controller) {
+                                match live
+                                    .try_inplace_reconnect(
+                                        client,
+                                        requests,
+                                        controller,
+                                        viewer,
+                                        &mut ping_seq,
+                                    )
+                                    .await
+                                {
+                                    Ok(buffered) => {
+                                        pending_pong = None;
+                                        next_ping_at =
+                                            tokio::time::Instant::now() + VOICE_HEARTBEAT_INTERVAL;
+                                        for ev in buffered {
+                                            if let Err(end) = handle_server_event(
+                                                client,
+                                                &mut live,
+                                                controller,
+                                                viewer,
+                                                ev,
+                                                &mut join_deadline,
+                                            )
+                                            .await
+                                            {
+                                                *connected_long |=
+                                                    live.connected_since.is_some_and(|since| {
+                                                        since.elapsed() >= LONG_SESSION
+                                                    });
+                                                return end;
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    Err(end) => {
+                                        *connected_long |= live
+                                            .connected_since
+                                            .is_some_and(|since| since.elapsed() >= LONG_SESSION);
+                                        return end;
+                                    }
+                                }
+                            }
                             *connected_long |= live
                                 .connected_since
                                 .is_some_and(|since| since.elapsed() >= LONG_SESSION);
@@ -395,6 +444,15 @@ async fn run_session(
                         let now = tokio::time::Instant::now();
                         pending_pong = Some((req_id, now + VOICE_WAKE_PROBE_TIMEOUT));
                         next_ping_at = now + VOICE_HEARTBEAT_INTERVAL;
+                    }
+                }
+                Pending::VideoPaused(paused) => {
+                    let outcomes = viewer.set_video_paused(paused, Instant::now());
+                    if let Err(end) = live.apply(outcomes, viewer).await {
+                        *connected_long |= live
+                            .connected_since
+                            .is_some_and(|since| since.elapsed() >= LONG_SESSION);
+                        return end;
                     }
                 }
             }
@@ -422,21 +480,66 @@ async fn run_session(
                 }
             }
             _ = tokio::time::sleep_until(heartbeat_deadline) => {
-                if pending_pong.is_some() {
+                let need_reconnect = if pending_pong.is_some() {
+                    true
+                } else {
+                    let req_id = format!("native-voice-hb-{ping_seq}");
+                    ping_seq = ping_seq.wrapping_add(1);
+                    if live
+                        .send("ping", serde_json::json!({}), Some(&req_id))
+                        .await
+                        .is_err()
+                    {
+                        true
+                    } else {
+                        let now = tokio::time::Instant::now();
+                        pending_pong = Some((req_id, now + VOICE_HEARTBEAT_TIMEOUT));
+                        next_ping_at = now + VOICE_HEARTBEAT_INTERVAL;
+                        false
+                    }
+                };
+                if need_reconnect {
+                    if live.can_inplace_reconnect(client, requests, controller) {
+                        match live
+                            .try_inplace_reconnect(
+                                client,
+                                requests,
+                                controller,
+                                viewer,
+                                &mut ping_seq,
+                            )
+                            .await
+                        {
+                            Ok(buffered) => {
+                                pending_pong = None;
+                                next_ping_at =
+                                    tokio::time::Instant::now() + VOICE_HEARTBEAT_INTERVAL;
+                                for ev in buffered {
+                                    if let Err(end) = handle_server_event(
+                                        client,
+                                        &mut live,
+                                        controller,
+                                        viewer,
+                                        ev,
+                                        &mut join_deadline,
+                                    )
+                                    .await
+                                    {
+                                        *connected_long |= live
+                                            .connected_since
+                                            .is_some_and(|since| {
+                                                since.elapsed() >= LONG_SESSION
+                                            });
+                                        return end;
+                                    }
+                                }
+                                continue;
+                            }
+                            Err(end) => break end,
+                        }
+                    }
                     break SessionEnd::Recover;
                 }
-                let req_id = format!("native-voice-hb-{ping_seq}");
-                ping_seq = ping_seq.wrapping_add(1);
-                if live
-                    .send("ping", serde_json::json!({}), Some(&req_id))
-                    .await
-                    .is_err()
-                {
-                    break SessionEnd::Recover;
-                }
-                let now = tokio::time::Instant::now();
-                pending_pong = Some((req_id, now + VOICE_HEARTBEAT_TIMEOUT));
-                next_ping_at = now + VOICE_HEARTBEAT_INTERVAL;
             }
             event = live.socket.read() => {
                 let event = match event {
@@ -458,7 +561,48 @@ async fn run_session(
                         }
                         break SessionEnd::Error(user_message.into());
                     }
-                    Err(_) => break SessionEnd::Recover,
+                    Err(_) => {
+                        if live.can_inplace_reconnect(client, requests, controller) {
+                            match live
+                                .try_inplace_reconnect(
+                                    client,
+                                    requests,
+                                    controller,
+                                    viewer,
+                                    &mut ping_seq,
+                                )
+                                .await
+                            {
+                                Ok(buffered) => {
+                                    pending_pong = None;
+                                    next_ping_at =
+                                        tokio::time::Instant::now() + VOICE_HEARTBEAT_INTERVAL;
+                                    for ev in buffered {
+                                        if let Err(end) = handle_server_event(
+                                            client,
+                                            &mut live,
+                                            controller,
+                                            viewer,
+                                            ev,
+                                            &mut join_deadline,
+                                        )
+                                        .await
+                                        {
+                                            *connected_long |= live
+                                                .connected_since
+                                                .is_some_and(|since| {
+                                                    since.elapsed() >= LONG_SESSION
+                                                });
+                                            return end;
+                                        }
+                                    }
+                                    continue;
+                                }
+                                Err(end) => break end,
+                            }
+                        }
+                        break SessionEnd::Recover;
+                    }
                 };
                 let heartbeat_answer = (event.kind == "pong" || event.kind == "error")
                     && pending_pong
@@ -472,103 +616,18 @@ async fn run_session(
                 if event.kind == "pong" {
                     continue;
                 }
-                if event.kind.starts_with("stream.")
-                    || (event.kind == "error"
-                        && (event.request_id.starts_with("native-stream-")
-                            || event.request_id.starts_with("native-screen-")))
+                if let Err(end) = handle_server_event(
+                    client,
+                    &mut live,
+                    controller,
+                    viewer,
+                    event,
+                    &mut join_deadline,
+                )
+                .await
                 {
-                    let now = Instant::now();
-                    let outcomes = viewer.on_server_event(
-                        &event.kind,
-                        &event.request_id,
-                        &event.data,
-                        now,
-                    );
-                    if let Err(end) = live.apply(outcomes, viewer).await {
-                        break end;
-                    }
-                    // The publisher filters by its own attempt; a viewer event
-                    // never reaches it as a start. `stream.left` releases the
-                    // viewer and lets the waiting publication start.
-                    if let Err(end) = live
-                        .on_screen_signal(
-                            &event.kind,
-                            &event.request_id,
-                            &event.data,
-                            now,
-                            viewer,
-                        )
-                        .await
-                    {
-                        break end;
-                    }
-                    if event.kind == "stream.snapshot" {
-                        // Only a snapshot the viewer really parsed is
-                        // authoritative for this socket; a malformed one must
-                        // not satisfy the recovery gate.
-                        live.note_snapshot(viewer.snapshot_accepted());
-                    }
-                    // `stream.watching` refreshes the publication in the list.
-                    live.updates
-                        .push(VoiceUpdate::Streams(viewer.catalog().list().to_vec()));
-                    if let Err(end) = live.recover_publish(viewer).await {
-                        break end;
-                    }
-                    continue;
-                }
-                // A close/refusal of a socket authorized with the rotated-away
-                // token belongs to the rotation, not to the new session.
-                if matches!(
-                    event.kind.as_str(),
-                    "voice.webrtc_closed" | "voice.left" | "error"
-                ) && live.stale_session(client, &event.kind, &event.data)
-                {
-                    break SessionEnd::Recover;
-                }
-                let actions = controller.on_signal_with_id(
-                    &event.kind,
-                    &event.request_id,
-                    &event.data,
-                );
-                match live.execute(actions).await {
-                    Ok(true) => {}
-                    Ok(false) => break SessionEnd::Recover,
-                    Err(end) => break end,
-                }
-                if controller.joined {
-                    join_deadline = None;
-                }
-                live.media.set_joined(controller.joined);
-                live.media
-                    .set_server_allowed(!controller.server_muted && !controller.controls.deafened);
-                // A changed connection id or a lost join invalidates a
-                // preparation that was bound to the old session.
-                let connection = live.set_connection(controller.resume_connection_id.clone());
-                if let Err(end) = live.apply_screen(connection, viewer).await {
                     break end;
                 }
-                let joined = live.set_joined(controller.joined);
-                if let Err(end) = live.apply_screen(joined, viewer).await {
-                    break end;
-                }
-                // The viewer follows the confirmed voice state, not the socket:
-                // a fresh join re-watches the selected publication.
-                let outcomes = viewer.set_joined(controller.joined, Instant::now());
-                if let Err(end) = live.apply(outcomes, viewer).await {
-                    break end;
-                }
-                if let Err(end) = live.recover_publish(viewer).await {
-                    break end;
-                }
-                live.updates
-                    .push(VoiceUpdate::Participants(controller.participants.clone()));
-                live.updates.push(VoiceUpdate::SelfConnection(
-                    controller.resume_connection_id.clone(),
-                ));
-                live.updates
-                    .push(VoiceUpdate::Speaking(controller.speaking.clone()));
-                live.updates
-                    .push(VoiceUpdate::Tracks(controller.connections_with_audio()));
             }
             _ = tick.tick() => {
                 if !controller.joined
@@ -590,10 +649,11 @@ async fn run_session(
                     Ok(false) => break SessionEnd::Recover,
                     Err(end) => break end,
                 }
-                if live
-                    .ice_failed_since
-                    .is_some_and(|since| since.elapsed() >= ICE_RECOVERY_TIMEOUT)
-                {
+                if reconnect::ice_timed_out(
+                    live.ice_disconnected_since,
+                    live.ice_failed_since,
+                    Instant::now(),
+                ) {
                     break SessionEnd::Recover;
                 }
                 match live.drain_viewer(viewer).await {
@@ -608,6 +668,70 @@ async fn run_session(
         .connected_since
         .is_some_and(|since| since.elapsed() >= LONG_SESSION);
     end
+}
+
+async fn handle_server_event(
+    client: &voxhold_api::Client,
+    live: &mut Live,
+    controller: &mut VoiceController,
+    viewer: &mut Viewer,
+    event: voxhold_api::RealtimeEvent,
+    join_deadline: &mut Option<tokio::time::Instant>,
+) -> Result<(), SessionEnd> {
+    if event.kind.starts_with("stream.")
+        || (event.kind == "error"
+            && (event.request_id.starts_with("native-stream-")
+                || event.request_id.starts_with("native-screen-")))
+    {
+        let now = Instant::now();
+        let outcomes = viewer.on_server_event(&event.kind, &event.request_id, &event.data, now);
+        live.apply(outcomes, viewer).await?;
+        live.on_screen_signal(&event.kind, &event.request_id, &event.data, now, viewer)
+            .await?;
+        if event.kind == "stream.snapshot" {
+            live.note_snapshot(viewer.snapshot_accepted());
+        }
+        live.updates
+            .push(VoiceUpdate::Streams(viewer.catalog().list().to_vec()));
+        live.recover_publish(viewer).await?;
+        return Ok(());
+    }
+    if matches!(
+        event.kind.as_str(),
+        "voice.webrtc_closed" | "voice.left" | "error"
+    ) && live.stale_session(client, &event.kind, &event.data)
+    {
+        return Err(SessionEnd::Recover);
+    }
+    let actions = controller.on_signal_with_id(&event.kind, &event.request_id, &event.data);
+    match live.execute(actions).await {
+        Ok(true) => {}
+        Ok(false) => return Err(SessionEnd::Recover),
+        Err(end) => return Err(end),
+    }
+    if controller.joined {
+        *join_deadline = None;
+    }
+    live.media.set_joined(controller.joined);
+    live.media
+        .set_server_allowed(!controller.server_muted && !controller.controls.deafened);
+    let connection = live.set_connection(controller.resume_connection_id.clone());
+    live.apply_screen(connection, viewer).await?;
+    let joined = live.set_joined(controller.joined);
+    live.apply_screen(joined, viewer).await?;
+    let outcomes = viewer.set_joined(controller.joined, Instant::now());
+    live.apply(outcomes, viewer).await?;
+    live.recover_publish(viewer).await?;
+    live.updates
+        .push(VoiceUpdate::Participants(controller.participants.clone()));
+    live.updates.push(VoiceUpdate::SelfConnection(
+        controller.resume_connection_id.clone(),
+    ));
+    live.updates
+        .push(VoiceUpdate::Speaking(controller.speaking.clone()));
+    live.updates
+        .push(VoiceUpdate::Tracks(controller.connections_with_audio()));
+    Ok(())
 }
 
 pub(super) fn run(
@@ -818,7 +942,7 @@ pub(super) fn run(
                         Pending::Screen(_)
                         | Pending::ScreenSources(_)
                         | Pending::ScreenAccess(_) => {}
-                        Pending::Power(_) => {}
+                        Pending::Power(_) | Pending::VideoPaused(_) => {}
                     }
                 }
                 let now = Instant::now();

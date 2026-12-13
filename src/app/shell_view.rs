@@ -278,11 +278,6 @@ impl Render for Voxhold {
         }
         if !self.shell_initialized {
             self.shell_initialized = true;
-            self.shell = self
-                .shell_path
-                .as_deref()
-                .map(layout::Settings::load)
-                .unwrap_or_default();
             // Go hides the members drawer on first creation for narrow windows;
             // the saved value is kept for the next wide start.
             self.show_members = self.shell.members_open && vw > layout::COMPACT_MAX_WIDTH;
@@ -391,6 +386,8 @@ impl Render for Voxhold {
                 voice.update(cx, |panel, _| panel.set_dock_visible(false));
             }
             root = self.render_workspace_chrome(root, &l, true, window, cx);
+        } else if l.compact && l.is_members_open() {
+            root = self.render_members_drawer(root, &l, window, cx);
         }
         // The floating player and the compact PiP sit above the channel
         // content but below every modal layer painted later in this function.
@@ -710,16 +707,10 @@ impl Voxhold {
                     .child(panel),
             );
         }
-        if l.is_members_open() {
-            root = root.child(
-                div()
-                    .absolute()
-                    .left(px(l.members.x))
-                    .top(px(l.members.y))
-                    .w(px(l.members.w))
-                    .h(px(l.members.h))
-                    .child(self.members_panel(window, cx)),
-            );
+        if !mobile && l.is_members_open() && !l.compact {
+            root = self.render_members_drawer(root, l, window, cx);
+        } else if mobile && l.is_members_open() {
+            root = self.render_members_drawer(root, l, window, cx);
         }
         // Splitter handles sit 6 px before the panel edge with a 13 px hitbox.
         if l.is_channels_open() && !mobile {
@@ -746,7 +737,26 @@ impl Voxhold {
                     ),
             );
         }
+        root
+    }
+
+    fn render_members_drawer(
+        &mut self,
+        mut root: gpui::Div,
+        l: &layout::Layout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
         if l.is_members_open() {
+            root = root.child(
+                div()
+                    .absolute()
+                    .left(px(l.members.x))
+                    .top(px(l.members.y))
+                    .w(px(l.members.w))
+                    .h(px(l.members.h))
+                    .child(self.members_panel(window, cx)),
+            );
             root = root.child(
                 div()
                     .id("members-splitter")

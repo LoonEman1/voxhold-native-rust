@@ -77,6 +77,7 @@ pub(in crate::voice) struct ViewerAudioRuntime {
     pub(in crate::voice) mode: ViewerAudioMode,
     pub(in crate::voice) reported: Option<(u64, ViewerAudioMode)>,
     pub(in crate::voice) playout: Option<ViewerPlayout>,
+    pub(in crate::voice) suspended: bool,
     pub(in crate::voice) open_sink: Arc<OpenEndpointStereoSink>,
     pub(in crate::voice) recovery: SinkRecovery,
     pub(in crate::voice) arrived: Arc<Mutex<Option<RtcAudioTrack>>>,
@@ -91,6 +92,7 @@ impl ViewerAudioRuntime {
             mode: ViewerAudioMode::Software,
             reported: None,
             playout: None,
+            suspended: false,
             open_sink: Arc::new(Box::new(default_open_endpoint_stereo)),
             recovery: SinkRecovery::default(),
             arrived: Arc::new(Mutex::new(None)),
@@ -306,6 +308,9 @@ impl Session {
                 if decision.working {
                     self.output.confirmed(decision.applied_output.clone());
                     self.controls.output = decision.applied_output.clone();
+                    if decision.applied_output.is_none() {
+                        self.active_default_output_guid = (self.default_endpoint)(false, false);
+                    }
                 } else {
                     self.output.failed();
                     self.output_index = None;
@@ -399,6 +404,55 @@ impl Session {
         self.attach_viewer_audio_track(rt);
     }
 
+    /// Release the viewer sink across system suspend without falling back to 100% ADM.
+    pub(in crate::voice) fn suspend_viewer_playout(
+        &mut self,
+        rt: &mut ViewerAudioRuntime,
+        events: &Events,
+    ) {
+        rt.suspended = true;
+        if let Some(task) = rt.task.take() {
+            task.abort();
+        }
+        if let Some(mut playout) = rt.playout.take() {
+            playout.revoke_and_stop();
+        }
+        self.disable_viewer_adm();
+        self.sync_viewer_track_enabled(rt);
+        events.push(Event::Output {
+            applied: self.output.applied.clone(),
+            audible: false,
+            working: false,
+            error: None,
+        });
+    }
+
+    /// Reopen the viewer sink after resume under the same software/no-silent-jump policy.
+    pub(in crate::voice) fn resume_viewer_playout(
+        &mut self,
+        rt: &mut ViewerAudioRuntime,
+        events: &Events,
+    ) {
+        rt.suspended = false;
+        self.device_check = Instant::now() - std::time::Duration::from_secs(2);
+        match rt.mode {
+            ViewerAudioMode::Software => {
+                rt.recovery.reset_for_resume(Instant::now());
+                self.tick_viewer_playout(rt, events);
+            }
+            ViewerAudioMode::Adm100 => {
+                self.handle_viewer_playout_failure(
+                    rt,
+                    events,
+                    "Не удалось открыть программный вывод звука трансляции.",
+                );
+            }
+            ViewerAudioMode::MutedOnFailure => {
+                self.sync_viewer_track_enabled(rt);
+            }
+        }
+    }
+
     /// Periodic sink health check and 5-attempt `SinkRecovery` driver for the
     /// viewer playout thread (resilient across transient Bluetooth A2DP<->HFP switches).
     pub(in crate::voice) fn tick_viewer_playout(
@@ -406,7 +460,7 @@ impl Session {
         rt: &mut ViewerAudioRuntime,
         events: &Events,
     ) {
-        if rt.mode != ViewerAudioMode::Software {
+        if rt.suspended || rt.mode != ViewerAudioMode::Software {
             return;
         }
         let now = Instant::now();
@@ -487,11 +541,11 @@ impl Session {
                 (self.default_endpoint)(false, false).filter(|guid| !guid.is_empty())
             {
                 if self.active_default_output_guid.as_deref() != Some(next_guid.as_str()) {
-                    self.active_default_output_guid = Some(next_guid);
                     match rt.mode {
                         ViewerAudioMode::Software => {
                             if let Some(playout) = &mut rt.playout {
                                 if playout.reopen_default().is_ok() {
+                                    self.active_default_output_guid = Some(next_guid);
                                     rt.recovery.opened();
                                     events.push(Event::Output {
                                         applied: None,
@@ -603,6 +657,27 @@ impl Session {
             true,
         ) {
             Ok(playout) => self.install_viewer_playout(rt, playout, events, unplug_notice, false),
+            Err(_) if rt.mode == ViewerAudioMode::Software => {
+                if rt.recovery.record_failure(Instant::now()) == FailureOutcome::AdmFallback {
+                    self.handle_viewer_playout_failure(
+                        rt,
+                        events,
+                        unplug_notice
+                            .unwrap_or("Не удалось переключить устройство воспроизведения."),
+                    );
+                } else {
+                    self.output.failed();
+                    self.output_index = None;
+                    events.push(Event::Output {
+                        applied: None,
+                        audible: false,
+                        working: false,
+                        error: Some(unplug_notice.unwrap_or(
+                            "Не удалось переключить устройство воспроизведения; повторяем.",
+                        )),
+                    });
+                }
+            }
             Err(_) => self.handle_viewer_playout_failure(
                 rt,
                 events,

@@ -41,8 +41,8 @@ use pipeline::{
 };
 
 use super::windows::{
-    Emit, INPUT_QUEUE, OPEN_TIMEOUT, OUTPUT_QUEUE, Shared, apply_bitrate, emit, fail,
-    force_keyframe, join_bounded, mft_adapter_evidence, shared_bitrate,
+    Emit, OPEN_TIMEOUT, OUTPUT_QUEUE, Shared, apply_bitrate, emit, fail, force_keyframe,
+    join_bounded, mft_adapter_evidence, shared_bitrate,
 };
 use super::{
     AdapterEvidence, EncodeSubmit, EncodedAccessUnit, EncoderCounters, GpuEncoder,
@@ -296,6 +296,7 @@ fn worker(
     }
     let mut current_size = (query.width, query.height);
     let mut pending_resize: Option<((u32, u32), Instant)> = None;
+    let mut last_resize_src: Option<(ID3D11Texture2D, (u32, u32))> = None;
     let mut tdr_recovered = false;
     let mut next_capture_at = Instant::now();
     let mut last_submit_at = Instant::now();
@@ -385,21 +386,22 @@ fn worker(
                             };
                             if ready_to_resize {
                                 pending_resize = None;
-                                maybe_frame.take();
+                                last_resize_src = None;
                                 pending.clear();
-                                let new_query = EncodeQuery::new(desired.0, desired.1, query.fps);
-                                match active.recreate_output(
+                                match active.recreate_output_with_fallback(
                                     &adapter,
                                     codec,
                                     subtype,
-                                    new_query,
+                                    desired,
+                                    current_size,
+                                    query.fps,
                                     current_bitrate,
                                     &shared,
                                 ) {
-                                    Ok(()) => {
-                                        current_size = desired;
+                                    Ok(next_size) => {
+                                        current_size = next_size;
                                         out_size.store(
-                                            pack_size(desired.0, desired.1),
+                                            pack_size(current_size.0, current_size.1),
                                             Ordering::Release,
                                         );
                                         key_pending = true;
@@ -408,75 +410,123 @@ fn worker(
                                         need_input = if active.generator.is_none() { 1 } else { 0 };
                                         have_output = 0;
                                         last_preview_gen = 0;
-                                        continue;
                                     }
-                                    Err(err) => {
-                                        if is_device_lost_error(&err) {
-                                            loop_action = LoopAction::RecoverTdr(err);
-                                        } else {
-                                            shared.fail(err, false);
-                                            loop_action = LoopAction::Break;
-                                        }
+                                    Err((err, true)) => {
+                                        loop_action = LoopAction::RecoverTdr(err);
+                                    }
+                                    Err((err, false)) => {
+                                        shared.fail(err, false);
+                                        loop_action = LoopAction::Break;
                                     }
                                 }
+                            } else if let Some(wgc_ref) = maybe_frame.as_ref() {
+                                last_resize_src =
+                                    active.snapshot_resize_source(&wgc_ref.texture, content_size);
                             }
                         } else {
                             pending_resize = None;
+                            last_resize_src = None;
                         }
                     }
 
                     if matches!(loop_action, LoopAction::Continue)
                         && let Some(wgc_frame) = maybe_frame.take()
                     {
-                        if !demand.is_enabled() {
-                            let _ = preview_throttle.poll(now, &demand);
-                            last_preview_gen = 0;
-                            last_preview_width = 0;
-                        } else if let Some(preview_w) = preview_throttle.poll(now, &demand)
-                            && let Some(converter) = active.converter.as_mut()
-                            && let Some(frame) =
-                                demand.published_preview(converter.capture_preview(
-                                    &wgc_frame.texture,
-                                    content_size,
-                                    preview_w,
-                                ))
-                        {
-                            preview.publish(frame);
-                            last_preview_gen = bgra_gen;
-                            last_preview_width = preview_w;
-                        }
-
-                        if pending.len() >= INPUT_QUEUE {
-                            shared
-                                .counters
-                                .dropped_input
-                                .fetch_add(1, Ordering::Relaxed);
-                        } else if let Some(converter) = active.converter.as_mut() {
-                            match converter.convert_bgra_to_nv12(&wgc_frame.texture, content_size) {
-                                Ok(Some(nv12)) => {
-                                    pending.push_back((nv12, wall_micros()));
-                                }
-                                Ok(None) => {
-                                    shared
-                                        .counters
-                                        .dropped_input
-                                        .fetch_add(1, Ordering::Relaxed);
-                                }
-                                Err(err) => {
-                                    if is_device_lost_error(&err) {
-                                        loop_action = LoopAction::RecoverTdr(err);
-                                    } else {
-                                        shared.fail(err, false);
-                                        loop_action = LoopAction::Break;
-                                    }
-                                }
+                        if let Err((err, tdr)) = active.convert_and_enqueue(
+                            &wgc_frame.texture,
+                            content_size,
+                            wall_micros(),
+                            now,
+                            bgra_gen,
+                            &demand,
+                            &preview,
+                            &mut preview_throttle,
+                            &mut last_preview_gen,
+                            &mut last_preview_width,
+                            &mut pending,
+                            &shared,
+                        ) {
+                            if tdr {
+                                loop_action = LoopAction::RecoverTdr(err);
+                            } else {
+                                shared.fail(err, false);
+                                loop_action = LoopAction::Break;
                             }
                         }
                         drop(wgc_frame);
                     }
                 }
                 Ok(None) => {
-                    if !demand.is_enabled() {
+                    if source.kind == SourceKind::Window
+                        && let Some((desired, since)) = pending_resize
+                        && desired != current_size
+                        && now.saturating_duration_since(since) >= RESIZE_DEBOUNCE
+                    {
+                        pending_resize = None;
+                        let saved_src = last_resize_src.take();
+                        pending.clear();
+                        match active.recreate_output_with_fallback(
+                            &adapter,
+                            codec,
+                            subtype,
+                            desired,
+                            current_size,
+                            query.fps,
+                            current_bitrate,
+                            &shared,
+                        ) {
+                            Ok(next_size) => {
+                                current_size = next_size;
+                                out_size.store(
+                                    pack_size(current_size.0, current_size.1),
+                                    Ordering::Release,
+                                );
+                                key_pending = true;
+                                key_submitted = false;
+                                kicked = false;
+                                need_input = if active.generator.is_none() { 1 } else { 0 };
+                                have_output = 0;
+                                last_preview_gen = 0;
+                                if next_size == desired
+                                    && let Some((tex, saved_content)) = saved_src
+                                {
+                                    bgra_gen = bgra_gen.wrapping_add(1);
+                                    match active.convert_and_enqueue(
+                                        &tex,
+                                        saved_content,
+                                        wall_micros(),
+                                        now,
+                                        bgra_gen,
+                                        &demand,
+                                        &preview,
+                                        &mut preview_throttle,
+                                        &mut last_preview_gen,
+                                        &mut last_preview_width,
+                                        &mut pending,
+                                        &shared,
+                                    ) {
+                                        Ok(enqueued) => worked |= enqueued,
+                                        Err((err, true)) => {
+                                            loop_action = LoopAction::RecoverTdr(err);
+                                        }
+                                        Err((err, false)) => {
+                                            shared.fail(err, false);
+                                            loop_action = LoopAction::Break;
+                                        }
+                                    }
+                                }
+                            }
+                            Err((err, true)) => {
+                                loop_action = LoopAction::RecoverTdr(err);
+                            }
+                            Err((err, false)) => {
+                                shared.fail(err, false);
+                                loop_action = LoopAction::Break;
+                            }
+                        }
+                    }
+                    if !matches!(loop_action, LoopAction::Continue) {
+                    } else if !demand.is_enabled() {
                         let _ = preview_throttle.poll(now, &demand);
                         last_preview_gen = 0;
                         last_preview_width = 0;

@@ -280,7 +280,7 @@ impl Voxhold {
             )
             .detach();
             cx.observe(&panel, |view, _, cx| {
-                view.sync_update_download_throttle(cx);
+                view.sync_voice_update_state(cx);
                 cx.notify();
             })
             .detach();
@@ -311,7 +311,7 @@ impl Voxhold {
                         view.update(cx, |view, cx| {
                             view.drain_voice_cues(cx);
                             view.update_power_poll(cx);
-                            view.sync_update_download_throttle(cx);
+                            view.sync_voice_update_state(cx);
                         });
                     }
                 });
@@ -465,7 +465,7 @@ impl Voxhold {
         }
         self.voice_channel = 0;
         self.voice_room = 0;
-        self.sync_update_download_throttle(cx);
+        self.sync_voice_update_state(cx);
     }
 
     /// Sidebar dock for the whole call. It sits under the channel list even
@@ -717,7 +717,7 @@ impl Voxhold {
         self.sync_push_to_talk_block(cx);
         let blocked = self.voice_keyboard_blocked(cx);
         if key == "escape" {
-            if panel.update(cx, |panel, _| panel.player_escape(window)) {
+            if panel.update(cx, |panel, cx| panel.player_escape(window, cx)) {
                 return true;
             }
             // The compact viewer panel is the top layer under a modal; a
@@ -797,13 +797,13 @@ impl Voxhold {
             fullscreen_focused,
         ) {
             PlayerKey::ExitFullscreen => {
-                panel.update(cx, |panel, _| {
-                    panel.player_escape(window);
+                panel.update(cx, |panel, cx| {
+                    panel.player_escape(window, cx);
                 });
                 return true;
             }
             PlayerKey::ToggleFullscreen => {
-                panel.update(cx, |panel, _| panel.player_key_f(window));
+                panel.update(cx, |panel, cx| panel.player_key_f(window, cx));
                 return true;
             }
             PlayerKey::Ignore => {}

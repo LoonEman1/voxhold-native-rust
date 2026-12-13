@@ -153,8 +153,11 @@ pub(crate) fn validate_window_capture_pid(
         if candidate == pid {
             continue;
         }
-        if tree.subtree_relation(pid, candidate) == Ancestry::Descendant
-            && (is_voxhold_pid(candidate) || is_reoutput_pid(candidate))
+        if (is_voxhold_pid(candidate) || is_reoutput_pid(candidate))
+            && matches!(
+                tree.subtree_relation(pid, candidate),
+                Ancestry::Descendant | Ancestry::Unknown
+            )
         {
             return Err(
                 "Дерево процессов выбранного окна включает Voxhold или виртуальный микшер; захват звука отклонён для защиты от эха."

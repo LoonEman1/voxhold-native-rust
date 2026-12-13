@@ -942,7 +942,10 @@ pub(super) fn run(
                         Pending::Screen(_)
                         | Pending::ScreenSources(_)
                         | Pending::ScreenAccess(_) => {}
-                        Pending::Power(_) | Pending::VideoPaused(_) => {}
+                        Pending::Power(_) => {}
+                        Pending::VideoPaused(paused) => {
+                            let _ = viewer.set_video_paused(paused, Instant::now());
+                        }
                     }
                 }
                 let now = Instant::now();

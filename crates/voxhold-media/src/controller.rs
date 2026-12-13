@@ -514,6 +514,11 @@ impl VoiceController {
                             for track in left_tracks {
                                 self.tracks.remove(&track);
                                 self.track_mids.remove(&track);
+                                out.push(Action::Media(Command::Volume {
+                                    track_id: track,
+                                    gain: 0.0,
+                                    muted: true,
+                                }));
                             }
                         } else {
                             self.participants.push(p);

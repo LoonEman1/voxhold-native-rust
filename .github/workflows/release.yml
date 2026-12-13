@@ -238,10 +238,18 @@ jobs:
             'verify', '--manifest', 'dist/latest.json', '--sig', 'dist/latest.json.sig',
             '--full', $full, '--setup', $setup
           )
+          $verifyV2Args = @(
+            'verify', '--manifest', 'dist/latest-v2.json', '--sig', 'dist/latest-v2.json.sig',
+            '--full', $full, '--setup', $setup
+          )
           if ($env:AUTHENTICODE -eq 'true') { $manifestArgs += '--authenticode' }
           foreach ($delta in Get-ChildItem -LiteralPath dist -Filter 'VoxHold-delta-*.zip' -File) {
             $manifestArgs += @('--delta', $delta.FullName)
             $verifyArgs += @('--delta', $delta.FullName)
+          }
+          foreach ($patch in Get-ChildItem -LiteralPath dist -Filter 'VoxHold-patch-*.zip' -File) {
+            $manifestArgs += @('--delta-v2', $patch.FullName)
+            $verifyV2Args += @('--delta-v2', $patch.FullName)
           }
           if ($env:PUBLISH -eq 'true') {
             if ([string]::IsNullOrWhiteSpace($env:VOXHOLD_UPDATE_SIGNING_KEY)) {
@@ -254,6 +262,7 @@ jobs:
           try {
             & $tool @manifestArgs
             & $tool @verifyArgs
+            & $tool @verifyV2Args
           } finally {
             if ($previewKey) { Remove-Item -LiteralPath $previewKey -Force }
           }

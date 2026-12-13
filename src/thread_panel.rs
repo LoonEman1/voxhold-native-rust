@@ -408,7 +408,7 @@ impl ThreadPanel {
             self.messages = current.into_values().collect();
             self.messages.sort_by_key(|message| message.id);
             for row in page.messages {
-                self.apply_change(row);
+                self.apply_change_inner(row, false);
             }
         } else if target.is_none() && !self.anchored {
             if page.messages.is_empty() {
@@ -432,7 +432,7 @@ impl ThreadPanel {
                 // deleted, and a matched row keeps its newer WS/post revision.
                 for row in current.values() {
                     if row.id < first || row.id > last || new_ids.contains(&row.id) {
-                        self.apply_change(row.clone());
+                        self.apply_change_inner(row.clone(), false);
                     }
                 }
                 for mut row in page.messages {
@@ -440,7 +440,7 @@ impl ThreadPanel {
                         history::merge_revision(&mut existing, row);
                         row = existing;
                     }
-                    self.apply_change(row);
+                    self.apply_change_inner(row, false);
                 }
             }
         } else {
@@ -464,7 +464,7 @@ impl ThreadPanel {
             if before == 0 && target.is_none() && !anchored {
                 for id in new_ids {
                     if let Some(row) = current.remove(id) {
-                        self.apply_change(row);
+                        self.apply_change_inner(row, false);
                     }
                 }
             }
@@ -480,7 +480,11 @@ impl ThreadPanel {
         self.initial = true;
         self.before = page.pagination.next_before_id;
         self.has_more = page.pagination.has_more;
+        let before_trimmed = before > 0 && self.messages.len() > MAX_THREAD_MESSAGES;
         self.trim_messages(before == 0);
+        if before_trimmed {
+            self.anchored = true;
+        }
     }
 
     fn trim_messages(&mut self, drop_oldest: bool) {
@@ -496,6 +500,10 @@ impl ThreadPanel {
     }
 
     fn apply_change(&mut self, message: Message) {
+        self.apply_change_inner(message, true);
+    }
+
+    fn apply_change_inner(&mut self, message: Message, trim: bool) {
         if message.id <= 0 || self.deleted.contains(&message.id) {
             return;
         }
@@ -514,8 +522,8 @@ impl ThreadPanel {
             .binary_search_by_key(&message.id, |row| row.id)
             .unwrap_or_else(|index| index);
         self.messages.insert(index, message);
-        if !self.anchored {
-            self.trim_messages(true);
+        if trim {
+            self.trim_messages(!self.anchored);
         }
     }
 
@@ -565,6 +573,13 @@ impl ThreadPanel {
                     return;
                 }
                 if message.thread_root_id != Some(self.root.id) {
+                    return;
+                }
+                if kind == "message.created"
+                    && self.anchored
+                    && !self.latest_loading
+                    && self.messages.last().is_some_and(|row| row.id < message.id)
+                {
                     return;
                 }
                 self.apply_change(message);

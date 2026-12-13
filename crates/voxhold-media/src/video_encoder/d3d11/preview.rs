@@ -259,15 +259,15 @@ impl D3d11VideoConverter {
         };
         // BT.709 input -> BT.709 full-range BGRA output (studio-range when input is NV12).
         let in_nominal = if src_format == DXGI_FORMAT_NV12 {
-            1 << 5
+            super::NOMINAL_RANGE_16_235
         } else {
-            2 << 5
+            super::NOMINAL_RANGE_0_255
         };
         let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-            _bitfield: (1 << 2) | in_nominal,
+            _bitfield: super::YCBCR_BT709 | in_nominal,
         };
         let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-            _bitfield: (1 << 2) | (2 << 5),
+            _bitfield: super::YCBCR_BT709 | super::NOMINAL_RANGE_0_255,
         };
         unsafe {
             self.video_context.VideoProcessorSetStreamFrameFormat(

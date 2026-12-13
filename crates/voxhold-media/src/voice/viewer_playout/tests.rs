@@ -579,3 +579,138 @@ async fn viewer_default_endpoint_hotplug_migrates_econsole_playout() {
         Some("ep-hdmi")
     );
 }
+
+#[test]
+fn stable_gates_on_installed_gen_and_rapid_switches_close_intermediate_sinks_on_worker() {
+    let slot = ViewerAudioSlot::new(StreamAudioConfig::default());
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (woke_tx, _woke_rx) = mpsc::channel();
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let closed1 = Arc::new(AtomicBool::new(false));
+    let closed2 = Arc::new(AtomicBool::new(false));
+    let closed3 = Arc::new(AtomicBool::new(false));
+    let open_calls = Arc::new(AtomicUsize::new(0));
+    let calls_worker = open_calls.clone();
+    let w1 = writes.clone();
+    let c1 = closed1.clone();
+    let c2 = closed2.clone();
+    let c3 = closed3.clone();
+
+    let open: Arc<OpenStereoSink> = Arc::new(Box::new(move |_index, _rate, _channels| {
+        let call = calls_worker.fetch_add(1, Ordering::SeqCst);
+        match call {
+            0 => Ok(Box::new(WaitProbeSink {
+                entered: entered_tx.clone(),
+                woke: woke_tx.clone(),
+                writes: w1.clone(),
+                closed: c1.clone(),
+            }) as Box<dyn Sink>),
+            1 => Ok(Box::new(FakeSink {
+                writes: w1.clone(),
+                closed: c2.clone(),
+                fail_after: None,
+                count: 0,
+            }) as Box<dyn Sink>),
+            _ => Ok(Box::new(FakeSink {
+                writes: w1.clone(),
+                closed: c3.clone(),
+                fail_after: None,
+                count: 0,
+            }) as Box<dyn Sink>),
+        }
+    }));
+
+    let mut playout = ViewerPlayout::start_with_devices(None, slot, empty_devices(), open, false)
+        .expect("initial sink opens");
+    entered_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+
+    // Simulate the old sink having written plenty of blocks before the swap completes.
+    playout
+        .metrics
+        .written_blocks
+        .store(super::super::playout::STABLE_BLOCKS + 10, Ordering::Release);
+
+    // Queue two rapid sink replacements while the worker is blocked on WaitProbeSink.
+    playout.reopen_default().expect("second sink queued");
+    playout.reopen_default().expect("third sink queued");
+    assert!(
+        !playout
+            .stable(Instant::now() + super::super::playout::STABLE_AFTER + Duration::from_secs(1)),
+        "old sink written_blocks must not make new sink_gen report stable before worker swaps it"
+    );
+
+    // Drop the blocked first sink so the worker can drain the VecDeque.
+    playout.wake_config();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while (!closed1.load(Ordering::Acquire) || !closed2.load(Ordering::Acquire))
+        && Instant::now() < deadline
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(closed1.load(Ordering::Acquire));
+    assert!(
+        closed2.load(Ordering::Acquire),
+        "skipped intermediate sink must still be closed on the playout worker"
+    );
+    assert!(!closed3.load(Ordering::Acquire));
+    playout.revoke_and_stop();
+    assert!(closed3.load(Ordering::Acquire));
+}
+
+#[tokio::test]
+async fn switch_viewer_output_preserves_five_attempt_budget_while_playout_is_none() {
+    use crate::voice::{Events, Session};
+
+    let slot = ViewerAudioSlot::new(StreamAudioConfig::clamped(150, false));
+    let events = Arc::new(Events::default());
+    let mut session = Session::test_headless(Arc::new(Box::new(|_, _| unreachable!())));
+    let mut rt = ViewerAudioRuntime::new(slot);
+    rt.open_sink = Arc::new(Box::new(|_, _, _, _| Err("device busy".into())));
+
+    // Under Software recovery with rt.playout == None, one failed switch_viewer_output
+    // must record 1 failure and stay in Software mode instead of immediately escalating.
+    session.switch_viewer_output(&mut rt, Some("bad-device".into()), &events, None);
+    assert_eq!(rt.mode, ViewerAudioMode::Software);
+    assert!(rt.playout.is_none());
+}
+
+#[tokio::test]
+async fn viewer_suspend_stops_playout_and_resume_reopens_without_adm_jump() {
+    use crate::voice::{Events, Session};
+
+    let slot = ViewerAudioSlot::new(StreamAudioConfig::clamped(50, false));
+    let events = Arc::new(Events::default());
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let closed = Arc::new(AtomicBool::new(false));
+    let w = writes.clone();
+    let c = closed.clone();
+
+    let mut session = Session::test_headless(Arc::new(Box::new(|_, _| unreachable!())));
+    let mut rt = ViewerAudioRuntime::new(slot);
+    rt.open_sink = Arc::new(Box::new(move |_, _, _, _| {
+        Ok(Box::new(FakeSink {
+            writes: w.clone(),
+            closed: c.clone(),
+            fail_after: None,
+            count: 0,
+        }) as Box<dyn Sink>)
+    }));
+
+    session.adopt_initial_viewer_playout(&mut rt);
+    assert!(rt.playout.is_some());
+    assert_eq!(rt.mode, ViewerAudioMode::Software);
+
+    session.suspend_viewer_playout(&mut rt, &events);
+    assert!(rt.suspended);
+    assert!(rt.playout.is_none());
+    assert!(closed.load(Ordering::Acquire));
+
+    // Ticks stay paused while suspended.
+    session.tick_viewer_playout(&mut rt, &events);
+    assert!(rt.playout.is_none());
+
+    session.resume_viewer_playout(&mut rt, &events);
+    assert!(!rt.suspended);
+    assert!(rt.playout.is_some());
+    assert_eq!(rt.mode, ViewerAudioMode::Software);
+}

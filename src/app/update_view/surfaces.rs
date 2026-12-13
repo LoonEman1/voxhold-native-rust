@@ -1,10 +1,11 @@
 //! Additional update UI surfaces exposed for shell, settings, and auth integration.
 
-use super::super::*;
+use super::super::settings_view::ButtonKind;
+use super::super::{SettingsAct, UpdateAction, *};
 use super::changelog::render_changelog;
-use super::{format_bytes, pref_row, update_button};
+use super::{format_bytes, update_button};
 use crate::update::{self, RetryKind, UpdatePhase};
-use gpui::AnyElement;
+use gpui::{AnyElement, ElementId};
 
 impl Voxhold {
     /// Sleek header badge showing `"Обновление <ver>"` when `Ready` or
@@ -103,11 +104,19 @@ impl Voxhold {
 
     /// Full-width Updates tab for the Settings modal: version status, background
     /// switches, action buttons, and full scrollable changelog.
-    pub(in crate::app) fn render_settings_updates_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(in crate::app) fn render_settings_updates_tab(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let p = self.palette;
         let current = update::current_version();
         let phase = self.update.phase.clone();
-        let notes_snap = self.update.release_notes.as_ref();
+        let notes_snap = self.update.release_notes.clone();
+        let auto_download = self.update.prefs.auto_download;
+        let install_next = self.update.prefs.install_on_next_start;
+        let cancelling = self.update.cancelling;
+        let installed_notes = self.update.installed_notes.clone();
 
         let mut root = div()
             .id("settings-updates-tab")
@@ -159,27 +168,29 @@ impl Voxhold {
                             .text_size(px(13.))
                             .child("Проверка обновлений ещё не выполнялась."),
                     )
-                    .child(update_button(
-                        "settings-update-check",
+                    .child(self.settings_button(
+                        ElementId::Name("settings-update-check".into()),
                         "Проверить обновления",
-                        true,
-                        true,
-                        p,
+                        ButtonKind::Primary,
+                        false,
+                        false,
+                        SettingsAct::Update(UpdateAction::Check),
+                        window,
                         cx,
-                        |view, _, cx| view.check_updates(cx),
                     ));
             }
             UpdatePhase::Checking => {
                 status_card = status_card
                     .child(div().text_size(px(13.)).child("Проверяем обновления…"))
-                    .child(update_button(
-                        "settings-update-check",
+                    .child(self.settings_button(
+                        ElementId::Name("settings-update-check".into()),
                         "Проверяем…",
+                        ButtonKind::Secondary,
                         false,
-                        false,
-                        p,
+                        true,
+                        SettingsAct::Update(UpdateAction::Check),
+                        window,
                         cx,
-                        |_, _, _| {},
                     ));
             }
             UpdatePhase::UpToDate => {
@@ -189,14 +200,15 @@ impl Voxhold {
                             .text_size(px(13.))
                             .child("Установлена последняя версия."),
                     )
-                    .child(update_button(
-                        "settings-update-check",
+                    .child(self.settings_button(
+                        ElementId::Name("settings-update-check".into()),
                         "Проверить снова",
+                        ButtonKind::Secondary,
                         false,
-                        true,
-                        p,
+                        false,
+                        SettingsAct::Update(UpdateAction::Check),
+                        window,
                         cx,
-                        |view, _, cx| view.check_updates(cx),
                     ));
             }
             UpdatePhase::Available { version, .. } => {
@@ -206,7 +218,7 @@ impl Voxhold {
                         .font_weight(gpui::FontWeight::BOLD)
                         .child(format!("Доступна версия {version}")),
                 );
-                if let Some(line) = super::transfer_savings_line(notes_snap) {
+                if let Some(line) = super::transfer_savings_line(notes_snap.as_ref()) {
                     status_card = status_card.child(
                         div()
                             .text_size(px(12.))
@@ -219,23 +231,25 @@ impl Voxhold {
                         .flex()
                         .flex_wrap()
                         .gap_2()
-                        .child(update_button(
-                            "settings-update-download",
+                        .child(self.settings_button(
+                            ElementId::Name("settings-update-download".into()),
                             "Скачать",
-                            true,
-                            true,
-                            p,
-                            cx,
-                            |view, _, cx| view.start_download(cx),
-                        ))
-                        .child(update_button(
-                            "settings-update-skip",
-                            "Пропустить версию",
+                            ButtonKind::Primary,
                             false,
-                            true,
-                            p,
+                            false,
+                            SettingsAct::Update(UpdateAction::Download),
+                            window,
                             cx,
-                            |view, _, cx| view.skip_version(cx),
+                        ))
+                        .child(self.settings_button(
+                            ElementId::Name("settings-update-skip".into()),
+                            "Пропустить версию",
+                            ButtonKind::Secondary,
+                            false,
+                            false,
+                            SettingsAct::Update(UpdateAction::Skip),
+                            window,
+                            cx,
                         )),
                 );
             }
@@ -252,14 +266,17 @@ impl Voxhold {
                             .font_weight(gpui::FontWeight::BOLD)
                             .child(format!("Загружаем {version}")),
                     )
-                    .when_some(super::transfer_savings_line(notes_snap), |card, line| {
-                        card.child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(ink(p.story_accent))
-                                .child(line),
-                        )
-                    })
+                    .when_some(
+                        super::transfer_savings_line(notes_snap.as_ref()),
+                        |card, line| {
+                            card.child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(ink(p.story_accent))
+                                    .child(line),
+                            )
+                        },
+                    )
                     .child(
                         div()
                             .h(px(6.))
@@ -284,18 +301,19 @@ impl Voxhold {
                                 format_bytes(*total)
                             )),
                     )
-                    .child(update_button(
-                        "settings-update-cancel",
-                        if self.update.cancelling {
+                    .child(self.settings_button(
+                        ElementId::Name("settings-update-cancel".into()),
+                        if cancelling {
                             "Отмена…"
                         } else {
                             "Отмена"
                         },
+                        ButtonKind::Secondary,
                         false,
-                        !self.update.cancelling,
-                        p,
+                        cancelling,
+                        SettingsAct::Update(UpdateAction::Cancel),
+                        window,
                         cx,
-                        |view, _, cx| view.cancel_download(cx),
                     ));
             }
             UpdatePhase::Preparing { version } => {
@@ -312,18 +330,19 @@ impl Voxhold {
                             .text_color(ink(p.muted))
                             .child("Проверяем и готовим обновление…"),
                     )
-                    .child(update_button(
-                        "settings-update-cancel",
-                        if self.update.cancelling {
+                    .child(self.settings_button(
+                        ElementId::Name("settings-update-cancel".into()),
+                        if cancelling {
                             "Отмена…"
                         } else {
                             "Отмена"
                         },
+                        ButtonKind::Secondary,
                         false,
-                        !self.update.cancelling,
-                        p,
+                        cancelling,
+                        SettingsAct::Update(UpdateAction::Cancel),
+                        window,
                         cx,
-                        |view, _, cx| view.cancel_download(cx),
                     ));
             }
             UpdatePhase::Ready { version, .. } => {
@@ -332,10 +351,7 @@ impl Voxhold {
                 let note = if confirming {
                     "Идёт звонок или трансляция. Нажмите ещё раз, чтобы перезапустить."
                 } else {
-                    update::ready_note(
-                        self.update.prefs.install_on_next_start,
-                        self.update.prefs.install_refused(version),
-                    )
+                    update::ready_note(install_next, self.update.prefs.install_refused(version))
                 };
                 status_card = status_card
                     .child(
@@ -355,27 +371,29 @@ impl Voxhold {
                             .flex()
                             .flex_wrap()
                             .gap_2()
-                            .child(update_button(
-                                "settings-update-install",
+                            .child(self.settings_button(
+                                ElementId::Name("settings-update-install".into()),
                                 if confirming {
                                     "Подтвердить перезапуск"
                                 } else {
                                     "Перезапустить и установить"
                                 },
-                                true,
-                                true,
-                                p,
-                                cx,
-                                |view, window, cx| view.install_ready(window, cx),
-                            ))
-                            .child(update_button(
-                                "settings-update-skip",
-                                "Пропустить версию",
+                                ButtonKind::Primary,
                                 false,
-                                true,
-                                p,
+                                false,
+                                SettingsAct::Update(UpdateAction::Install),
+                                window,
                                 cx,
-                                |view, _, cx| view.skip_version(cx),
+                            ))
+                            .child(self.settings_button(
+                                ElementId::Name("settings-update-skip".into()),
+                                "Пропустить версию",
+                                ButtonKind::Secondary,
+                                false,
+                                false,
+                                SettingsAct::Update(UpdateAction::Skip),
+                                window,
+                                cx,
                             )),
                     );
             }
@@ -392,14 +410,15 @@ impl Voxhold {
                             .text_color(ink(p.danger))
                             .child(message.clone()),
                     )
-                    .child(update_button(
-                        "settings-update-retry",
+                    .child(self.settings_button(
+                        ElementId::Name("settings-update-retry".into()),
                         label,
-                        true,
-                        true,
-                        p,
+                        ButtonKind::Primary,
+                        false,
+                        false,
+                        SettingsAct::Update(UpdateAction::Retry),
+                        window,
                         cx,
-                        |view, window, cx| view.retry_update(window, cx),
                     ));
             }
             UpdatePhase::Installing => {
@@ -421,21 +440,25 @@ impl Voxhold {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(pref_row(
-                    "settings-update-auto-download",
+                .child(self.settings_toggle(
+                    ElementId::Name("settings-update-auto-download".into()),
                     "Скачивать обновления в фоне",
-                    self.update.prefs.auto_download,
-                    p,
+                    "",
+                    auto_download,
+                    false,
+                    SettingsAct::Update(UpdateAction::ToggleAutoDownload),
+                    window,
                     cx,
-                    |view, cx| view.toggle_auto_download(cx),
                 ))
-                .child(pref_row(
-                    "settings-update-install-next",
+                .child(self.settings_toggle(
+                    ElementId::Name("settings-update-install-next".into()),
                     "Устанавливать при следующем запуске",
-                    self.update.prefs.install_on_next_start,
-                    p,
+                    "",
+                    install_next,
+                    false,
+                    SettingsAct::Update(UpdateAction::ToggleInstallNext),
+                    window,
                     cx,
-                    |view, cx| view.toggle_install_on_next_start(cx),
                 )),
         );
 
@@ -443,6 +466,7 @@ impl Voxhold {
             UpdatePhase::Available { version, notes } => Some((
                 format!("Что нового в {version}"),
                 notes_snap
+                    .as_ref()
                     .map(|snap| snap.notes.as_str())
                     .filter(|text| !text.trim().is_empty())
                     .unwrap_or(notes.as_str()),
@@ -450,11 +474,10 @@ impl Voxhold {
             UpdatePhase::Downloading { version, .. }
             | UpdatePhase::Preparing { version }
             | UpdatePhase::Ready { version, .. } => notes_snap
+                .as_ref()
                 .filter(|snap| !snap.notes.trim().is_empty())
                 .map(|snap| (format!("Что нового в {version}"), snap.notes.as_str())),
-            UpdatePhase::UpToDate | UpdatePhase::Idle => self
-                .update
-                .installed_notes
+            UpdatePhase::UpToDate | UpdatePhase::Idle => installed_notes
                 .as_ref()
                 .filter(|snap| !snap.notes.trim().is_empty())
                 .map(|snap| {
@@ -554,6 +577,33 @@ impl Voxhold {
                     |view, window, cx| view.install_ready(window, cx),
                 ))
                 .into_any_element(),
+            UpdatePhase::Error {
+                message,
+                retry: RetryKind::Install,
+            } => div()
+                .flex()
+                .w_full()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .text_size(px(12.))
+                        .text_color(ink(p.danger))
+                        .child(message.clone()),
+                )
+                .child(update_button(
+                    "auth-update-retry",
+                    "Повторить",
+                    true,
+                    true,
+                    p,
+                    cx,
+                    |view, window, cx| view.retry_update(window, cx),
+                ))
+                .into_any_element(),
             _ => return None,
         };
 
@@ -584,17 +634,15 @@ impl Voxhold {
         vh: f32,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        if card_bottom + 58.0 > vh {
+            return None;
+        }
         let banner = self.render_auth_update_banner(cx)?;
-        let y = if card_bottom + 58.0 <= vh {
-            card_bottom + 10.0
-        } else {
-            (vh - 52.0).max(8.0)
-        };
         Some(
             div()
                 .absolute()
                 .left(px(card_x))
-                .top(px(y))
+                .top(px(card_bottom + 10.0))
                 .w(px(card_w))
                 .child(banner)
                 .into_any_element(),

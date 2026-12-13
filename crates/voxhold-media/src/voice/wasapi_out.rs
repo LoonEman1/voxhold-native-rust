@@ -226,31 +226,38 @@ mod platform {
                 }
             };
 
-            let client: IAudioClient =
-                unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|err| {
-                    if err.code() == AUDCLNT_E_DEVICE_IN_USE {
-                        WasapiOpenError::DeviceInUse(
-                            "Устройство вывода занято в монопольном режиме.".to_owned(),
-                        )
-                    } else {
-                        WasapiOpenError::Other(format!("Не удалось открыть IAudioClient: {err}"))
-                    }
-                })?;
+            let activate_client = || -> Result<IAudioClient, WasapiOpenError> {
+                let client: IAudioClient =
+                    unsafe { device.Activate(CLSCTX_ALL, None) }.map_err(|err| {
+                        if err.code() == AUDCLNT_E_DEVICE_IN_USE {
+                            WasapiOpenError::DeviceInUse(
+                                "Устройство вывода занято в монопольном режиме.".to_owned(),
+                            )
+                        } else {
+                            WasapiOpenError::Other(format!(
+                                "Не удалось открыть IAudioClient: {err}"
+                            ))
+                        }
+                    })?;
 
-            // Set stream category before `Initialize` so Windows routes voice
-            // communications separately from media streams.
-            if let Ok(client2) = client.cast::<IAudioClient2>() {
-                let props = AudioClientProperties {
-                    cbSize: size_of::<AudioClientProperties>() as u32,
-                    bIsOffload: FALSE,
-                    eCategory: match role {
-                        DefaultRole::Communications => AudioCategory_Communications,
-                        DefaultRole::Multimedia => AudioCategory_Media,
-                    },
-                    Options: AUDCLNT_STREAMOPTIONS_NONE,
-                };
-                let _ = unsafe { client2.SetClientProperties(&props) };
-            }
+                // Set stream category before `Initialize` so Windows routes voice
+                // communications separately from media streams.
+                if let Ok(client2) = client.cast::<IAudioClient2>() {
+                    let props = AudioClientProperties {
+                        cbSize: size_of::<AudioClientProperties>() as u32,
+                        bIsOffload: FALSE,
+                        eCategory: match role {
+                            DefaultRole::Communications => AudioCategory_Communications,
+                            DefaultRole::Multimedia => AudioCategory_Media,
+                        },
+                        Options: AUDCLNT_STREAMOPTIONS_NONE,
+                    };
+                    let _ = unsafe { client2.SetClientProperties(&props) };
+                }
+                Ok(client)
+            };
+
+            let mut client = activate_client()?;
 
             let block_align = WASAPI_CHANNELS * 2;
             let wave = WAVEFORMATEX {
@@ -283,6 +290,8 @@ mod platform {
                     ));
                 }
                 if err.code() == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED {
+                    drop(client);
+                    client = activate_client()?;
                     unsafe {
                         client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 0, 0, &wave, None)
                     }
@@ -494,29 +503,15 @@ pub(super) fn open_room_sink(
         match WasapiOut::open(endpoint, DefaultRole::Communications, 1) {
             Ok(sink) => return Ok(Box::new(sink)),
             Err(WasapiOpenError::DeviceInUse(msg)) => {
-                if let Some(selected_guid) = endpoint {
-                    if let Some((comm_guid, comm_name)) =
-                        crate::devices::default_endpoint_info(false, true)
-                    {
-                        if comm_guid != selected_guid
-                            && !crate::devices::is_virtual_mixer_name(&comm_name)
-                        {
-                            if let Ok(sink) =
-                                WasapiOut::open(Some(&comm_guid), DefaultRole::Communications, 1)
-                            {
-                                return Ok(Box::new(sink));
-                            }
-                        }
+                if endpoint.is_some() && winmm_index != WAVE_MAPPER {
+                    // Try WinMM only on the explicitly requested index (never
+                    // silently substitute `comm_guid` or `WAVE_MAPPER` so
+                    // caller `applied` state and hotplug watch stay truthful).
+                    if let Ok(sink) = WinOut::open(winmm_index, rate) {
+                        return Ok(Box::new(sink));
                     }
-                    // Try WinMM on the explicit index only (never silently dump
-                    // an exclusively locked headset onto WAVE_MAPPER / eConsole).
-                    if winmm_index != WAVE_MAPPER {
-                        if let Ok(sink) = WinOut::open(winmm_index, rate) {
-                            return Ok(Box::new(sink));
-                        }
-                    }
-                    return Err(msg);
                 }
+                return Err(msg);
             }
             Err(WasapiOpenError::Other(_)) => {}
         }

@@ -116,6 +116,10 @@ fn process_snapshot_with_cache(
         .lock()
         .map(|guard| guard.clone())
         .unwrap_or_default();
+    let local_image = std::env::current_exe().ok().and_then(|p| {
+        p.file_name()
+            .map(|n| image_name(&n.to_string_lossy()).to_owned())
+    });
 
     let mut entry = PROCESSENTRY32W {
         dwSize: size_of::<PROCESSENTRY32W>() as u32,
@@ -123,6 +127,8 @@ fn process_snapshot_with_cache(
     };
     let mut nodes = Vec::with_capacity(prev_cache.len().max(64));
     let mut next_cache = HashMap::with_capacity(prev_cache.len().max(64));
+    let mut cache_reused = HashSet::new();
+    let mut refreshed_parents = HashSet::new();
     match unsafe { Process32FirstW(handle, &mut entry) } {
         Ok(()) => loop {
             let pid = entry.th32ProcessID;
@@ -130,14 +136,25 @@ fn process_snapshot_with_cache(
                 let parent = entry.th32ParentProcessID;
                 let toolhelp_name =
                     entry_image_name(&entry).map(|name| image_name(&name).to_owned());
-                let must_refresh = priority_pids.is_none_or(|pids| pids.contains(&pid));
                 let cached = prev_cache.get(&pid);
+                let img_for_priority = toolhelp_name
+                    .as_deref()
+                    .or_else(|| cached.and_then(|c| c.image_name.as_deref()));
+                let sensitive_image = img_for_priority.is_some_and(|img| {
+                    super::is_known_reoutput_image(img)
+                        || local_image
+                            .as_deref()
+                            .is_some_and(|local| img.eq_ignore_ascii_case(local))
+                });
+                let must_refresh =
+                    sensitive_image || priority_pids.is_none_or(|pids| pids.contains(&pid));
                 let (name, creation_time) = if !must_refresh
                     && let Some(prev) = cached
                     && prev.parent == parent
                     && prev.creation_time.is_some()
                     && (toolhelp_name.is_none() || prev.image_name == toolhelp_name)
                 {
+                    cache_reused.insert(pid);
                     (prev.image_name.clone(), prev.creation_time)
                 } else {
                     let created = process_creation_time(pid);
@@ -149,6 +166,9 @@ fn process_snapshot_with_cache(
                         }
                         wasapi::process_name(pid).map(|name| image_name(&name).to_owned())
                     });
+                    if cached.and_then(|p| p.creation_time) != created || cached.is_none() {
+                        refreshed_parents.insert(pid);
+                    }
                     (resolved_name, created)
                 };
                 next_cache.insert(
@@ -176,6 +196,41 @@ fn process_snapshot_with_cache(
         },
         Err(error) if error.code() == ERROR_NO_MORE_FILES.to_hresult() => {}
         Err(error) => return Err(format!("Не удалось прочитать снимок процессов: {error}")),
+    }
+    // If a parent restarted, any cached child under the reused parent PID might
+    // still hold an older creation time (`parent_created > child_created`) and
+    // prematurely terminate ancestry checks. Refresh those children too.
+    while !cache_reused.is_empty() {
+        let mut refreshed_any = false;
+        for idx in 0..nodes.len() {
+            let pid = nodes[idx].pid;
+            if !cache_reused.contains(&pid) {
+                continue;
+            }
+            let parent = nodes[idx].parent;
+            let parent_newer = parent != 0
+                && nodes[idx].creation_time.is_some_and(|child_ts| {
+                    next_cache
+                        .get(&parent)
+                        .and_then(|p| p.creation_time)
+                        .is_some_and(|parent_ts| parent_ts > child_ts)
+                });
+            if refreshed_parents.contains(&parent) || parent_newer {
+                cache_reused.remove(&pid);
+                let created = process_creation_time(pid);
+                if nodes[idx].creation_time != created {
+                    refreshed_parents.insert(pid);
+                }
+                nodes[idx].creation_time = created;
+                if let Some(entry) = next_cache.get_mut(&pid) {
+                    entry.creation_time = created;
+                }
+                refreshed_any = true;
+            }
+        }
+        if !refreshed_any {
+            break;
+        }
     }
     if let Ok(mut cache) = process_cache().lock() {
         *cache = next_cache;

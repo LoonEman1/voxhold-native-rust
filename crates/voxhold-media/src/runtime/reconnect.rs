@@ -350,18 +350,22 @@ impl Live {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         let (socket, token, joined, buffered) = loop {
-            if requests.leave_requested() {
-                return Err(SessionEnd::Recover);
-            }
             let rotation_active = self.rotation.lock().map(|r| r.active()).unwrap_or(true);
             if rotation_active || client.is_refresh_in_flight() {
+                if requests.leave_requested() {
+                    let _ = self.media.command(Command::Stop);
+                    self.abandon_screen_offline(viewer).await;
+                    let _ = viewer.leave(Instant::now());
+                    self.close_stream();
+                    return Err(SessionEnd::Leave);
+                }
                 return Err(SessionEnd::Recover);
             }
             while let Some(pending) = requests.take() {
                 match pending {
                     Pending::Leave => {
                         let _ = self.media.command(Command::Stop);
-                        self.abandon_screen(viewer).await?;
+                        self.abandon_screen_offline(viewer).await;
                         let _ = viewer.leave(Instant::now());
                         self.close_stream();
                         return Err(SessionEnd::Leave);
@@ -442,7 +446,9 @@ impl Live {
                         }
                     }
                     Pending::VideoPaused(paused) => {
-                        let _ = viewer.set_video_paused(paused, Instant::now());
+                        let outcomes = viewer.set_video_paused(paused, Instant::now());
+                        self.apply_offline(outcomes, viewer, &mut queued_sends)
+                            .await?;
                     }
                     Pending::StreamMute(selection, muted) => {
                         let outcomes = viewer.set_muted(selection, muted);
@@ -469,19 +475,53 @@ impl Live {
                     Pending::ScreenSources(request) => self.list_screen_sources(request),
                     Pending::ScreenAccess(access) => {
                         self.note_access();
-                        let _ = self.apply_screen_access(access);
+                        let outcomes = self.apply_screen_access(access);
+                        self.apply_screen_offline(outcomes, viewer, &mut queued_sends)
+                            .await?;
                     }
-                    Pending::Screen(ScreenCommand::Stop) => {
-                        requests.cancel_publish_recovery();
-                        self.abandon_screen(viewer).await?;
-                        return Err(SessionEnd::Recover);
+                    Pending::Stream(super::requests::StreamCommand::Close { selection }) => {
+                        let outcomes = viewer.leave_selection(selection, Instant::now());
+                        if self.stream_selection == Some(selection) {
+                            self.close_stream();
+                        }
+                        self.apply_offline(outcomes, viewer, &mut queued_sends)
+                            .await?;
                     }
-                    Pending::Stream(_) | Pending::Screen(_) => {
-                        return Err(SessionEnd::Recover);
+                    Pending::Stream(super::requests::StreamCommand::Watch {
+                        selection,
+                        publication,
+                    }) => {
+                        let outcomes = viewer.select(&publication, selection, Instant::now());
+                        self.apply_offline(outcomes, viewer, &mut queued_sends)
+                            .await?;
+                    }
+                    Pending::Screen(command) => {
+                        if matches!(command, ScreenCommand::Stop) {
+                            requests.cancel_publish_recovery();
+                        }
+                        self.handle_screen_command_offline(
+                            command,
+                            controller,
+                            viewer,
+                            &mut queued_sends,
+                        )
+                        .await?;
                     }
                 }
                 self.updates
                     .push(VoiceUpdate::Participants(controller.participants.clone()));
+            }
+
+            let next_viewport = requests.viewport();
+            if next_viewport != self.viewport
+                || requests
+                    .frame_request
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                self.viewport = next_viewport;
+                if !self.drain_viewer_offline(viewer, &mut queued_sends).await? {
+                    return Err(SessionEnd::Recover);
+                }
             }
 
             let viewer_notify = self.stream.as_ref().map(StreamViewer::event_notify);
@@ -504,27 +544,11 @@ impl Live {
                     }
                 } => {
                     self.viewport = requests.viewport();
-                    if let Some(engine) = self.stream.as_mut() {
-                        let (width, height) = self.viewport;
-                        let mut flag = requests.frame_request.swap(false, std::sync::atomic::Ordering::SeqCst);
-                        while let Some(update) = engine.poll(
-                            &mut self.render,
-                            width,
-                            height,
-                            &mut flag,
-                        ) {
-                            let _ = super::engine::apply_engine_update(
-                                &self.frame,
-                                &mut self.render,
-                                viewer,
-                                update,
-                                Instant::now(),
-                                &self.wake,
-                            );
-                        }
-                        if flag {
-                            requests.frame_request.store(true, std::sync::atomic::Ordering::SeqCst);
-                        }
+                    if !self
+                        .drain_viewer_offline(viewer, &mut queued_sends)
+                        .await?
+                    {
+                        return Err(SessionEnd::Recover);
                     }
                 }
                 _ = tick.tick() => {
@@ -827,5 +851,40 @@ mod tests {
 
             assert!(matches!(outcome, ResumeOutcome::Recover));
         });
+    }
+
+    #[test]
+    fn offline_viewer_unpause_produces_recovery_keyframe_signal() {
+        let now = Instant::now();
+        let publication = crate::controller::Publication {
+            server_id: 1,
+            channel_id: 10,
+            publisher_user_id: 2,
+            publisher_connection_id: "pub-1".into(),
+            mode: "server".into(),
+            codec: "vp8".into(),
+            has_audio: false,
+            viewer_count: 1,
+            started_at_ms: 1,
+        };
+        let mut viewer = Viewer::new(1, 10);
+        viewer.on_server_event(
+            "stream.snapshot",
+            "",
+            &json!({"streams": [publication.clone()]}),
+            now,
+        );
+        viewer.set_joined(true, now);
+        let _ = viewer.select(&publication, 1, now);
+        let _ = viewer.on_frame();
+        assert!(viewer.set_video_paused(true, now).is_empty());
+        let outcomes = viewer.set_video_paused(false, now);
+        assert!(
+            outcomes.iter().any(|outcome| matches!(
+                outcome,
+                crate::viewer::Outcome::Send(sig) if sig.kind == "stream.recovery_request"
+            )),
+            "unpausing viewer in SFU mode emits keyframe recovery request to queue while offline: {outcomes:?}"
+        );
     }
 }

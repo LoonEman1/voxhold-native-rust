@@ -100,6 +100,18 @@ pub(super) enum SettingsKind {
 
 /// A visible settings control reachable by Tab. `None` keeps text inputs in
 /// the traversal ring without giving them a mouse action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UpdateAction {
+    Check,
+    Download,
+    Cancel,
+    Install,
+    Skip,
+    Retry,
+    ToggleAutoDownload,
+    ToggleInstallNext,
+}
+
 #[derive(Clone, Debug)]
 pub(super) enum SettingsAct {
     Close,
@@ -108,6 +120,7 @@ pub(super) enum SettingsAct {
     Server(server_settings::Action),
     Channel(channel_settings::Action),
     Notifications(channel_settings::NotifAction),
+    Update(UpdateAction),
 }
 
 #[derive(Clone, Debug)]

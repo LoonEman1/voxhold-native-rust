@@ -297,6 +297,8 @@ impl Voxhold {
         self.busy = false;
         self.roster.reset_channel();
         self.roster.loading.clear();
+        self.roster.failure_wakeup = None;
+        self.roster.failure_wake_at = None;
         self.show_search = false;
         self.pinned_ids.clear();
         self.show_channels = false;
@@ -442,10 +444,14 @@ impl Voxhold {
         self.clear_media(window);
         self.roster.reset_channel();
         self.roster.loading.clear();
+        self.roster.failure_wakeup = None;
+        self.roster.failure_wake_at = None;
         for (_, (image, _)) in self.roster.avatars.drain() {
             let _ = window.drop_image(image);
         }
         self.roster.failures.clear();
+        self.roster.failure_wakeup = None;
+        self.roster.failure_wake_at = None;
         self.close_thread(window, cx);
         self.show_search = false;
         self.pinned_ids.clear();
@@ -577,7 +583,7 @@ impl Voxhold {
                     // personal chat is open `invalidate_access` is a no-op, so
                     // the replacement reload must start directly; otherwise
                     // `access_pending` would stay set without a request.
-                    if s.personal_mode {
+                    if s.personal_mode || s.in_conversation() {
                         s.reload_channels(window, cx);
                     } else {
                         s.invalidate_access(window, cx);
@@ -618,7 +624,7 @@ impl Voxhold {
                         if channel_missing {
                             s.close_settings(false, window, cx);
                         }
-                        if s.personal_mode {
+                        if s.personal_mode || s.in_conversation() {
                             // Personal mode (open DM, empty center, or creator)
                             // keeps its active surface while updating channels
                             // in the background.

@@ -420,4 +420,16 @@ fn window_capture_fails_closed_when_target_or_local_pid_missing_from_tree() {
         validate_window_capture_pid(100, &tree_missing_local, 999, Some("VoxHold.exe")).is_err(),
         "missing local VoxHold pid in ProcessTree must fail closed"
     );
+
+    // Malformed parent cycle putting a re-output candidate into Ancestry::Unknown must fail closed.
+    let tree_cycle_mixer = ProcessTree::new([
+        local_node(),
+        node(100, 0, Some("game.exe"), Some(10)),
+        node(200, 201, Some("voicemeeterx64.exe"), Some(20)),
+        node(201, 200, Some("helper.exe"), Some(20)),
+    ]);
+    assert!(
+        validate_window_capture_pid(100, &tree_cycle_mixer, 999, Some("VoxHold.exe")).is_err(),
+        "Ancestry::Unknown for a re-output mixer candidate must fail closed"
+    );
 }

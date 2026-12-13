@@ -226,22 +226,26 @@ impl Session {
             if self.active_default_input_guid.as_deref() == Some(next_guid.as_str()) {
                 return;
             }
-            self.active_default_input_guid = Some(next_guid);
-            if self.mic.is_some() {
-                let _ = self.install_software_input(None, events);
+            let switched = if self.mic.is_some() {
+                self.install_software_input(None, events).is_ok()
             } else if self.sender.is_some() && self.adm_calls_allowed() {
-                let _ = self.install_platform_input(None, events);
+                self.install_platform_input(None, events).is_ok()
+            } else {
+                false
+            };
+            if switched {
+                self.active_default_input_guid = Some(next_guid);
             }
         } else {
             if self.active_default_output_guid.as_deref() == Some(next_guid.as_str()) {
                 return;
             }
-            self.active_default_output_guid = Some(next_guid);
             if self.software_playout_mode() {
                 let Some(playout) = &mut self.playout else {
                     return;
                 };
                 if playout.reopen_default().is_ok() {
+                    self.active_default_output_guid = Some(next_guid);
                     self.playout_attempts.opened();
                     self.last_playout_report = std::time::Instant::now();
                     let mut stats = playout.stats();
@@ -258,6 +262,9 @@ impl Session {
                 }
             } else if self.adm_calls_allowed() {
                 let outcome = self.apply_adm_output(None);
+                if outcome.started && outcome.applied.is_none() {
+                    self.active_default_output_guid = Some(next_guid);
+                }
                 events.push(Event::Output {
                     applied: outcome.applied,
                     audible: outcome.started,

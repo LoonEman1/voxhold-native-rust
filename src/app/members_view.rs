@@ -48,6 +48,9 @@ impl Voxhold {
             .bg(ink(p.panel))
             .border_l_1()
             .border_color(ink(p.line))
+            .when(self.viewport.0 <= layout::COMPACT_MAX_WIDTH, |d| {
+                d.occlude()
+            })
             .child(
                 div()
                     .h(px(48.))

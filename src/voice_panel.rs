@@ -132,6 +132,7 @@ pub struct VoicePanel {
     /// The system is suspended: the sink is released and the microphone is
     /// closed until the resume handler reopens them.
     power_paused: bool,
+    last_video_paused: Option<bool>,
     push_to_talk: bool,
     ptt_held: bool,
     ptt_blocked: bool,
@@ -387,6 +388,7 @@ impl VoicePanel {
             user_volumes: std::collections::BTreeMap::new(),
             playout: None,
             power_paused: false,
+            last_video_paused: None,
             push_to_talk,
             ptt_held: false,
             ptt_blocked: false,
@@ -722,6 +724,7 @@ impl VoicePanel {
     fn install_handle(&mut self, handle: VoiceHandle, window: &mut Window, cx: &mut Context<Self>) {
         self.attempt = handle.attempt();
         self.handle = Some(handle);
+        self.last_video_paused = None;
         self.sync_video_pause(window);
         self.begin_attempt();
         self.status = "Подключение…".into();
@@ -739,7 +742,7 @@ impl VoicePanel {
     }
 
     pub fn leave_in_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.exit_fullscreen(window);
+        self.exit_fullscreen(window, cx);
         self.leave_call(window, cx);
     }
 
@@ -811,6 +814,7 @@ impl VoicePanel {
         // The ADM cleared the numeric gain; the next join restores the saved value.
         self.restore_output_gain();
         self.power_paused = false;
+        self.last_video_paused = None;
         // The next join starts with a closed microphone until the server
         // confirms `voice.joined`, even if the previous call was unmuted.
         self.controls.muted = true;
@@ -828,7 +832,7 @@ impl VoicePanel {
     /// The call was revoked, the user logged out or access changed: stop media
     /// and close the player without keeping a stale frame.
     pub fn abandon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.exit_fullscreen(window);
+        self.exit_fullscreen(window, cx);
         self.leave_call(window, cx);
         self.room_roster.clear();
     }

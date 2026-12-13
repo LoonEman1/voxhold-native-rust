@@ -60,6 +60,10 @@ impl Session {
         self.output.request(outcome.applied.clone());
         if outcome.started {
             self.output.confirmed(outcome.applied.clone());
+            if outcome.applied.is_none() {
+                let communications = self.viewer.is_none();
+                self.active_default_output_guid = (self.default_endpoint)(false, communications);
+            }
         } else {
             // A failed start is not a working applied endpoint, even when the
             // request itself will be retried later.

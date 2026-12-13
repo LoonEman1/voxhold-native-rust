@@ -587,11 +587,20 @@ fn track_mids_prunes_dropped_renegotiated_and_departed_tracks() {
         Some("0")
     );
 
-    // Participant leaving prunes their tracks and track_mids.
-    controller.on_signal(
+    // Participant leaving prunes their tracks and track_mids and immediately
+    // mutes removed tracks before renegotiation finishes.
+    let actions = controller.on_signal(
         "voice.participant_left",
         &json!({"connection_id": "alice", "user_id": 7, "server_id": 1, "channel_id": 2}),
     );
     assert!(controller.tracks.is_empty());
     assert!(controller.track_mids.is_empty());
+    assert!(actions.iter().any(|action| matches!(
+        action,
+        Action::Media(Command::Volume {
+            track_id,
+            gain,
+            muted,
+        }) if track_id == "track-b" && *gain == 0.0 && *muted
+    )));
 }

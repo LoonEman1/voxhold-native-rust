@@ -87,6 +87,13 @@ struct ViewerMetrics {
     running: AtomicBool,
     dropped: AtomicU64,
     written_blocks: AtomicU64,
+    installed_gen: AtomicU64,
+}
+
+#[derive(Clone, Copy)]
+struct Stability {
+    since: Instant,
+    generation: u64,
 }
 
 /// Cheap handle used by the remote audio receiver task to feed decoded stereo
@@ -160,7 +167,7 @@ impl ViewerPlayoutClip {
 
 /// Dedicated 48 kHz stereo software playout for the stream viewer.
 pub(crate) struct ViewerPlayout {
-    sink_slot: Arc<Mutex<Option<Box<dyn Sink>>>>,
+    sink_slot: Arc<Mutex<VecDeque<(u64, Box<dyn Sink>)>>>,
     clip: ViewerPlayoutClip,
     metrics: Arc<ViewerMetrics>,
     open: Arc<OpenEndpointStereoSink>,
@@ -169,7 +176,7 @@ pub(crate) struct ViewerPlayout {
     stop: Arc<AtomicBool>,
     wake: Arc<WakeSignal>,
     thread: Option<std::thread::JoinHandle<()>>,
-    stability: Arc<Mutex<Instant>>,
+    stability: Arc<Mutex<Stability>>,
     sink_gen: u64,
     applied: Option<String>,
     selection_error: Option<&'static str>,
@@ -215,16 +222,21 @@ impl ViewerPlayout {
         let (sender, receiver) = sync_channel(VIEWER_QUEUE_FRAMES * 2);
         let metrics = Arc::new(ViewerMetrics::default());
         metrics.running.store(true, Ordering::Release);
+        metrics.installed_gen.store(1, Ordering::Release);
         let owner = ViewerOwner::new();
         let stop = Arc::new(AtomicBool::new(false));
         let wake = Arc::new(WakeSignal::new());
-        let stability = Arc::new(Mutex::new(Instant::now()));
+        let stability = Arc::new(Mutex::new(Stability {
+            since: Instant::now(),
+            generation: 1,
+        }));
         let worker_metrics = metrics.clone();
         let worker_owner = owner.clone();
         let worker_stop = stop.clone();
         let worker_wake = wake.clone();
         let worker_stability = stability.clone();
-        let sink_slot: Arc<Mutex<Option<Box<dyn Sink>>>> = Arc::new(Mutex::new(None));
+        let sink_slot: Arc<Mutex<VecDeque<(u64, Box<dyn Sink>)>>> =
+            Arc::new(Mutex::new(VecDeque::new()));
         let worker_sink_slot = sink_slot.clone();
         let thread = std::thread::Builder::new()
             .name("voxhold-viewer-playout".into())
@@ -282,10 +294,14 @@ impl ViewerPlayout {
     }
 
     pub(crate) fn stable(&self, now: Instant) -> bool {
-        let Ok(since) = self.stability.lock() else {
+        if self.metrics.installed_gen.load(Ordering::Acquire) != self.sink_gen {
+            return false;
+        }
+        let Ok(stability) = self.stability.lock() else {
             return false;
         };
-        now.duration_since(*since) >= super::playout::STABLE_AFTER
+        stability.generation == self.sink_gen
+            && now.duration_since(stability.since) >= super::playout::STABLE_AFTER
             && self.metrics.written_blocks.load(Ordering::Acquire) >= super::playout::STABLE_BLOCKS
     }
 
@@ -327,15 +343,12 @@ impl ViewerPlayout {
     fn install_new_sink(&mut self, sink: Box<dyn Sink>, applied: Option<String>) {
         let next_gen = self.sink_gen.saturating_add(1);
         if let Ok(mut slot) = self.sink_slot.lock() {
-            *slot = Some(sink);
+            slot.push_back((next_gen, sink));
         }
         self.wake.signal();
         self.sink_gen = next_gen;
         self.applied = applied;
         self.selection_error = None;
-        if let Ok(mut since) = self.stability.lock() {
-            *since = Instant::now();
-        }
     }
 
     /// Synchronously revoke playback ownership and wait briefly (~100 ms max)
@@ -368,13 +381,13 @@ impl Drop for ViewerPlayout {
 fn run(
     mut sink: Box<dyn Sink>,
     receiver: Receiver<Msg>,
-    sink_slot: Arc<Mutex<Option<Box<dyn Sink>>>>,
+    sink_slot: Arc<Mutex<VecDeque<(u64, Box<dyn Sink>)>>>,
     audio: ViewerAudioSlot,
     metrics: Arc<ViewerMetrics>,
     stop: Arc<AtomicBool>,
     owner: ViewerOwner,
     wake: Arc<WakeSignal>,
-    stability: Arc<Mutex<Instant>>,
+    stability: Arc<Mutex<Stability>>,
 ) {
     let _rt_guard = crate::rt_thread::ProAudioGuard::enter();
     let _com_guard = super::wasapi_out::ComGuard::init();
@@ -389,15 +402,27 @@ fn run(
         if stop.load(Ordering::SeqCst) || !owner.is_active() {
             break;
         }
-        if let Ok(mut slot) = sink_slot.lock() {
-            if let Some(next) = slot.take() {
-                let mut old = std::mem::replace(&mut sink, next);
-                old.close();
-                stalled_since = None;
-                metrics.written_blocks.store(0, Ordering::Release);
-                if let Ok(mut since) = stability.lock() {
-                    *since = Instant::now();
-                }
+        let pending_sinks: Vec<(u64, Box<dyn Sink>)> = sink_slot
+            .lock()
+            .map(|mut slot| slot.drain(..).collect())
+            .unwrap_or_default();
+        let mut latest: Option<(u64, Box<dyn Sink>)> = None;
+        for cur in pending_sinks {
+            if let Some((_, mut skipped)) = latest.replace(cur) {
+                skipped.close();
+            }
+        }
+        if let Some((latest_gen, next)) = latest {
+            let mut old = std::mem::replace(&mut sink, next);
+            old.close();
+            stalled_since = None;
+            metrics.written_blocks.store(0, Ordering::Release);
+            metrics.installed_gen.store(latest_gen, Ordering::Release);
+            if let Ok(mut stability) = stability.lock() {
+                *stability = Stability {
+                    since: Instant::now(),
+                    generation: latest_gen,
+                };
             }
         }
         let mut disconnected = false;

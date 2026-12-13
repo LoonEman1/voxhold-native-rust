@@ -717,7 +717,24 @@ impl Live {
         Ok(true)
     }
 
-    async fn drain_viewer(&mut self, viewer: &mut Viewer) -> Result<bool, SessionEnd> {
+    pub(super) async fn drain_viewer(&mut self, viewer: &mut Viewer) -> Result<bool, SessionEnd> {
+        self.drain_viewer_with_mode(viewer, None).await
+    }
+
+    pub(super) async fn drain_viewer_offline(
+        &mut self,
+        viewer: &mut Viewer,
+        queued_sends: &mut Vec<Signal>,
+    ) -> Result<bool, SessionEnd> {
+        self.drain_viewer_with_mode(viewer, Some(queued_sends))
+            .await
+    }
+
+    async fn drain_viewer_with_mode(
+        &mut self,
+        viewer: &mut Viewer,
+        mut offline_sends: Option<&mut Vec<Signal>>,
+    ) -> Result<bool, SessionEnd> {
         let (width, height) = self.viewport;
         // One request allows one prepared picture per drain batch. Events
         // (signaling, stats, audio) do not consume it, so a request that
@@ -778,7 +795,11 @@ impl Live {
                     Vec::new()
                 }
             };
-            match self.apply(outcomes, viewer).await {
+            let applied = match offline_sends.as_deref_mut() {
+                Some(queue) => self.apply_offline(outcomes, viewer, queue).await,
+                None => self.apply(outcomes, viewer).await,
+            };
+            match applied {
                 Ok(true) => {}
                 Ok(false) => {
                     result = Ok(false);
@@ -852,10 +873,29 @@ impl Live {
     /// Execute viewer decisions in order. A failed engine start is converted
     /// back into state-machine outcomes, so the intent is cleared the same way
     /// as any other failure.
-    async fn apply(
+    pub(super) async fn apply(
         &mut self,
         outcomes: Vec<ViewerOutcome>,
         viewer: &mut Viewer,
+    ) -> Result<bool, SessionEnd> {
+        self.apply_with_mode(outcomes, viewer, None).await
+    }
+
+    pub(super) async fn apply_offline(
+        &mut self,
+        outcomes: Vec<ViewerOutcome>,
+        viewer: &mut Viewer,
+        queued_sends: &mut Vec<Signal>,
+    ) -> Result<bool, SessionEnd> {
+        self.apply_with_mode(outcomes, viewer, Some(queued_sends))
+            .await
+    }
+
+    async fn apply_with_mode(
+        &mut self,
+        outcomes: Vec<ViewerOutcome>,
+        viewer: &mut Viewer,
+        mut offline_sends: Option<&mut Vec<Signal>>,
     ) -> Result<bool, SessionEnd> {
         let mut work: VecDeque<ViewerOutcome> = outcomes.into();
         while let Some(outcome) = work.pop_front() {
@@ -896,7 +936,11 @@ impl Live {
                                 selection,
                             );
                             self.stream_commands = stream_commands;
-                            if let Err(end) = self.send_signal(request).await {
+                            if let Some(queue) = offline_sends.as_deref_mut() {
+                                if queue.len() < 64 {
+                                    queue.push(request);
+                                }
+                            } else if let Err(end) = self.send_signal(request).await {
                                 self.close_stream();
                                 return Err(end);
                             }
@@ -916,7 +960,15 @@ impl Live {
                 ViewerOutcome::Close => {
                     self.close_stream();
                 }
-                ViewerOutcome::Send(signal) => self.send_signal(signal).await?,
+                ViewerOutcome::Send(signal) => {
+                    if let Some(queue) = offline_sends.as_deref_mut() {
+                        if queue.len() < 64 {
+                            queue.push(signal);
+                        }
+                    } else {
+                        self.send_signal(signal).await?;
+                    }
+                }
                 ViewerOutcome::Offer(sdp) => {
                     let failure = self
                         .stream

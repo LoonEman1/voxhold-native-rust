@@ -52,8 +52,12 @@ impl Voxhold {
             {
                 self.start_download(cx);
             }
-            UpdatePhase::Idle
-            | UpdatePhase::Error {
+            UpdatePhase::Idle => {
+                if !self.update.startup_check_pending {
+                    self.check_updates_background(cx);
+                }
+            }
+            UpdatePhase::Error {
                 retry: RetryKind::Check,
                 ..
             } => {
@@ -89,6 +93,7 @@ impl Voxhold {
         if self.update.check_in_flight {
             return;
         }
+        self.update.startup_check_pending = false;
         let (manifest_url, signature_url) = match update::update_urls() {
             Ok(urls) => urls,
             Err(error) => {
@@ -185,6 +190,7 @@ impl Voxhold {
                             cx.notify();
                             return;
                         }
+                        self.update.ready = None;
                     }
                 }
 
@@ -633,17 +639,18 @@ impl Voxhold {
         self.auth.status = self.error.clone();
     }
 
-    /// Synchronize the live update download speed cap with active voice/screen
-    /// transmission (`CALL_THROTTLE_BPS` during call/share, unlimited when idle).
+    /// Synchronize live update download throttle and stale install-confirm
+    /// prompt with active voice/screen transmission.
     #[cfg_attr(not(feature = "voxhold-media"), allow(dead_code))]
-    pub(in crate::app) fn sync_update_download_throttle(&self, cx: &Context<Self>) {
+    pub(in crate::app) fn sync_voice_update_state(&mut self, cx: &mut Context<Self>) {
+        let active = self.transmission_active_for_install(cx);
         if let Some(throttle) = &self.update.throttle_bps {
-            let bps = if self.transmission_active_for_install(cx) {
-                CALL_THROTTLE_BPS
-            } else {
-                0
-            };
+            let bps = if active { CALL_THROTTLE_BPS } else { 0 };
             throttle.store(bps, std::sync::atomic::Ordering::Relaxed);
+        }
+        if !active && self.update.confirm_install {
+            self.update.confirm_install = false;
+            cx.notify();
         }
     }
 }

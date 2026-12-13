@@ -167,10 +167,15 @@ impl VoicePanel {
         std::mem::replace(&mut self.leaf_only_repaint, false)
     }
 
-    pub(super) fn sync_video_pause(&self, window: &Window) {
+    pub(super) fn sync_video_pause(&mut self, window: &Window) {
         #[cfg(feature = "voxhold-media")]
         if let Some(handle) = &self.handle {
-            let _ = handle.set_video_paused(self.window_minimized(window));
+            let paused = self.window_minimized(window);
+            if self.last_video_paused == Some(paused) {
+                return;
+            }
+            let _ = handle.set_video_paused(paused);
+            self.last_video_paused = Some(paused);
         }
         #[cfg(not(feature = "voxhold-media"))]
         let _ = window;
@@ -197,7 +202,10 @@ impl VoicePanel {
         self.sync_screen_preview_demand(window);
         #[cfg(feature = "voxhold-media")]
         if let Some(handle) = &self.handle {
-            let _ = handle.set_video_paused(true);
+            if self.last_video_paused != Some(true) {
+                let _ = handle.set_video_paused(true);
+                self.last_video_paused = Some(true);
+            }
         }
     }
 
@@ -218,6 +226,7 @@ impl VoicePanel {
             self.polls = self.polls.saturating_add(1);
         }
         self.sync_pip(window);
+        self.sync_video_pause(window);
         self.sync_viewport();
         let clock_changed = self.live_clock_changed(window);
         if self.handle.is_none() {

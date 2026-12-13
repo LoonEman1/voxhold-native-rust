@@ -41,6 +41,9 @@ use preview::PreviewPipeline;
 
 /// Ring buffer size for output NV12 textures shared with the async hardware MFT.
 const NV12_POOL_SLOTS: usize = 8;
+pub(super) const YCBCR_BT709: u32 = 1 << 2;
+pub(super) const NOMINAL_RANGE_16_235: u32 = 1 << 4;
+pub(super) const NOMINAL_RANGE_0_255: u32 = 2 << 4;
 
 /// Shared D3D11 device + Media Foundation DXGI device manager bound to one DXGI adapter.
 pub(crate) struct D3d11Context {
@@ -560,11 +563,12 @@ impl D3d11VideoConverter {
             },
         };
         // BT.709 sRGB full-range input -> BT.709 studio-range NV12 output.
+        // `D3D11_VIDEO_PROCESSOR_COLOR_SPACE` packs Nominal_Range at bits 4..=5.
         let in_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-            _bitfield: (1 << 2) | (2 << 5),
+            _bitfield: YCBCR_BT709 | NOMINAL_RANGE_0_255,
         };
         let out_cs = D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-            _bitfield: (1 << 2) | (1 << 5),
+            _bitfield: YCBCR_BT709 | NOMINAL_RANGE_16_235,
         };
         unsafe {
             self.video_context.VideoProcessorSetStreamFrameFormat(
@@ -739,5 +743,15 @@ mod tests {
         assert!(is_device_lost_error("VideoProcessorBlt: 0x887a0005"));
         assert!(is_device_lost_error("CreateTexture2D: 0x887A0007"));
         assert!(!is_device_lost_error("VideoProcessorBlt: 0x80070057"));
+    }
+
+    #[test]
+    fn video_processor_color_space_packs_nominal_range_in_bits_4_5() {
+        let full = super::YCBCR_BT709 | super::NOMINAL_RANGE_0_255;
+        let studio = super::YCBCR_BT709 | super::NOMINAL_RANGE_16_235;
+        assert_eq!(full, 0x24);
+        assert_eq!(studio, 0x14);
+        assert_eq!(full >> 6, 0, "reserved bits 6..31 must stay zero");
+        assert_eq!(studio >> 6, 0, "reserved bits 6..31 must stay zero");
     }
 }

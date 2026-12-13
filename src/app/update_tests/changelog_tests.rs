@@ -287,6 +287,36 @@ async fn confirm_install_clears_on_close_logout_and_ended_call(cx: &mut TestAppC
         let _ = window;
     });
     view.read_with(&*visual, |v, _| assert!(!v.update.confirm_install));
+
+    // Ending an active call/screen share clears confirm_install.
+    #[cfg(feature = "voxhold-media")]
+    {
+        visual.update(|window, app| {
+            view.update(app, |v, cx| {
+                v.channels.push(voxhold_api::Channel {
+                    id: 7,
+                    name: "voice".into(),
+                    kind: "voice".into(),
+                    permissions: 1,
+                    ..Default::default()
+                });
+                v.server = 1;
+                v.open_voice_room(7, window, cx);
+                let voice = v.voice.clone().unwrap();
+                voice.update(cx, |panel, cx| {
+                    panel.test_attach_detached_handle();
+                    panel.test_set_call(7, crate::voice_room::CallPhase::Connected, vec![], vec![]);
+                    cx.notify();
+                });
+                v.update.confirm_install = true;
+                v.sync_voice_update_state(cx);
+                assert!(v.update.confirm_install);
+
+                v.abandon_voice(window, cx);
+                assert!(!v.update.confirm_install);
+            });
+        });
+    }
 }
 
 #[gpui::test]
@@ -310,15 +340,28 @@ async fn surfaces_render_header_badge_settings_tab_and_auth_banner(cx: &mut Test
                 staged: staged.clone(),
             };
             let _badge = v.update_header_badge(cx);
-            let _tab = v.render_settings_updates_tab(cx);
+            assert!(v.render_auth_update_banner(cx).is_some());
+
+            v.personal = Some(crate::personal_settings::PersonalSettings::new(window, cx));
+            v.personal.as_mut().unwrap().dialog.active = 3;
+            v.active_settings = Some(crate::app::SettingsKind::Personal);
+        });
+    });
+    visual.simulate_resize(size(px(800.), px(600.)));
+    draw(&mut visual);
+    visual.update(|_window, app| {
+        view.update(app, |v, cx| {
+            v.active_settings = None;
+            v.update.phase = UpdatePhase::Error {
+                message: "Нет прав".into(),
+                retry: update::RetryKind::Install,
+            };
             assert!(v.render_auth_update_banner(cx).is_some());
 
             v.update.phase = UpdatePhase::UpToDate;
             assert!(v.render_auth_update_banner(cx).is_none());
         });
-        let _ = window;
     });
-    visual.simulate_resize(size(px(800.), px(600.)));
     draw(&mut visual);
 }
 
@@ -370,7 +413,7 @@ async fn integration_wires_updates_tab_badge_and_call_throttle(cx: &mut TestAppC
             let focus = v.settings_entry_focus.clone();
             v.open_settings(crate::app::SettingsKind::Personal, focus, window, cx);
             v.activate_settings_tab(3, window, cx);
-            v.sync_update_download_throttle(cx);
+            v.sync_voice_update_state(cx);
         });
     });
     draw(&mut visual);
@@ -405,7 +448,7 @@ async fn integration_wires_updates_tab_badge_and_call_throttle(cx: &mut TestAppC
                     panel.test_set_call(7, crate::voice_room::CallPhase::Connected, vec![], vec![]);
                     cx.notify();
                 });
-                v.sync_update_download_throttle(cx);
+                v.sync_voice_update_state(cx);
             });
         });
         assert_eq!(
@@ -414,4 +457,33 @@ async fn integration_wires_updates_tab_badge_and_call_throttle(cx: &mut TestAppC
             "active voice call must throttle update downloads to CALL_THROTTLE_BPS"
         );
     }
+}
+
+#[gpui::test]
+async fn superseded_ready_clears_stale_ready_on_subsequent_error(cx: &mut TestAppContext) {
+    cx.update(|cx| gpui_component::init(cx));
+    let (window, view, dir) = make_app(cx);
+    let mut visual = VisualTestContext::from_window(window.into(), cx).into_mut();
+    let staged = staged_update(&dir);
+    let manifest = verified_manifest("10.0.0");
+    visual.update(|_window, app| {
+        view.update(app, |v, cx| {
+            v.update.prefs.auto_download = false;
+            v.update.ready = Some(staged.clone());
+            v.update.phase = UpdatePhase::Ready {
+                version: staged.version.to_string(),
+                staged,
+            };
+            let gen = v.update.generation;
+            v.finish_check(gen, Ok(manifest), cx);
+            assert!(v.update.ready.is_none(), "superseded ready must be cleared");
+            assert!(matches!(v.update.phase, UpdatePhase::Available { .. }));
+
+            v.finish_check(gen, Err(voxhold_update::UpdateError::Cancelled), cx);
+            assert!(
+                !matches!(v.update.phase, UpdatePhase::Ready { .. }),
+                "subsequent error/cancel must not resurrect superseded Ready"
+            );
+        });
+    });
 }

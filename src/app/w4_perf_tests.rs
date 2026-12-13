@@ -57,7 +57,7 @@ async fn fullscreen_clears_room_painted_renders_tray_error_and_unblocks_hotkeys(
         voice.update(app, |panel, cx| {
             panel.test_attach_detached_handle();
             panel.watch(publication(7, "bob", 2), window, cx);
-            panel.player_toggle_fullscreen(window);
+            panel.player_toggle_fullscreen(window, cx);
         });
     });
     draw(&mut visual);
@@ -101,8 +101,8 @@ async fn fullscreen_clears_room_painted_renders_tray_error_and_unblocks_hotkeys(
     // Leaving fullscreen while inline edit is open blocks voice hotkeys again,
     // and keeps room_painted accurate so floating player does not snap to PiP.
     visual.update(|window, app| {
-        voice.update(app, |panel, _| {
-            panel.exit_fullscreen(window);
+        voice.update(app, |panel, cx| {
+            panel.exit_fullscreen(window, cx);
             assert!(panel.test_room_painted());
         });
     });

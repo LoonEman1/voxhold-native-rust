@@ -108,7 +108,7 @@ impl VoicePanel {
                     return false;
                 }
                 if status.is_empty() {
-                    self.close_player_in_window(window);
+                    self.close_player_in_window(window, cx);
                 } else {
                     self.stream_status = status;
                     self.stream_error.clear();
@@ -213,10 +213,12 @@ impl VoicePanel {
                 // A final `AdmFallback` report or a reopened mixer changes the
                 // playback path: keep the sent numeric gain in step.
                 self.sync_output_gain();
-                repaint = state_changed || (self.room_painted && visible_changed);
+                repaint = state_changed
+                    || (self.room_painted && !self.player_fullscreen && visible_changed);
             }
             VoiceUpdate::Ended(error) => {
                 self.handle.take();
+                self.last_video_paused = None;
                 self.reset_screen(window);
                 self.applied_audio = None;
                 self.applied_output = None;
@@ -227,7 +229,7 @@ impl VoicePanel {
                 self.controls.muted = true;
                 self.ptt_held = false;
                 self.ptt_combo = None;
-                self.close_player_in_window(window);
+                self.close_player_in_window(window, cx);
                 self.call_channel = 0;
                 self.transition_phase(
                     if error.is_some() {

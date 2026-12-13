@@ -302,3 +302,28 @@ fn input_endpoint_guid_resolves_over_31_char_russian_and_voicemeeter_names() {
         None
     );
 }
+
+#[test]
+fn resolve_device_supports_unique_31_char_prefix_and_rejects_duplicates() {
+    let long_name = "Headphones (Sony WH-1000XM5 Bluetooth Hands-Free)".to_owned();
+    let truncated_legacy = format!("9:{}", &long_name.chars().take(31).collect::<String>());
+    let devices = vec![
+        (3, long_name),
+        (4, "USB Headset".to_owned()),
+        (5, "USB Headset".to_owned()),
+    ];
+    assert_eq!(resolve_device(&truncated_legacy, &devices), Some(3));
+    assert_eq!(resolve_device("9:USB Headset", &devices), None);
+    assert_eq!(resolve_device("9:USB", &devices), None);
+
+    let out = vec![
+        (1, "Speakers".to_owned(), Some("ep-console".into())),
+        (2, "Headset".to_owned(), Some("ep-comm".into())),
+    ];
+    assert_eq!(
+        resolve_play_tone_device("", &out, Some("ep-comm")),
+        Some(2),
+        "empty tone target resolves eCommunications endpoint before WAVE_MAPPER"
+    );
+    assert_eq!(resolve_play_tone_device("", &out, None), Some(WAVE_MAPPER));
+}

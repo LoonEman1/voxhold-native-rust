@@ -388,7 +388,13 @@ pub async fn stage_update(request: StageRequest<'_>) -> StageOutcome {
         Ok(Some(staged)) => StageOutcome::Ready(staged),
         Ok(None) => StageOutcome::UpToDate,
         Err(error @ UpdateError::AlreadyDownloading(_)) => StageOutcome::Failed(error),
-        Err(error @ UpdateError::Network(_)) => {
+        Err(
+            error @ (UpdateError::Network(_)
+            | UpdateError::HttpStatus {
+                status: 429 | 500..=599,
+                ..
+            }),
+        ) => {
             let staging = staging_dir(
                 request.updates_root,
                 request.install_dir,

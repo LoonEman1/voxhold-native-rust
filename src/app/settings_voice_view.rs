@@ -288,7 +288,11 @@ impl Voxhold {
             devices_body = devices_body.child(self.form_text(&device_notice, false));
         }
         #[cfg(feature = "voxhold-media")]
-        if let Some(route_hint) = Self::output_route_hint(&prefs.output, &devices) {
+        if let Some(route_hint) = Self::output_route_hint(
+            &prefs.output,
+            &devices,
+            self.voice_settings.default_comm_output.as_ref(),
+        ) {
             devices_body = devices_body.child(self.form_text(&route_hint, false));
         }
         let refresh = self.settings_button(

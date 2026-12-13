@@ -342,7 +342,9 @@ impl Voxhold {
             }
             // A reconnect or resync of an open personal conversation
             // must not be swallowed by a server-channel access event.
-            if (resync || restart_history) && !self.access_pending && !self.access_reload_in_flight
+            if (resync || restart_history)
+                && (self.in_conversation()
+                    || (!self.access_pending && !self.access_reload_in_flight))
             {
                 // A cancelled initial load would leave the chat empty,
                 // so restart exactly one refresh after the batch.

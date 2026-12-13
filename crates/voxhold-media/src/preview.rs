@@ -135,7 +135,7 @@ pub fn cue_samples(spec: &CueSpec, rate: u32, volume: i64) -> Vec<i16> {
 /// WinMM device id is `"index:name"`; an empty id means the system endpoint.
 pub const WAVE_MAPPER: u32 = 0xffff_ffff;
 
-/// `None` when the exact id and the fallback name both miss.
+/// `None` when the exact id and unique name / prefix fallback both miss.
 pub fn resolve_device(id: &str, devices: &[(u32, String)]) -> Option<u32> {
     if id.is_empty() {
         return Some(WAVE_MAPPER);
@@ -148,11 +148,11 @@ pub fn resolve_device(id: &str, devices: &[(u32, String)]) -> Option<u32> {
     {
         return Some(*index);
     }
-    let name = id.split_once(':').map(|(_, name)| name).unwrap_or("");
-    devices
-        .iter()
-        .find(|(_, candidate)| candidate == name)
-        .map(|(index, _)| *index)
+    let name = match id.split_once(':') {
+        Some((index, name)) if index.parse::<u32>().is_ok() => name,
+        _ => "",
+    };
+    unique_index_by_name(name, devices)
 }
 
 /// Resolve an input preference against `(winmm_index, friendly_name, endpoint_id)`.
@@ -186,17 +186,25 @@ pub fn resolve_output_device(id: &str, devices: &[(u32, String, Option<String>)]
 }
 
 /// Endpoint ids do not contain the WinMM display name. Resolve them only when
-/// one current input has that name; two identical microphones are ambiguous.
+/// one current device has that exact name (or unique >31-char prefix for legacy
+/// WinMM truncated names); two identical devices are ambiguous.
 pub fn unique_index_by_name(name: &str, devices: &[(u32, String)]) -> Option<u32> {
     if name.is_empty() {
         return None;
     }
-    let mut matches = devices
+    let mut exact = devices
         .iter()
         .filter(|(_, candidate)| candidate == name)
         .map(|(index, _)| *index);
-    let first = matches.next()?;
-    matches.next().is_none().then_some(first)
+    if let Some(first) = exact.next() {
+        return exact.next().is_none().then_some(first);
+    }
+    let mut prefix = devices
+        .iter()
+        .filter(|(_, candidate)| candidate.starts_with(name))
+        .map(|(index, _)| *index);
+    let first = prefix.next()?;
+    prefix.next().is_none().then_some(first)
 }
 
 /// Live WinMM preview owned by the settings tab. `stop` only signals; the
@@ -877,11 +885,31 @@ pub fn start_level(_device_id: &str) -> Result<LevelPreview, String> {
     Err("Проверка микрофона доступна только в Windows.".into())
 }
 
+pub(crate) fn resolve_play_tone_device(
+    device_id: &str,
+    devices: &[(u32, String, Option<String>)],
+    comm_guid: Option<&str>,
+) -> Option<u32> {
+    if device_id.is_empty() {
+        if let Some(comm_guid) = comm_guid {
+            if let Some(index) = resolve_output_device(comm_guid, devices) {
+                return Some(index);
+            }
+        }
+        return Some(WAVE_MAPPER);
+    }
+    resolve_output_device(device_id, devices)
+}
+
 /// Play the Go interface tone on the selected WinMM output and wait 350 ms.
 #[cfg(windows)]
 pub fn play_tone(device_id: &str, volume: i64) -> Result<(), String> {
     let devices = windows::output_devices_with_endpoints();
-    let Some(device) = resolve_output_device(device_id, &devices) else {
+    let comm_guid = device_id
+        .is_empty()
+        .then(|| crate::devices::default_endpoint_guid(false, true))
+        .flatten();
+    let Some(device) = resolve_play_tone_device(device_id, &devices, comm_guid.as_deref()) else {
         return Err(UNAVAILABLE_DEVICE.into());
     };
     windows::play_tone_device(device, volume)

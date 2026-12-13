@@ -131,6 +131,7 @@ pub(super) struct UpdateUi {
     pub check_retry_count: u8,
     pub last_check_background: bool,
     pub check_in_flight: bool,
+    pub startup_check_pending: bool,
 }
 
 impl UpdateUi {
@@ -196,6 +197,7 @@ impl UpdateUi {
             check_retry_count: 0,
             last_check_background: false,
             check_in_flight: false,
+            startup_check_pending: false,
         }
     }
 }
@@ -313,11 +315,21 @@ impl Voxhold {
             if auto {
                 return;
             }
+            let _ = this.update_in(window, |view, _, _| {
+                view.update.startup_check_pending = true;
+            });
             executor.timer(START_DELAY).await;
-            let _ = this.update_in(window, |view, _, cx| view.check_updates_background(cx));
+            let _ = this.update_in(window, |view, _, cx| {
+                view.update.startup_check_pending = false;
+                view.check_updates_background(cx);
+            });
             loop {
                 executor.timer(CHECK_INTERVAL).await;
-                let _ = this.update_in(window, |view, _, cx| view.check_updates_background(cx));
+                let _ = this.update_in(window, |view, _, cx| {
+                    view.update.check_retry_count = 0;
+                    view.update.retry_task = None;
+                    view.check_updates_background(cx);
+                });
             }
         }));
 

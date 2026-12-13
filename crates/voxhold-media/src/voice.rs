@@ -175,6 +175,14 @@ pub async fn run(
                                 session.switch_viewer_output(rt, output, &events, None);
                                 Ok(())
                             }
+                            (Command::Suspend, Some(rt)) => {
+                                session.suspend_viewer_playout(rt, &events);
+                                Ok(())
+                            }
+                            (Command::Resume, Some(rt)) => {
+                                session.resume_viewer_playout(rt, &events);
+                                Ok(())
+                            }
                             (command, _) => session.apply(command, &events).await,
                         },
                         None => Err("Голосовое соединение ещё не открыто."),
@@ -897,9 +905,10 @@ impl Session {
         // index: after re-enumeration that index may belong to another device.
         // Empty means the fresh Windows default endpoint.
         let fallback_id = opened_id.as_deref().unwrap_or("");
+        let communications = input || self.viewer.is_none();
         let fallback = self
             .audio
-            .resolve(fallback_id, input)
+            .resolve_with_role(fallback_id, input, communications)
             .filter(|index| self.audio.apply(*index, input, running));
         let audible = fallback.is_some();
         if let Some(index) = fallback {

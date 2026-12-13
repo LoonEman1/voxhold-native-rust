@@ -196,7 +196,6 @@ pub async fn download(request: DownloadRequest<'_>) -> Result<DownloadOutcome> {
         }
     };
     let status = response.status();
-    let resumed_from = offset;
     let mut start_offset = offset;
     match status {
         StatusCode::OK => {
@@ -234,7 +233,9 @@ pub async fn download(request: DownloadRequest<'_>) -> Result<DownloadOutcome> {
             });
         }
         other => {
-            remove_part_and_meta(&part, &meta).await?;
+            if !matches!(other.as_u16(), 429 | 500..=599) {
+                remove_part_and_meta(&part, &meta).await?;
+            }
             return Err(UpdateError::HttpStatus {
                 url: redact_url(request.url),
                 status: other.as_u16(),
@@ -370,7 +371,7 @@ pub async fn download(request: DownloadRequest<'_>) -> Result<DownloadOutcome> {
     Ok(DownloadOutcome {
         bytes: actual,
         sha256: digest,
-        resumed_from,
+        resumed_from: start_offset,
     })
 }
 

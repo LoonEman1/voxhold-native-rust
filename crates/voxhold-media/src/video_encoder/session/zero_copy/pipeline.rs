@@ -1,10 +1,20 @@
 //! Pipeline lifecycle, timers, and dynamic resize helpers for `ZeroCopyGpuEncoder`.
 
-use std::{ffi::c_void, thread, time::Duration};
+use std::{
+    collections::VecDeque,
+    ffi::c_void,
+    sync::atomic::Ordering,
+    thread,
+    time::{Duration, Instant},
+};
 
 use windows::{
     Win32::{
         Foundation::{CloseHandle, HANDLE, HWND},
+        Graphics::Direct3D11::{
+            D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Resource,
+            ID3D11Texture2D,
+        },
         Media::MediaFoundation::{
             ICodecAPI, IMFMediaEventGenerator, IMFTransform, MF_VERSION, MFSTARTUP_FULL,
             MFShutdown, MFStartup, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
@@ -24,14 +34,16 @@ use windows::{
 };
 
 use super::super::windows::{
-    Shared, apply_bitrate, configure_low_latency, shared_bitrate, stop_stream,
+    INPUT_QUEUE, Shared, apply_bitrate, configure_low_latency, shared_bitrate, stop_stream,
 };
 use super::{activate_d3d11, pack_size};
 use crate::publisher::Resolution;
-use crate::screen_capture::{ScreenSource, SourceKind, wgc::WgcCapture};
+use crate::screen_capture::{
+    PreviewDemand, PreviewStore, PreviewThrottle, ScreenSource, SourceKind, wgc::WgcCapture,
+};
 use crate::video_encoder::{
     AdapterEvidence, AdapterInfo, Codec, EncodeQuery,
-    d3d11::{D3d11Context, D3d11VideoConverter},
+    d3d11::{D3d11Context, D3d11VideoConverter, is_device_lost_error},
     windows::sequence_header,
 };
 
@@ -350,6 +362,132 @@ impl GpuPipeline {
         self.evidence = evidence;
         let _ = pack_size;
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn recreate_output_with_fallback(
+        &mut self,
+        adapter: &AdapterInfo,
+        codec: Codec,
+        subtype: GUID,
+        desired: (u32, u32),
+        current_size: (u32, u32),
+        fps: u32,
+        bitrate: u32,
+        shared: &Shared,
+    ) -> Result<(u32, u32), (String, bool)> {
+        let new_query = EncodeQuery::new(desired.0, desired.1, fps);
+        match self.recreate_output(adapter, codec, subtype, new_query, bitrate, shared) {
+            Ok(()) => Ok(desired),
+            Err(err) => {
+                if is_device_lost_error(&err) {
+                    return Err((err, true));
+                }
+                let restore_query = EncodeQuery::new(current_size.0, current_size.1, fps);
+                match self.recreate_output(adapter, codec, subtype, restore_query, bitrate, shared)
+                {
+                    Ok(()) => Ok(current_size),
+                    Err(restore_err) => {
+                        if is_device_lost_error(&restore_err) {
+                            Err((restore_err, true))
+                        } else {
+                            Err((err, false))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn snapshot_resize_source(
+        &self,
+        src: &ID3D11Texture2D,
+        content_size: (u32, u32),
+    ) -> Option<(ID3D11Texture2D, (u32, u32))> {
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe {
+            src.GetDesc(&mut desc);
+        }
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
+        desc.CPUAccessFlags = 0;
+        desc.MiscFlags = 0;
+        let mut copy: Option<ID3D11Texture2D> = None;
+        unsafe {
+            self.d3d
+                .device
+                .CreateTexture2D(&desc, None, Some(&mut copy))
+        }
+        .ok()?;
+        let copy = copy?;
+        let dst_res: ID3D11Resource = copy.cast().ok()?;
+        let src_res: ID3D11Resource = src.cast().ok()?;
+        unsafe {
+            self.d3d.context.CopyResource(&dst_res, &src_res);
+        }
+        Some((copy, content_size))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn convert_and_enqueue(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        content_size: (u32, u32),
+        timestamp: i64,
+        now: Instant,
+        bgra_gen: u64,
+        demand: &PreviewDemand,
+        preview: &PreviewStore,
+        preview_throttle: &mut PreviewThrottle,
+        last_preview_gen: &mut u64,
+        last_preview_width: &mut u32,
+        pending: &mut VecDeque<(ID3D11Texture2D, i64)>,
+        shared: &Shared,
+    ) -> Result<bool, (String, bool)> {
+        if !demand.is_enabled() {
+            let _ = preview_throttle.poll(now, demand);
+            *last_preview_gen = 0;
+            *last_preview_width = 0;
+        } else if let Some(preview_w) = preview_throttle.poll(now, demand)
+            && let Some(converter) = self.converter.as_mut()
+            && let Some(frame) = demand.published_preview(converter.capture_preview(
+                texture,
+                content_size,
+                preview_w,
+            ))
+        {
+            preview.publish(frame);
+            *last_preview_gen = bgra_gen;
+            *last_preview_width = preview_w;
+        }
+
+        if pending.len() >= INPUT_QUEUE {
+            shared
+                .counters
+                .dropped_input
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(false);
+        }
+        let Some(converter) = self.converter.as_mut() else {
+            return Ok(false);
+        };
+        match converter.convert_bgra_to_nv12(texture, content_size) {
+            Ok(Some(nv12)) => {
+                pending.push_back((nv12, timestamp));
+                Ok(true)
+            }
+            Ok(None) => {
+                shared
+                    .counters
+                    .dropped_input
+                    .fetch_add(1, Ordering::Relaxed);
+                Ok(false)
+            }
+            Err(err) => {
+                let tdr = is_device_lost_error(&err);
+                Err((err, tdr))
+            }
+        }
     }
 }
 

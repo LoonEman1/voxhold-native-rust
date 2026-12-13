@@ -730,14 +730,9 @@ impl Voxhold {
     pub(super) fn output_route_hint(
         selected_output_id: &str,
         devices: &[crate::voice_settings::Device],
+        default_comm: Option<&(String, String)>,
     ) -> Option<String> {
-        #[cfg(not(test))]
-        let default_comm = voxhold_media::devices::default_endpoint_info(false, true);
-        #[cfg(test)]
-        let default_comm: Option<(String, String)> = None;
-        let comm_ref = default_comm
-            .as_ref()
-            .map(|(guid, name)| (guid.as_str(), name.as_str()));
+        let comm_ref = default_comm.map(|(guid, name)| (guid.as_str(), name.as_str()));
         Self::format_output_route_hint(selected_output_id, devices, comm_ref)
     }
 }

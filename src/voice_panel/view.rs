@@ -204,9 +204,9 @@ impl VoicePanel {
                     .justify_center()
                     .cursor_pointer()
                     .track_focus(focus)
-                    .on_click(
-                        cx.listener(|panel, _, window, _| panel.player_toggle_fullscreen(window)),
-                    )
+                    .on_click(cx.listener(|panel, _, window, cx| {
+                        panel.player_toggle_fullscreen(window, cx)
+                    }))
                     .child("На весь экран"),
             );
         } else if active {

@@ -81,6 +81,8 @@ pub(super) fn role_ink(color: u32, light: bool) -> u32 {
 pub(super) struct RealtimeEffect {
     pub(super) resync: bool,
     pub(super) access: bool,
+    pub(super) personal_channels: bool,
+    pub(super) servers: bool,
     pub(super) server_removed: bool,
     /// Removed attachment ids whose thumbnails/viewer are released on UI.
     pub(super) attachments: Vec<String>,
@@ -91,6 +93,7 @@ pub(super) struct RealtimeEffect {
     pub(super) conversation_reactions: Vec<(i64, i64)>,
     pub(super) recording_access: bool,
     pub(super) recording_event: bool,
+    #[cfg_attr(not(feature = "voxhold-media"), allow(dead_code))]
     pub(super) voice_rooms: bool,
 }
 

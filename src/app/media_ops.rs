@@ -12,6 +12,9 @@ use voxhold_api::Attachment;
 
 /// Go `previewConcurrency`; a message with two links never floods the queue.
 const PREVIEW_CONCURRENCY: usize = 3;
+/// Cap concurrent `CatmullRom` thumbnail resize tasks so dragging a splitter
+/// cannot flood the background executor.
+const THUMB_BUILD_CONCURRENCY: usize = 4;
 /// Preview card picture, Go `scaleToFit(img, 98, 76)`.
 
 /// Resize a borrowed server thumbnail into the requested 16 px bucket and
@@ -285,7 +288,10 @@ impl Voxhold {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.media.thumb_ready(&key) || self.media.thumb_building.contains_key(&key) {
+        if self.media.thumb_ready(&key)
+            || self.media.thumb_building.contains_key(&key)
+            || self.media.thumb_building.len() >= THUMB_BUILD_CONCURRENCY
+        {
             return;
         }
         let access = self.access_generation;
@@ -496,6 +502,36 @@ impl Voxhold {
         self.preview_wake_at = Some(at);
     }
 
+    pub(super) fn ensure_thumb_timer(
+        &mut self,
+        visible: &[ThumbKey],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let now = Instant::now();
+        let Some(delay) = self.media.next_thumb_retry(visible, now) else {
+            return;
+        };
+        let at = now + delay;
+        if self.thumb_wake_at.is_some_and(|scheduled| scheduled <= at) {
+            return;
+        }
+        let generation = self.access_generation;
+        let timer = cx.background_executor().timer(delay);
+        let handle = cx.spawn_in(window, async move |this, window| {
+            timer.await;
+            let _ = this.update_in(window, |s, _window, cx| {
+                if s.access_generation != generation {
+                    return;
+                }
+                s.thumb_wake_at = None;
+                cx.notify();
+            });
+        });
+        self.thumb_wakeup = Some(handle);
+        self.thumb_wake_at = Some(at);
+    }
+
     /// Open the original picture on click. Reuses the single viewer and
     /// cancels the previous request.
     pub(super) fn open_viewer(
@@ -680,6 +716,8 @@ impl Voxhold {
     pub(super) fn clear_media(&mut self, window: &mut Window) {
         self.preview_wakeup = None;
         self.preview_wake_at = None;
+        self.thumb_wakeup = None;
+        self.thumb_wake_at = None;
         for image in self.media.clear() {
             let _ = window.drop_image(image);
         }

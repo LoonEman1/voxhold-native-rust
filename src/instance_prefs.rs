@@ -47,6 +47,7 @@ impl InstancePrefs {
 
     /// Write atomically. `remember == false` stores no origin at all; with the
     /// box checked only a canonical origin is accepted.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         if path.as_os_str().is_empty() {
             return Ok(());
@@ -104,9 +105,7 @@ impl InstancePrefs {
 /// The same normalization the login form and the HTTP/WS client use. A raw
 /// value that is not a valid instance is rejected instead of being guessed.
 pub fn canonical_origin(raw: &str) -> Option<String> {
-    voxhold_api::Client::new(raw)
-        .ok()
-        .map(|client| client.origin())
+    voxhold_api::canonicalize_origin(raw).ok()
 }
 
 /// Unique temporary file in the target directory, flushed and replaced atomically

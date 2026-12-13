@@ -12,7 +12,6 @@ use super::w08a_p2::{channel_row, direct_client, make_app, wait_for};
 use crate::test_support::{Reply, TestServer};
 use gpui::{TestAppContext, VisualTestContext};
 use serde_json::json;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const SERVER: i64 = 1;
@@ -92,16 +91,10 @@ fn deliver(
     view: &Entity<Voxhold>,
     events: Vec<voxhold_api::RealtimeEvent>,
 ) {
-    let (tx, rx) = std::sync::mpsc::sync_channel(8);
-    for event in events {
-        tx.send(event).expect("queue event");
-    }
-    drop(tx);
     visual.update(|window, app| {
         view.update(app, |v, cx| {
-            v.events = Some(Arc::new(Mutex::new(rx)));
             v.events_overflow = Default::default();
-            v.process_realtime_batch(window, cx);
+            v.deliver_test_events(events, window, cx);
         });
     });
 }

@@ -469,9 +469,13 @@ impl VoicePanel {
         let corner = local(geometry.corner);
         let panel_rect = picture;
 
-        let image = match role {
-            PipRole::Viewer => self.frame.clone(),
-            PipRole::Publisher => self.screen.preview.clone(),
+        let has_image = match role {
+            PipRole::Viewer => self.frame.is_some(),
+            PipRole::Publisher => self.screen.preview.is_some(),
+        };
+        let canvas = match role {
+            PipRole::Viewer => self.player_canvas.clone(),
+            PipRole::Publisher => self.preview_canvas.clone(),
         };
         // The demand of this frame needs no stored rect: the publisher picture
         // is pure geometry of the PiP box, so the poll and the panel render
@@ -494,13 +498,8 @@ impl VoicePanel {
                     }
                 }),
             );
-        if let Some(image) = image {
-            picture_div = picture_div.child(
-                img(image)
-                    .w_full()
-                    .h_full()
-                    .object_fit(gpui::ObjectFit::Contain),
-            );
+        if has_image {
+            picture_div = picture_div.child(canvas);
         }
         if !status.is_empty() {
             picture_div = picture_div.child(

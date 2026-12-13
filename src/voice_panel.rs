@@ -194,6 +194,11 @@ pub struct VoicePanel {
     /// bursts while delivering streams up to 240 FPS smoothly.
     last_frame_at: Option<Instant>,
     frame: Option<Arc<RenderImage>>,
+    player_slot: video_canvas::SharedFrameSlot,
+    player_canvas: gpui::Entity<video_canvas::VideoCanvas>,
+    preview_canvas: gpui::Entity<video_canvas::VideoCanvas>,
+    mic_meter: gpui::Entity<video_canvas::MicMeter>,
+    leaf_only_repaint: bool,
     stream_status: String,
     stream_error: String,
     /// Audio-output notice for the player. Unlike a stream failure it keeps the
@@ -321,7 +326,7 @@ impl VoicePanel {
         let blur = cx.on_blur(&focus, window, |panel, _, _| panel.release_push_to_talk());
         let activation = cx.observe_window_activation(window, |panel, window, _| {
             let active = window.is_window_active();
-            panel.window_activation(active);
+            panel.window_activation(active, window);
             if !active {
                 // A drag whose mouse-up happens outside the window must not
                 // keep following the cursor after the window returns.
@@ -332,6 +337,25 @@ impl VoicePanel {
         let event_tasks = events::EventTasks::default();
         events::spawn(wake.clone(), event_tasks.clone(), window, cx);
         events::spawn_clock(window, cx);
+        let palette = crate::theme::dark_palette();
+        let init_colors = VoiceColors::resolve(palette);
+        let player_slot: video_canvas::SharedFrameSlot = Default::default();
+        let player_canvas = {
+            let slot = player_slot.clone();
+            cx.new(|_| video_canvas::VideoCanvas::new(slot))
+        };
+        let screen = ScreenShareUi::default();
+        let preview_canvas = {
+            let slot = screen.preview_slot.clone();
+            cx.new(|_| video_canvas::VideoCanvas::new(slot))
+        };
+        let mic_meter = cx.new(|_| {
+            video_canvas::MicMeter::new(
+                init_colors.avatar_bg,
+                init_colors.muted,
+                init_colors.accent,
+            )
+        });
         let controls = Controls {
             muted: true,
             ..Controls::default()
@@ -383,7 +407,7 @@ impl VoicePanel {
             can_stream: false,
             stream_permissions: HashMap::new(),
             publish_access: None,
-            screen: ScreenShareUi::default(),
+            screen,
             stream_preferences: screen_share::StreamPrefsStore::default(),
             screen_card_rect: None,
             screen_audio_probe: 0,
@@ -393,6 +417,11 @@ impl VoicePanel {
             frame_deadline_armed: false,
             last_frame_at: None,
             frame: None,
+            player_slot,
+            player_canvas,
+            preview_canvas,
+            mic_meter,
+            leaf_only_repaint: false,
             stream_status: String::new(),
             stream_error: String::new(),
             stream_audio_error: String::new(),
@@ -433,7 +462,7 @@ impl VoicePanel {
             recordings_live: None,
             speaking_handler: None,
             call_handler: None,
-            palette: crate::theme::dark_palette(),
+            palette,
             #[cfg(test)]
             test_share_gate: None,
             #[cfg(test)]
@@ -534,6 +563,10 @@ impl VoicePanel {
     }
 
     /// Root focus handle: the room receives Tab, Space and the player keys.
+    pub(crate) fn take_leaf_only_repaint(&mut self) -> bool {
+        std::mem::replace(&mut self.leaf_only_repaint, false)
+    }
+
     pub fn focus_handle(&self) -> FocusHandle {
         self.focus.clone()
     }
@@ -1161,6 +1194,7 @@ mod sidebar;
 #[cfg(test)]
 mod test_support;
 mod updates;
+mod video_canvas;
 mod view;
 
 pub(crate) use colors::VoiceColors;

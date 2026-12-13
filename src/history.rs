@@ -77,6 +77,7 @@ pub struct RowMeta {
     pub unread: bool,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn same_day(a: i64, b: i64) -> bool {
     let (ay, am, ad, _, _) = local_parts(a);
     let (by, bm, bd, _, _) = local_parts(b);
@@ -86,6 +87,7 @@ pub fn same_day(a: i64, b: i64) -> bool {
 /// Go groups consecutive messages from the same author when they are less than
 /// five minutes apart, on the same day, not in a news channel and none of the
 /// two rows is a reply or a forward.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn can_group(previous: &Message, current: &Message, channel_kind: &str) -> bool {
     previous.id != 0
         && current.reply.is_none()
@@ -104,12 +106,24 @@ pub fn can_group(previous: &Message, current: &Message, channel_kind: &str) -> b
 pub fn row_meta(messages: &[Message], channel_kind: &str, unread_after: i64) -> Vec<RowMeta> {
     let mut rows = Vec::with_capacity(messages.len());
     let mut previous: Option<&Message> = None;
+    let mut prev_day: Option<(i32, u32, u32)> = None;
     for message in messages {
-        let grouped = previous.is_some_and(|previous| can_group(previous, message, channel_kind));
-        let date = if message.created_at > 0
-            && previous.is_none_or(|previous| !same_day(previous.created_at, message.created_at))
-        {
-            Some(format_date(message.created_at))
+        let (year, month, day, _, _) = local_parts(message.created_at);
+        let curr_day = (year, month, day);
+        let grouped = previous.is_some_and(|previous| {
+            previous.id != 0
+                && message.reply.is_none()
+                && message.forward.is_none()
+                && previous.reply.is_none()
+                && previous.forward.is_none()
+                && previous.author.user_id == message.author.user_id
+                && message.author.user_id > 0
+                && message.created_at - previous.created_at < 300
+                && channel_kind != "news"
+                && prev_day == Some(curr_day)
+        });
+        let date = if message.created_at > 0 && prev_day != Some(curr_day) {
+            Some(format_date_parts(year, month, day))
         } else {
             None
         };
@@ -122,6 +136,7 @@ pub fn row_meta(messages: &[Message], channel_kind: &str, unread_after: i64) -> 
             unread,
         });
         previous = Some(message);
+        prev_day = Some(curr_day);
     }
     rows
 }
@@ -134,8 +149,13 @@ pub fn format_time(value: i64) -> String {
     format!("{hour:02}:{minute:02}")
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn format_date(value: i64) -> String {
     let (year, month, day, _, _) = local_parts(value);
+    format_date_parts(year, month, day)
+}
+
+fn format_date_parts(year: i32, month: u32, day: u32) -> String {
     const MONTHS: [&str; 12] = [
         "января",
         "февраля",
@@ -251,22 +271,39 @@ fn collapse(value: &str) -> String {
 
 /// Windows local time for an arbitrary Unix timestamp, or UTC on other hosts.
 /// `SystemTimeToTzSpecificLocalTime` applies the DST rule of that date.
+/// Results are cached per Unix minute in a bounded thread-local map so large
+/// history renders avoid thousands of Win32 timezone syscalls.
 fn local_parts(value: i64) -> (i32, u32, u32, u32, u32) {
     let value = value.max(0);
+    let minute_bucket = value.div_euclid(60);
+    thread_local! {
+        static CACHE: std::cell::RefCell<std::collections::HashMap<i64, (i32, u32, u32, u32, u32)>> =
+            std::cell::RefCell::new(std::collections::HashMap::with_capacity(256));
+    }
+    if let Some(cached) = CACHE.with(|cache| cache.borrow().get(&minute_bucket).copied()) {
+        return cached;
+    }
     let days = value.div_euclid(86_400);
     let seconds = value.rem_euclid(86_400);
     let (year, month, day) = civil_from_days(days);
     let hour = (seconds / 3600) as u32;
     let minute = ((seconds % 3600) / 60) as u32;
+    #[allow(unused_mut)]
+    let mut parts = (year, month, day, hour, minute);
     #[cfg(windows)]
     {
-        if let Some((year, month, day, hour, minute)) =
-            windows_local(year, month, day, hour, minute)
-        {
-            return (year, month, day, hour, minute);
+        if let Some(local) = windows_local(year, month, day, hour, minute) {
+            parts = local;
         }
     }
-    (year, month, day, hour, minute)
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 2048 {
+            cache.clear();
+        }
+        cache.insert(minute_bucket, parts);
+    });
+    parts
 }
 
 #[cfg(windows)]

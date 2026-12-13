@@ -62,9 +62,15 @@ pub fn load_mode(path: Option<&std::path::Path>) -> ThemeMode {
         .unwrap_or(ThemeMode::System)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn save_mode(path: Option<&std::path::Path>, mode: ThemeMode) {
     let Some(path) = path else { return };
     let _ = crate::file_io::write_atomic(path, mode.as_str().as_bytes());
+}
+
+pub fn save_mode_bg(path: Option<&std::path::Path>, mode: ThemeMode) {
+    let Some(path) = path else { return };
+    crate::file_io::write_atomic_bg(path, mode.as_str().as_bytes().to_vec());
 }
 
 /// Current Windows app appearance (`AppsUseLightTheme`). Read-only and cheap,

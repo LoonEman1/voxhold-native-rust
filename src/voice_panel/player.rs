@@ -461,13 +461,8 @@ impl VoicePanel {
                     panel.player_double_click(window);
                 }
             }));
-        if let Some(image) = self.frame.clone() {
-            picture_div = picture_div.child(
-                img(image)
-                    .w_full()
-                    .h_full()
-                    .object_fit(gpui::ObjectFit::Contain),
-            );
+        if self.frame.is_some() {
+            picture_div = picture_div.child(self.player_canvas.clone());
         }
         if !status.is_empty() {
             picture_div = picture_div.child(
@@ -662,13 +657,8 @@ impl VoicePanel {
                     panel.exit_fullscreen(window);
                 }
             }));
-        if let Some(image) = self.frame.clone() {
-            frame = frame.child(
-                img(image)
-                    .w_full()
-                    .h_full()
-                    .object_fit(gpui::ObjectFit::Contain),
-            );
+        if self.frame.is_some() {
+            frame = frame.child(self.player_canvas.clone());
         }
         if !status.is_empty() {
             frame = frame.child(

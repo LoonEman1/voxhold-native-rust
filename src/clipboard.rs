@@ -97,56 +97,44 @@ mod platform {
         paths
     }
 
-    fn files() -> Vec<PathBuf> {
-        with_clipboard(|| unsafe {
-            let handle = GetClipboardData(CF_HDROP);
-            if handle.is_null() {
-                Vec::new()
-            } else {
-                hdrop_paths(handle)
-            }
-        })
-        .unwrap_or_default()
-    }
-
-    fn png() -> Option<Vec<u8>> {
-        let format = unsafe { RegisterClipboardFormatW(wide("PNG").as_ptr()) };
-        if format == 0 {
-            return None;
-        }
-        with_clipboard(|| unsafe {
-            if IsClipboardFormatAvailable(format) == 0 {
-                return None;
-            }
-            let handle = GetClipboardData(format);
-            if handle.is_null() {
-                return None;
-            }
-            let size = GlobalSize(handle);
-            if size == 0 || size > MAX_CLIPBOARD_IMAGE {
-                return None;
-            }
-            let pointer = GlobalLock(handle);
-            if pointer.is_null() {
-                return None;
-            }
-            let mut bytes = vec![0u8; size];
-            ptr::copy_nonoverlapping(pointer as *const u8, bytes.as_mut_ptr(), size);
-            GlobalUnlock(handle);
-            Some(bytes)
-        })
-        .flatten()
+    fn png_format() -> u32 {
+        static FORMAT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        *FORMAT.get_or_init(|| unsafe { RegisterClipboardFormatW(wide("PNG").as_ptr()) })
     }
 
     pub fn read() -> Paste {
-        let paths = files();
-        if !paths.is_empty() {
-            return Paste { paths, image: None };
-        }
-        Paste {
-            paths: Vec::new(),
-            image: png(),
-        }
+        let png_fmt = png_format();
+        with_clipboard(|| unsafe {
+            if IsClipboardFormatAvailable(CF_HDROP) != 0 {
+                let handle = GetClipboardData(CF_HDROP);
+                if !handle.is_null() {
+                    let paths = hdrop_paths(handle);
+                    if !paths.is_empty() {
+                        return Paste { paths, image: None };
+                    }
+                }
+            }
+            if png_fmt != 0 && IsClipboardFormatAvailable(png_fmt) != 0 {
+                let handle = GetClipboardData(png_fmt);
+                if !handle.is_null() {
+                    let size = GlobalSize(handle);
+                    if size > 0 && size <= MAX_CLIPBOARD_IMAGE {
+                        let pointer = GlobalLock(handle);
+                        if !pointer.is_null() {
+                            let slice = std::slice::from_raw_parts(pointer as *const u8, size);
+                            let bytes = slice.to_vec();
+                            GlobalUnlock(handle);
+                            return Paste {
+                                paths: Vec::new(),
+                                image: Some(bytes),
+                            };
+                        }
+                    }
+                }
+            }
+            Paste::default()
+        })
+        .unwrap_or_default()
     }
 }
 

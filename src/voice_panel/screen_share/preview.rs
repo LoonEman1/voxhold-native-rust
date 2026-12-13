@@ -83,6 +83,7 @@ impl ScreenShareUi {
     /// Release every picture this picker owns: the on-air preview card and all
     /// cached thumbnails. Used when the whole share state is reset.
     pub(super) fn release_all_images(&mut self, window: &mut Window) {
+        *self.preview_slot.borrow_mut() = None;
         let card = self.preview.take();
         let previews: Vec<Arc<RenderImage>> = self
             .previews
@@ -104,6 +105,7 @@ impl ScreenShareUi {
         window: &mut Window,
         image: Arc<RenderImage>,
     ) {
+        *self.preview_slot.borrow_mut() = Some(image.clone());
         let previous = self.preview.replace(image);
         if let Some(previous) = previous {
             self.release_image(window, previous);
@@ -112,6 +114,7 @@ impl ScreenShareUi {
 
     /// Drop the on-air card picture, if any.
     pub(in crate::voice_panel) fn clear_preview(&mut self, window: &mut Window) {
+        *self.preview_slot.borrow_mut() = None;
         if let Some(previous) = self.preview.take() {
             self.release_image(window, previous);
         }

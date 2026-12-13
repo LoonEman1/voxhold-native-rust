@@ -286,9 +286,14 @@ impl Voxhold {
         // so this flag, not `Window::is_window_active`, is the source of truth.
         self.window_active = false;
         self.hidden_to_tray = true;
+        self.sync_thread_read_allowed(cx);
         // The icon is live (this path is only reached for a registered tray),
         // so no tray error can still be blocking the close hook.
         self.clear_tray_error();
+        // Never leave physical WinMM microphone capture or the 100 ms meter
+        // timer open while the window is hidden in the system tray.
+        self.stop_voice_preview();
+        self.stop_voice_meter();
         // A hidden window gets no activation event: release a held PTT now and
         // pause screen preview / video demand while tucked in the tray.
         #[cfg(feature = "voxhold-media")]
@@ -307,7 +312,8 @@ impl Voxhold {
             return;
         }
         let hwnd = window_hwnd(window);
-        if !needs_show(self.hidden_to_tray, self.window_active) && !is_window_iconic(hwnd) {
+        let was_iconic = is_window_iconic(hwnd);
+        if !needs_show(self.hidden_to_tray, self.window_active) && !was_iconic {
             return;
         }
         let was_hidden = self.hidden_to_tray;
@@ -319,12 +325,18 @@ impl Voxhold {
         // Windows can show the window while denying the foreground request.
         // Keep read receipts and notification suppression tied to actual focus.
         self.window_active = is_foreground_window(hwnd);
-        #[cfg(feature = "voxhold-media")]
-        if was_hidden {
-            let active = self.window_active;
-            if let Some(voice) = self.voice.clone() {
-                voice.update(cx, |panel, _| panel.on_window_shown(active, window));
+        self.sync_thread_read_allowed(cx);
+        if was_hidden || was_iconic {
+            #[cfg(feature = "voxhold-media")]
+            {
+                let active = self.window_active;
+                if let Some(voice) = self.voice.clone() {
+                    voice.update(cx, |panel, _| panel.on_window_shown(active, window));
+                }
             }
+            self.sync_voice_preview(cx);
+            self.sync_system_theme(window, cx);
+            self.retry_thread_read(cx);
         }
         // The menu or the window is visible again, so the tray works; a stale
         // registration error must not keep the redundant exit banner around.
@@ -361,6 +373,7 @@ impl Voxhold {
             return;
         }
         self.prepare_for_install(window, cx);
+        crate::file_io::flush_pending_writes();
         self.finish_quit(window, cx);
     }
 

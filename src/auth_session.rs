@@ -342,6 +342,25 @@ impl RefreshGate {
         self.retry_delay = (delay * 2).min(RETRY_MAX_SECS);
         delay
     }
+
+    /// Seconds until the next refresh or expiry deadline, so the session clock
+    /// can sleep directly until work is due instead of polling every second.
+    pub fn next_wake_secs(&self, session: &Session, now: i64) -> Option<u64> {
+        if !session.is_active() {
+            return None;
+        }
+        if session.is_expired(now) {
+            return Some(0);
+        }
+        if self.flight == Some(session.generation()) {
+            return Some(session.expires_at().saturating_sub(now).max(1) as u64);
+        }
+        let target = match self.retry_at {
+            Some(retry_at) => retry_at.min(session.expires_at()),
+            None => session.expires_at().saturating_sub(REFRESH_MARGIN_SECS),
+        };
+        Some(target.saturating_sub(now).max(1) as u64)
+    }
 }
 
 #[cfg(test)]

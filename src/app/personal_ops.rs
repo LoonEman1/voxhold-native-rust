@@ -664,7 +664,7 @@ impl Voxhold {
                 let enabled = !self.notifications.enabled;
                 // Disabling notifications only stops balloons; the permanent
                 // tray icon and the close-to-tray behaviour stay available.
-                let changed = self.notifications.set_enabled(enabled);
+                let changed = self.notifications.set_enabled_bg(enabled);
                 if let Some(panel) = &mut self.personal {
                     panel.notifications_enabled = self.notifications.enabled;
                     panel.notifications_error = if changed {
@@ -1097,7 +1097,12 @@ impl Voxhold {
         let task = cx.background_spawn(async move {
             runtime
                 .block_on(client.delete_account(&password))
-                .map_err(|error| format_delete_account_error(&error, client.take_retry_after()))
+                .map_err(|error| {
+                    format_delete_account_error(
+                        &error,
+                        error.retry_after().or_else(|| client.take_retry_after()),
+                    )
+                })
         });
         cx.spawn_in(window, async move |this, window| {
             let result = task.await;

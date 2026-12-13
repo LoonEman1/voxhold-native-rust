@@ -278,6 +278,7 @@ pub(crate) struct AuthShared {
     /// matters when a current-token 401 and a late old-token 401 land inside the
     /// same application tick; the old one must not hide the current one.
     unauthorized: std::sync::Mutex<std::collections::VecDeque<String>>,
+    unauthorized_notify: std::sync::Arc<tokio::sync::Notify>,
 }
 
 impl Default for AuthShared {
@@ -289,6 +290,7 @@ impl Default for AuthShared {
             retry_after: std::sync::Mutex::new(None),
             refresh_in_flight: std::sync::atomic::AtomicBool::new(false),
             unauthorized: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            unauthorized_notify: std::sync::Arc::new(tokio::sync::Notify::new()),
         }
     }
 }
@@ -364,11 +366,14 @@ impl AuthShared {
         if token.is_empty() {
             return;
         }
-        let mut queue = self.lock_unauthorized();
-        if queue.len() >= UNAUTHORIZED_QUEUE {
-            queue.pop_front();
+        {
+            let mut queue = self.lock_unauthorized();
+            if queue.len() >= UNAUTHORIZED_QUEUE {
+                queue.pop_front();
+            }
+            queue.push_back(token.to_owned());
         }
-        queue.push_back(token.to_owned());
+        self.unauthorized_notify.notify_one();
     }
 
     pub(crate) fn take_unauthorized(&self) -> Option<String> {
@@ -397,6 +402,11 @@ impl Client {
     /// Watch stream incremented whenever the shared token changes.
     pub fn subscribe_token_updates(&self) -> tokio::sync::watch::Receiver<u64> {
         self.auth.subscribe_token()
+    }
+
+    /// Wake signal fired whenever a `401` refusal is queued.
+    pub fn subscribe_unauthorized(&self) -> std::sync::Arc<tokio::sync::Notify> {
+        self.auth.unauthorized_notify.clone()
     }
 
     /// Monotonic version of the shared token.
@@ -560,17 +570,16 @@ impl Client {
         let v: Value = self
             .request(Method::POST, "/api/v1/auth/refresh", None)
             .await?;
-        let invalid = || Error::InvalidResponse("Сервер не вернул сессию.");
-        let token = v["token"]
-            .as_str()
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
-            .ok_or_else(invalid)?;
-        let expires_at = v["expires_at"]
-            .as_i64()
-            .filter(|value| *value > 0)
-            .ok_or_else(invalid)?;
-        Ok(SessionUpdate { token, expires_at })
+        parse_session_update(v)
+    }
+
+    /// Refresh an explicit bearer token reusing this client's connection pool.
+    pub async fn refresh_token(&self, token: &str) -> Result<SessionUpdate> {
+        let bytes = self
+            .bytes_with_token(Method::POST, "/api/v1/auth/refresh", token, None, 4 << 20)
+            .await?;
+        let v: Value = serde_json::from_slice(&bytes)?;
+        parse_session_update(v)
     }
 
     /// `POST /api/v1/auth/logout` revokes the bearer token that this client
@@ -579,6 +588,27 @@ impl Client {
     pub async fn logout(&self) -> Result<()> {
         self.action(Method::POST, "/api/v1/auth/logout", None).await
     }
+
+    /// Revoke an explicit bearer token reusing this client's connection pool.
+    pub async fn logout_token(&self, token: &str) -> Result<()> {
+        self.bytes_with_token(Method::POST, "/api/v1/auth/logout", token, None, 4 << 20)
+            .await?;
+        Ok(())
+    }
+}
+
+fn parse_session_update(v: Value) -> Result<SessionUpdate> {
+    let invalid = || Error::InvalidResponse("Сервер не вернул сессию.");
+    let token = v["token"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(invalid)?;
+    let expires_at = v["expires_at"]
+        .as_i64()
+        .filter(|value| *value > 0)
+        .ok_or_else(invalid)?;
+    Ok(SessionUpdate { token, expires_at })
 }
 
 #[cfg(test)]

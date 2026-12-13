@@ -169,12 +169,13 @@ impl Voxhold {
             wanted_thumbs.reverse();
             wanted_previews.reverse();
         }
-        for key in wanted_thumbs {
+        for key in &wanted_thumbs {
             self.request_thumbnail(key.clone(), window, cx);
-            if let Some(image) = self.media.thumbs.get(&key) {
-                thumbs.insert(key, image);
+            if let Some(image) = self.media.thumbs.get(key) {
+                thumbs.insert(key.clone(), image);
             }
         }
+        self.ensure_thumb_timer(&wanted_thumbs, window, cx);
         let visible_previews: std::collections::HashSet<String> = wanted_previews
             .iter()
             .map(|preview| preview.cache_url.clone())
@@ -187,6 +188,7 @@ impl Voxhold {
             }
         }
         self.ensure_preview_timer(&visible_previews, window, cx);
+        self.ensure_avatar_retry_timer(window, cx);
         let now = std::time::Instant::now();
         let mut avatar_by_user = std::collections::HashMap::new();
         for ((user_id, version), (image, used)) in self.roster.avatars.iter_mut() {
